@@ -1325,6 +1325,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    plan = plan
     experiments = experiments
     bash_watchdog = bash_watchdog
 

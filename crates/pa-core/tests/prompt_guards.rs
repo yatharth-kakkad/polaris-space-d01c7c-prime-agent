@@ -218,6 +218,10 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
             "agent_observe.session_messages" => "rlm.session.messages",
             "rlm.board.post" | "rlm.board.read" | "rlm.board.claim" | "rlm.board.release"
             | "rlm.board.vote" | "rlm.board.tally" => "rlm.board",
+            "plan.get" | "plan.write" | "plan.clear" => "rlm.plan",
+            "experiment_board.get" | "experiment_board.write" | "experiment_board.clear" => {
+                "rlm.experiments"
+            }
             other => other,
         }
         .to_string(),
@@ -225,12 +229,15 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
 }
 
 /// Kernel-side programmatic tools implemented by the vendored `prime-agent-runtime` package
-/// (generic MCP calls). Update together with the runtime sidecar.
+/// (generic MCP calls and native `rlm.*` primitives without dotted host-request names). Update
+/// together with the runtime sidecar.
 const KERNEL_LOCAL_TOKENS: &[&str] = &[
     "mcp.list_tools",
     "mcp.call_tool",
     "mcp.search_tools",
     "mcp.describe_tool",
+    "rlm.ask",
+    "rlm.bash_watchdog",
 ];
 
 /// The vendored runtime's harness-state API (`rlm.harness` CRUD and

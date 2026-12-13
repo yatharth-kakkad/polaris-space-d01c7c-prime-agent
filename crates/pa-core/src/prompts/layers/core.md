@@ -16,6 +16,8 @@ The harness occasionally delivers system runtime notifications (such as backgrou
     - `.output() -> str`
     - `.poll() -> BashResult | None`
     - `.kill(sig: int = SIGTERM, grace: float = 5.0) -> None`: SIGTERM, escalating to SIGKILL; on Windows kill() uses taskkill /T and detached or reparented descendants may survive
+    - `.snooze(minutes: float = 10.0, *, reason: str = "") -> dict`: synchronous; suppress output-inactivity stall alerts for `minutes` (also works on a live `BashSnapshot`)
+    - `.resolve_stall(*, note: str = "") -> dict`: synchronous; mark the current stall alert handled until output resumes or the command exits (also works on a live `BashSnapshot`)
     - `await handle`: waits according to this session's bash completion contract; the handle remains awaitable after command completion
   - `BashResult`
     - `.exit_code: int`
@@ -29,7 +31,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
 - `rlm.inbox.count() -> RLMInboxCount`: the waiting count, oldest arrival, and per-class counts, without draining
 - `RLMInboxMessage`
   - `id: str`
-  - `inbox_class: Literal["bash-done", "factory-progress", "agent-message", "child-exited", "child-failed", "heartbeat"]`
+  - `inbox_class: Literal["bash-done", "bash-stalled", "factory-progress", "agent-message", "child-exited", "child-failed", "heartbeat"]`
   - `arrived_at_ms: int`: milliseconds since the epoch
   - `sender: str | None`: the command, factory run id, agent name, child session name, or heartbeat job id
   - `text: str`: the full notice
@@ -38,6 +40,10 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `count: int`
   - `oldest_arrived_at_ms: int | None`
   - `classes: dict[str, int]`
+- `rlm.bash_watchdog.status() -> dict` / `rlm.bash_watchdog.snooze(target: int | str | BashHandle | BashSnapshot, minutes: float = 10.0, *, reason: str = "") -> dict` / `rlm.bash_watchdog.resolve(target: int | str | BashHandle | BashSnapshot, *, note: str = "") -> dict`: synchronous; inspect live/stalled background bash commands, suppress stall alerts for `minutes` (e.g. during quiet compiles or tests), or mark a stall handled until output resumes or exit (target by `pid`, `activity_id`, or handle; equivalents on a handle are `handle.snooze(minutes=10.0, *, reason="")` and `handle.resolve_stall(*, note="")`)
+- `rlm.ask(title: str, questions: list[dict] | dict | str, *, timeout_s: float | None = None) -> dict`: ask the user 1-10 structured questions/choices and return `{"answers", "custom", "dismissed"}` (plus `"reason"` on dismiss/timeout); call this whenever blocking user input, choice, or confirmation is needed instead of asking in plain text
+- `rlm.plan.write(steps: list) -> dict` / `rlm.plan.done(*steps: int, start_next: bool = False) -> dict` / `rlm.plan.start(*steps: int, complete_previous: bool = False) -> dict` / `rlm.plan.advance(step: int | None = None) -> dict` / `rlm.plan.skip(*steps: int, reason: str | None = None) -> dict` / `rlm.plan.show() -> dict | None` / `rlm.plan.clear() -> None`: durable live session roadmap for multi-step work (3+ distinct steps, up to 24 steps; coordinator-only writes, read-only `show()` in children; reconcile every step before the final answer)
+- `rlm.experiments.write(objective: str | dict, *, entries: list | None = None, baseline: str | None = None, primary_metric: str | dict | None = None, source: dict | None = None, decisions: list | None = None) -> dict` / `rlm.experiments.get() -> dict | None` / `rlm.experiments.clear() -> None`: durable live declarative experiment board for comparing >=2 competing approaches, ablations, models, or benchmark runs with measurable outcomes (point `source` at real JSON/JSONL/CSV files for live updates; keep each entry's `note` to a crisp 1-line takeaway; coordinator-only writes, read-only `get()` in children; never log routine coding or audit waves)
 
 ## Subagents
 
