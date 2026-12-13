@@ -382,7 +382,9 @@ async fn ensure_kernel_venv(
     }
     .await;
     drop(release_lock);
-    options.report("✓ ready");
+    if result.is_ok() {
+        options.report("✓ ready");
+    }
     result.map_err(|error| format_bootstrap_failure(&error))
 }
 

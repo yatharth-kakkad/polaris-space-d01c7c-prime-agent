@@ -1369,6 +1369,195 @@ async fn installing_a_skill_drops_records_displaced_by_distribution_identity() {
     );
 }
 
+#[cfg(unix)]
+fn write_fake_editable_install(
+    site_packages: &Path,
+    dist_name: &str,
+    direct_url_pkg: &Path,
+    pth_target: &Path,
+) {
+    let dist_prefix = dist_name.replace('-', "_");
+    let dist_info = site_packages.join(format!("{dist_prefix}-0.1.0.dist-info"));
+    std::fs::create_dir_all(&dist_info).unwrap();
+    let pth_name = format!("_editable_impl_{dist_prefix}.pth");
+    std::fs::write(
+        site_packages.join(&pth_name),
+        format!("{}\n", pth_target.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        dist_info.join("METADATA"),
+        format!("Metadata-Version: 2.1\nName: {dist_name}\nVersion: 0.1.0\n"),
+    )
+    .unwrap();
+    let file_url = url::Url::from_file_path(direct_url_pkg).unwrap();
+    std::fs::write(
+        dist_info.join("direct_url.json"),
+        serde_json::json!({
+            "url": file_url.as_str(),
+            "dir_info": {"editable": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dist_info.join("RECORD"),
+        format!(
+            "{pth_name},,\n{dist_prefix}-0.1.0.dist-info/METADATA,,\n{dist_prefix}-0.1.0.dist-info/direct_url.json,,\n"
+        ),
+    )
+    .unwrap();
+}
+
+/// When an editable skill's symlink target moves or its `.pth` points to a
+/// stale directory while `.bootstrap-version` still matches `package_path` and
+/// `pyproject_hash`, `editable_skill_links_current` must fail and
+/// `sync_python_skills` must relink the skill.
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_editable_pth_invalidates_readiness_and_triggers_relink() {
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join("venv");
+    let site_packages = venv.join("lib/python3.11/site-packages");
+    std::fs::create_dir_all(&site_packages).unwrap();
+
+    let v1 = dir.path().join("v1/plan");
+    let v2 = dir.path().join("v2/plan");
+    for version_dir in [&v1, &v2] {
+        std::fs::create_dir_all(version_dir.join("src/plan")).unwrap();
+        write_skill_pyproject(version_dir, "prime-ui-plan");
+    }
+    let linked = dir.path().join("skills/plan");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&v1, &linked).unwrap();
+
+    let recorded_skill = skill(
+        "plan",
+        linked.to_str().unwrap(),
+        &file_content_hash(&linked.join("pyproject.toml")),
+    );
+    write_bootstrap_version(&venv, "sha256:rt", std::slice::from_ref(&recorded_skill)).unwrap();
+    write_fake_editable_install(&site_packages, "prime-ui-plan", &linked, &v1.join("src"));
+
+    // Live link matching current target: healthy and sync is a no-op.
+    assert!(editable_skill_links_current(
+        &venv,
+        std::slice::from_ref(&recorded_skill)
+    ));
+
+    // Retarget the symlink to v2 (identical pyproject hash, same package_path string):
+    // `.pth` still points at v1/src, so readiness must fail and sync must reinstall.
+    std::fs::remove_file(&linked).unwrap();
+    std::os::unix::fs::symlink(&v2, &linked).unwrap();
+    assert!(
+        !editable_skill_links_current(&venv, std::slice::from_ref(&recorded_skill)),
+        "stale .pth pointing at the old symlink target must invalidate readiness"
+    );
+
+    let uv = fake_uv(
+        dir.path(),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            dir.path().join("uv.log").display()
+        ),
+    );
+    sync_python_skills(
+        &UvCommand {
+            executable: uv.to_str().unwrap(),
+            project: None,
+        },
+        &venv,
+        dir.path().join("python").as_path(),
+        dir.path().join("prime-agent-runtime").as_path(),
+        "sha256:rt",
+        std::slice::from_ref(&recorded_skill),
+        &EnsureKernelPythonOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let calls = uv_invocations(dir.path());
+    assert_eq!(
+        calls.len(),
+        1,
+        "stale .pth triggers one relink install: {calls:?}"
+    );
+    assert!(
+        calls[0].contains("--editable") && calls[0].contains(&linked.display().to_string()),
+        "sync relinks the stale editable skill: {calls:?}"
+    );
+}
+
+/// When a recorded skill's directory moves away (no longer exists) and is
+/// replaced by a skill with a different distribution name, `sync_python_skills`
+/// uninstalls the dead editable distribution instead of leaving its stale `.pth`
+/// behind in `site-packages`.
+#[cfg(unix)]
+#[tokio::test]
+async fn moved_skill_with_new_distribution_name_uninstalls_stale_editable_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join("venv");
+    let site_packages = venv.join("lib/python3.11/site-packages");
+    std::fs::create_dir_all(&site_packages).unwrap();
+
+    let old_path = dir.path().join("old/plan");
+    let new_path = dir.path().join("new/plan");
+    std::fs::create_dir_all(old_path.join("src/plan")).unwrap();
+    std::fs::create_dir_all(new_path.join("src/plan")).unwrap();
+    write_skill_pyproject(&old_path, "legacy-plan");
+    write_skill_pyproject(&new_path, "prime-ui-plan");
+
+    let old_skill = skill("plan", old_path.to_str().unwrap(), "old-hash");
+    let new_skill = skill("plan", new_path.to_str().unwrap(), "new-hash");
+    write_bootstrap_version(&venv, "sha256:rt", std::slice::from_ref(&old_skill)).unwrap();
+    write_fake_editable_install(
+        &site_packages,
+        "legacy-plan",
+        &old_path,
+        &old_path.join("src"),
+    );
+
+    // Simulate moving the directory away before the next session starts.
+    std::fs::remove_dir_all(&old_path).unwrap();
+
+    let uv = fake_uv(
+        dir.path(),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n",
+            dir.path().join("uv.log").display()
+        ),
+    );
+    sync_python_skills(
+        &UvCommand {
+            executable: uv.to_str().unwrap(),
+            project: None,
+        },
+        &venv,
+        dir.path().join("python").as_path(),
+        dir.path().join("prime-agent-runtime").as_path(),
+        "sha256:rt",
+        std::slice::from_ref(&new_skill),
+        &EnsureKernelPythonOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let calls = uv_invocations(dir.path());
+    assert_eq!(
+        calls.len(),
+        2,
+        "uninstall dead dist then install new skill: {calls:?}"
+    );
+    assert!(
+        calls[0].contains("uninstall") && calls[0].contains("legacy-plan"),
+        "dead editable distribution is uninstalled: {calls:?}"
+    );
+    assert!(
+        calls[1].contains("--editable") && calls[1].contains(&new_path.display().to_string()),
+        "new skill path is installed editably: {calls:?}"
+    );
+}
+
 /// Permission semantics need a non-root runner: `chmod` cannot deny root, so these
 /// tests skip as root and the gate harness runs the binary via `runuser` as a
 /// non-root user (a shared install dir readable but not writable, like the verifiers

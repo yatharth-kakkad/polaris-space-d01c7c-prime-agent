@@ -1,6 +1,9 @@
 //! The python-skill manifest concern: the pyproject parsing, and the normalization that
 //! deduplicates and resolves sibling-local dependencies.
 
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
 use super::{Digest, KernelPythonSkill, Path};
 
 /// One normalized skill as recorded in the bootstrap version file.
@@ -179,4 +182,291 @@ fn resolve_sibling_python_skill_dependency(
         }
     }
     None
+}
+
+/// Normalize a Python distribution name for `.dist-info` lookup: collapse runs
+/// of `-`, `_`, and `.` into `_` and lowercase (PEP 503 / PEP 427).
+fn normalize_dist_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_sep = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !last_sep {
+                out.push('_');
+                last_sep = true;
+            }
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            last_sep = false;
+        }
+    }
+    out
+}
+
+/// Resolve `path` through symlinks even when its trailing component(s) no longer
+/// exist on disk (for example after a skill directory was moved away).
+fn canonicalize_with_missing(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(current) {
+            for component in missing.into_iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+            return path.to_path_buf();
+        };
+        missing.push(name);
+        if parent.as_os_str().is_empty() {
+            return path.to_path_buf();
+        }
+        current = parent;
+    }
+}
+
+/// The venv's `site-packages` directory: Windows (`Lib/site-packages`,
+/// `lib/site-packages`) or Unix (`lib/python*/site-packages`).
+pub(super) fn site_packages_dir(venv: &Path) -> Option<PathBuf> {
+    for rel in ["Lib", "lib"] {
+        let candidate = venv.join(rel).join("site-packages");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    let entries = std::fs::read_dir(venv.join("lib")).ok()?;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if !entry.file_name().to_string_lossy().starts_with("python") {
+            continue;
+        }
+        let candidate = entry.path().join("site-packages");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(serde::Deserialize)]
+struct DirectUrl {
+    url: String,
+    #[serde(default)]
+    dir_info: Option<DirectUrlDirInfo>,
+}
+
+#[derive(serde::Deserialize)]
+struct DirectUrlDirInfo {
+    #[serde(default)]
+    editable: bool,
+}
+
+fn read_editable_direct_url_path(dist_info: &Path) -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(dist_info.join("direct_url.json")).ok()?;
+    let parsed: DirectUrl = serde_json::from_str(&raw).ok()?;
+    if !parsed.dir_info.is_some_and(|info| info.editable) {
+        return None;
+    }
+    url::Url::parse(&parsed.url)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+}
+
+fn read_dist_metadata_name(dist_info: &Path, fallback: &str) -> String {
+    if let Ok(text) = std::fs::read_to_string(dist_info.join("METADATA")) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Name:") {
+                let value = rest.trim();
+                if !value.is_empty() {
+                    return value.to_string();
+                }
+            }
+        }
+    }
+    fallback.replace('_', "-")
+}
+
+fn record_entry_path(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(&rest[..end]);
+    }
+    trimmed.split(',').next().filter(|value| !value.is_empty())
+}
+
+fn pth_file_points_to_package(site_packages: &Path, pth_path: &Path, expected_pkg: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(pth_path) else {
+        return false;
+    };
+    let mut saw_directive = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        saw_directive = true;
+        if trimmed.starts_with("import ") || trimmed.starts_with("import\t") {
+            continue;
+        }
+        let raw = Path::new(trimmed);
+        let target = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            site_packages.join(raw)
+        };
+        if !target.is_dir() {
+            return false;
+        }
+        if !crate::skills::loader::canonicalize_path(&target).starts_with(expected_pkg) {
+            return false;
+        }
+    }
+    saw_directive
+}
+
+/// One scan of `site-packages/*.dist-info` shared across all skills in a single
+/// readiness or sync pass.
+pub(super) struct SitePackagesEditableIndex {
+    site_packages: PathBuf,
+    dist_infos_by_name: HashMap<String, Vec<PathBuf>>,
+    editable_dists: Vec<(String, PathBuf)>,
+}
+
+impl SitePackagesEditableIndex {
+    pub(super) fn scan(venv: &Path) -> Option<Self> {
+        let site_packages = site_packages_dir(venv)?;
+        let mut dist_infos_by_name: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut editable_dists: Vec<(String, PathBuf)> = Vec::new();
+        let entries = std::fs::read_dir(&site_packages).ok()?;
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            let Some(stem) = file_name.strip_suffix(".dist-info") else {
+                continue;
+            };
+            let Some((raw_dist, _version)) = stem.split_once('-') else {
+                continue;
+            };
+            let normalized = normalize_dist_name(raw_dist);
+            let dist_info = entry.path();
+            if let Some(target) = read_editable_direct_url_path(&dist_info) {
+                let dist_name = read_dist_metadata_name(&dist_info, raw_dist);
+                editable_dists.push((dist_name, canonicalize_with_missing(&target)));
+            }
+            dist_infos_by_name
+                .entry(normalized)
+                .or_default()
+                .push(dist_info);
+        }
+        Some(Self {
+            site_packages,
+            dist_infos_by_name,
+            editable_dists,
+        })
+    }
+
+    /// True when `skill` has a single editable `.dist-info` in `site-packages`
+    /// whose `direct_url.json` and recorded `.pth` file(s) point at `skill`'s
+    /// current canonical package directory.
+    pub(super) fn skill_link_current(&self, skill: &BootstrapPythonSkill) -> bool {
+        let expected_pkg = crate::skills::loader::canonicalize_path(Path::new(&skill.package_path));
+        if !expected_pkg.is_dir() {
+            return false;
+        }
+        let dist_key = normalize_dist_name(&read_python_skill_project_name(skill));
+        let Some(matches) = self.dist_infos_by_name.get(&dist_key) else {
+            return false;
+        };
+        if matches.len() != 1 {
+            return false;
+        }
+        let dist_info = &matches[0];
+        let Some(direct_url_path) = read_editable_direct_url_path(dist_info) else {
+            return false;
+        };
+        if !direct_url_path.is_dir()
+            || crate::skills::loader::canonicalize_path(&direct_url_path) != expected_pkg
+        {
+            return false;
+        }
+        let Ok(record) = std::fs::read_to_string(dist_info.join("RECORD")) else {
+            return false;
+        };
+        let pth_entries: Vec<&str> = record
+            .lines()
+            .filter_map(record_entry_path)
+            .filter(|entry| {
+                Path::new(entry)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pth"))
+            })
+            .collect();
+        if pth_entries.is_empty() {
+            return false;
+        }
+        pth_entries.iter().all(|rel| {
+            let pth_path = self.site_packages.join(rel);
+            pth_path.is_file()
+                && pth_file_points_to_package(&self.site_packages, &pth_path, &expected_pkg)
+        })
+    }
+
+    /// Editable distribution names still installed in `site-packages` whose
+    /// `direct_url.json` points to a recorded skill directory that no longer
+    /// exists on disk (excluding distributions already being reinstalled).
+    pub(super) fn stale_dists_for_removed_paths(
+        &self,
+        removed_skills: &[BootstrapPythonSkill],
+        installing_projects: &HashSet<String>,
+    ) -> Vec<String> {
+        if removed_skills.is_empty() {
+            return Vec::new();
+        }
+        let removed_paths: HashSet<PathBuf> = removed_skills
+            .iter()
+            .map(|skill| canonicalize_with_missing(Path::new(&skill.package_path)))
+            .collect();
+        let mut stale = Vec::new();
+        for (dist_name, target) in &self.editable_dists {
+            if !removed_paths.contains(target) {
+                continue;
+            }
+            if installing_projects.contains(&normalize_project_name(dist_name)) {
+                continue;
+            }
+            if !stale.contains(dist_name) {
+                stale.push(dist_name.clone());
+            }
+        }
+        stale
+    }
+}
+
+/// True when every skill in `python_skills` has a live editable link in `venv`
+/// pointing at its current canonical package directory. When `venv` has no
+/// `site-packages` directory (synthetic tests), defer to `.bootstrap-version`.
+pub(super) fn editable_skill_links_current(
+    venv: &Path,
+    python_skills: &[BootstrapPythonSkill],
+) -> bool {
+    if python_skills.is_empty() {
+        return true;
+    }
+    let Some(index) = SitePackagesEditableIndex::scan(venv) else {
+        return true;
+    };
+    python_skills
+        .iter()
+        .all(|skill| index.skill_link_current(skill))
 }
