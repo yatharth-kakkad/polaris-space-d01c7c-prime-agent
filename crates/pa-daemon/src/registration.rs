@@ -57,6 +57,9 @@ pub struct RegistrationHandle {
     /// Set when the supervisor definitively rejected this worker's identity: the worker runtime
     /// watches it to retire instead of serving on with no daemon able to reach it.
     retired: Arc<tokio::sync::Notify>,
+    /// Wakes a sleeping backoff retry immediately once a replacement supervisor
+    /// is detected listening on the supervisor socket.
+    wake_reconnect: Arc<tokio::sync::Notify>,
     /// Monotonic counter incremented after each successful `connect_and_register`
     /// (boot registration and every reconnect after a supervisor restart).
     registered: tokio::sync::watch::Sender<u64>,
@@ -73,6 +76,12 @@ impl RegistrationHandle {
         let _ = self
             .tx
             .send(RegistrationSignal::SessionCreated { session_id });
+    }
+
+    /// Wake the registration backoff sleep immediately because a supervisor is
+    /// now reachable on the configured socket.
+    pub fn notify_supervisor_available(&self) {
+        self.wake_reconnect.notify_one();
     }
 
     /// Resolve once the supervisor definitively rejected this identity.
@@ -113,6 +122,7 @@ pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
     };
     let session_id = Arc::new(std::sync::Mutex::new(None));
     let retired = Arc::new(tokio::sync::Notify::new());
+    let wake_reconnect = Arc::new(tokio::sync::Notify::new());
     let (registered, _) = tokio::sync::watch::channel(0u64);
     let (tx, rx) = mpsc::unbounded_channel();
     let task = RegistrationTask {
@@ -120,6 +130,7 @@ pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
         identity,
         session_id: Arc::clone(&session_id),
         retired: Arc::clone(&retired),
+        wake_reconnect: Arc::clone(&wake_reconnect),
         registered: registered.clone(),
         signals: rx,
     };
@@ -130,6 +141,7 @@ pub fn start(config: &WorkerConfig) -> Option<RegistrationHandle> {
         session_id,
         tx,
         retired,
+        wake_reconnect,
         registered,
     })
 }
@@ -141,6 +153,7 @@ struct RegistrationTask {
     /// Shared with the handle: set once the supervisor's rejection of
     /// this identity is definitive, so the worker runtime can retire.
     retired: Arc<tokio::sync::Notify>,
+    wake_reconnect: Arc<tokio::sync::Notify>,
     registered: tokio::sync::watch::Sender<u64>,
     signals: mpsc::UnboundedReceiver<RegistrationSignal>,
 }
@@ -192,8 +205,14 @@ impl RegistrationTask {
                     ));
                 }
             }
-            tokio::time::sleep(Duration::from_millis(backoff)).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF_MS);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(backoff)) => {
+                    backoff = (backoff * 2).min(MAX_BACKOFF_MS);
+                }
+                () = self.wake_reconnect.notified() => {
+                    backoff = BASE_BACKOFF_MS;
+                }
+            }
         }
     }
 
@@ -757,6 +776,7 @@ mod tests {
             },
             session_id: Arc::new(std::sync::Mutex::new(None)),
             retired: Arc::new(tokio::sync::Notify::new()),
+            wake_reconnect: Arc::new(tokio::sync::Notify::new()),
             registered: tokio::sync::watch::channel(0u64).0,
             signals,
         };

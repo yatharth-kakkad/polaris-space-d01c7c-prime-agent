@@ -108,6 +108,17 @@ pub(crate) async fn reap_predecessors(supervisor: &Arc<Supervisor>) {
 /// its routed `shutdown`) on the `STOP_FORCE_TIMEOUT` budget, not the boot reap's fast
 /// verify. `None` as the start id trusts liveness alone.
 pub(crate) async fn stop_process(pid: u32, start_id: Option<String>) -> ReapOutcome {
+    stop_process_with_budgets(pid, start_id, TERM_GRACE, STOP_FORCE_TIMEOUT).await
+}
+
+/// Stop one worker process with explicit SIGTERM grace and post-SIGKILL verify
+/// budgets (used by bounded supervisor signal-drain escalation).
+pub(crate) async fn stop_process_with_budgets(
+    pid: u32,
+    start_id: Option<String>,
+    term_grace: Duration,
+    kill_verify: Duration,
+) -> ReapOutcome {
     stop_target_within(
         &ReapTarget {
             pid,
@@ -115,8 +126,8 @@ pub(crate) async fn stop_process(pid: u32, start_id: Option<String>) -> ReapOutc
             worker_socket: None,
             kind: ReapKind::Worker,
         },
-        TERM_GRACE,
-        STOP_FORCE_TIMEOUT,
+        term_grace,
+        kill_verify,
     )
     .await
 }

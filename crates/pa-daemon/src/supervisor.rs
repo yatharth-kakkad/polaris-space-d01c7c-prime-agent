@@ -417,6 +417,11 @@ impl Supervisor {
             });
         }
         socket::prepare_socket_path(&self.options.socket_path).await?;
+        // Declared BEFORE `listener`: Rust drops locals in reverse declaration
+        // order, so on graceful return, `?` error, or panic unwind `listener`
+        // closes first and this RAII guard then unlinks `daemon.sock` if its
+        // inode still matches this supervisor's bind and no live listener serves it.
+        let mut socket_guard = socket::SupervisorSocketGuard::new(self.options.socket_path.clone());
         let listener = bind_transport(&self.options.socket_path)
             .await
             .with_context(|| {
@@ -431,30 +436,20 @@ impl Supervisor {
         // `restrictDaemonSocketPath`): the exit cleanup below compares
         // against THIS value, never a fresh read, so a successor's file
         // at the same path survives this supervisor's exit.
-        *self.bound_socket_identity.lock().unwrap() =
-            socket::socket_identity(&self.options.socket_path);
-        if let Err(error) = socket::restrict_socket_path(&self.options.socket_path) {
-            drop(listener);
-            let identity = self.bound_socket_identity.lock().unwrap().clone();
-            socket::cleanup_socket_path_after_close(&self.options.socket_path, identity);
-            return Err(error);
-        }
-        match crate::compaction_supervision::TerminalCompactionJournal::open(
+        let bound_identity = socket::socket_identity(&self.options.socket_path);
+        self.bound_socket_identity
+            .lock()
+            .unwrap()
+            .clone_from(&bound_identity);
+        socket_guard.arm(bound_identity);
+        socket::restrict_socket_path(&self.options.socket_path)?;
+        let journal = crate::compaction_supervision::TerminalCompactionJournal::open(
             &self.descriptor_dir.join("compaction-supervision.jsonl"),
-        ) {
-            Ok(journal) => {
-                *self
-                    .compaction_journal
-                    .lock()
-                    .expect("compaction journal lock") = Some(journal);
-            }
-            Err(error) => {
-                drop(listener);
-                let identity = self.bound_socket_identity.lock().unwrap().clone();
-                socket::cleanup_socket_path_after_close(&self.options.socket_path, identity);
-                return Err(error);
-            }
-        }
+        )?;
+        *self
+            .compaction_journal
+            .lock()
+            .expect("compaction journal lock") = Some(journal);
         self.log
             .append(&format!("supervisor started pid {}", std::process::id()));
         match open_file_limit {
@@ -574,14 +569,10 @@ impl Supervisor {
         }
 
         accept_loop::serve(&self, listener).await?;
-        // The accept loop OWNED the listener, so its return already
-        // closed it (TS daemon-supervisor.ts:7436-7491 awaits the
-        // "daemon server" close step before the "daemon socket" cleanup
-        // step): the cleanup below probes the path with the owner's
-        // listener provably closed, so a successor's live socket at the
-        // path survives even a poisoned bind-time capture.
-        let expected_identity = self.bound_socket_identity.lock().unwrap().clone();
-        socket::cleanup_socket_path_after_close(&self.options.socket_path, expected_identity);
+        // The accept loop OWNED the listener, so its return already closed it;
+        // drop the RAII socket guard now (before telemetry flush) so `daemon.sock`
+        // is unlinked immediately while still sparing any replacement supervisor.
+        drop(socket_guard);
         self.flush_telemetry_on_exit().await;
         Ok(())
     }

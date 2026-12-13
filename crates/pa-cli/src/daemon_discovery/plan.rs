@@ -34,9 +34,13 @@ pub(crate) fn plan_reap(daemons: &[DaemonInfo], force: bool) -> Vec<ReapAction> 
     daemons
         .iter()
         .map(|daemon| {
-            // An orphan socket file has no owning process, so removing it is safe even
-            // on the default path (a stale daemon.sock left by a crash).
-            if daemon.status == DaemonStatus::OrphanFile {
+            // An orphan socket file — or an unreachable socket with no live
+            // listener process (e.g. a dead default daemon.sock left behind
+            // alongside tracked worker descriptors) — has no owning supervisor,
+            // so removing it is safe once re-probed as ECONNREFUSED.
+            if daemon.status == DaemonStatus::OrphanFile
+                || (daemon.status == DaemonStatus::Unreachable && daemon.pid.is_none())
+            {
                 return ReapAction {
                     kind: ReapActionKind::RemoveFile,
                     daemon: daemon.clone(),
@@ -205,6 +209,31 @@ mod tests {
         assert_eq!(actions[1].daemon.socket_path, PathBuf::from("/d/current"));
         assert_eq!(actions[2].reason.as_deref(), Some("has 3 session(s)"));
         assert_eq!(actions[3].reason.as_deref(), Some("has unknown session(s)"));
+    }
+
+    #[test]
+    fn reap_removes_dead_default_socket_without_listener_but_keeps_held_default() {
+        let mut dead_default = daemon("/d/default", DaemonStatus::Unreachable, true, None, None);
+        dead_default.has_tracked_workers = Some(true);
+        let held_default = daemon("/d/held", DaemonStatus::Unreachable, true, Some(42), None);
+        let live_default = daemon("/d/live", DaemonStatus::Current, true, Some(43), Some(0));
+        let actions = plan_reap(&[dead_default, held_default, live_default], false);
+        assert_eq!(
+            kinds(&actions),
+            vec![
+                ReapActionKind::RemoveFile,
+                ReapActionKind::Skip,
+                ReapActionKind::Skip,
+            ]
+        );
+        assert_eq!(
+            actions[1].reason.as_deref(),
+            Some("default background service")
+        );
+        assert_eq!(
+            actions[2].reason.as_deref(),
+            Some("default background service")
+        );
     }
 
     #[test]

@@ -246,8 +246,25 @@ impl Supervisor {
         } else {
             true
         };
-        let alive = (descriptor.stop_requested_at.is_none() || recorded_process_alive)
+        let mut alive = (descriptor.stop_requested_at.is_none() || recorded_process_alive)
             && socket::can_connect(&socket_path, Duration::from_millis(500)).await;
+        // If the first short probe missed while the recorded worker process is
+        // still provably live (e.g. heavy CPU load right after a supervisor
+        // restart), retry once with a wider budget before ever concluding dead
+        // and restoring from disk.
+        if !alive && descriptor.stop_requested_at.is_none() && descriptor.pid > 0 {
+            let pid = descriptor.pid as u32;
+            let expected = descriptor.process_start_id.clone();
+            let proc_live = tokio::task::spawn_blocking(move || {
+                pa_types::platform::process::RecordedProcess::probe(pid, expected.as_deref())
+                    == pa_types::platform::process::RecordedProcess::Live
+            })
+            .await
+            .unwrap_or(false);
+            if proc_live {
+                alive = socket::can_connect(&socket_path, Duration::from_millis(1_500)).await;
+            }
+        }
         let pid = descriptor.pid;
         let orphan_generation = super::supervision::OrphanGeneration::from_descriptor(&descriptor);
         let journal_path = PathBuf::from(&descriptor.recovery_journal_path);
@@ -270,6 +287,15 @@ impl Supervisor {
                 .connect_worker(&resident, worker_connect_deadline())
                 .await;
             if adopted.is_ok() {
+                // Refresh missing process_start_id after worker_auth proved the
+                // live worker is authentic so shutdown escalation can always
+                // verify its identity.
+                if pid > 0 {
+                    let mut desc = resident.descriptor.lock().await;
+                    if desc.process_start_id.is_none() {
+                        desc.process_start_id = crate::protocol::process_start_id(pid as u32);
+                    }
+                }
                 // The boot reconciliation: the adopted worker may already serve a superseded
                 // session the persisted record never learned. Pull the live state BEFORE the
                 // routing opens — the roster write carries the identity follow, so the record
@@ -431,16 +457,28 @@ impl Supervisor {
         };
         // Serialize against descriptor adoption for the same worker.
         let guard = self.registry.adoption_guard(active_session_id).await;
-        let (resident, re_arm_monitor) = match self.registry.get(active_session_id).await {
+        let (resident, re_arm_monitor, needs_reconnect) = match self
+            .registry
+            .get(active_session_id)
+            .await
+        {
             Some(resident) => {
                 // The monitor ownership reads before this registration's
                 // descriptor update overwrites the pid: a registrant naming
                 // a different process than the watched one takes the resident.
-                let pid_changed = resident.descriptor.lock().await.pid != *pid;
-                (resident, pid_changed)
+                let (pid_changed, socket_changed) = {
+                    let desc = resident.descriptor.lock().await;
+                    (desc.pid != *pid, desc.socket_path != *socket_path)
+                };
+                let disconnected = resident.cmd_tx.lock().await.is_none();
+                // Only reconnect an already-ready resident (epoch 2+ or adopted):
+                // a freshly launching worker's `launch_worker` owns its initial connect.
+                let needs_reconnect = resident.route_state().session_ready
+                    && (disconnected || pid_changed || socket_changed);
+                (resident, pid_changed, needs_reconnect)
             }
             None => match self.adopt_registered_worker(&registration, token).await {
-                Ok(resident) => (resident, false),
+                Ok(resident) => (resident, false, false),
                 Err(error) => {
                     let message = format!("{error:#}");
                     // The definitive unknown-worker refusal is observable (log + telemetry)
@@ -537,6 +575,16 @@ impl Supervisor {
         // (boot adoption can watch a stale on-disk pid): arm the monitor for
         // the registrant. The generation claim retires the stale watch at its
         // exit check.
+        if needs_reconnect {
+            if let Err(error) = self
+                .connect_worker(&resident, worker_connect_deadline())
+                .await
+            {
+                self.log_line(&format!(
+                    "session worker {active_session_id} reconnect during registration failed: {error:#}"
+                ));
+            }
+        }
         if re_arm_monitor {
             self.spawn_monitor(Arc::clone(&resident), None, *pid, orphan_generation);
         }
@@ -717,7 +765,7 @@ impl Supervisor {
             orphan_generation,
         );
         self.log_line(&format!(
-            "adopted session worker {worker_id} via self-registration"
+            "adopted session worker {worker_id} via self-registration (was alive: true)"
         ));
         Ok(resident)
     }

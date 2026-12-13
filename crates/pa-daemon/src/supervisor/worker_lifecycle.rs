@@ -412,6 +412,13 @@ impl Supervisor {
                 return Err(error);
             }
         };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            let mut child = child;
+            let _ = child.kill().await;
+            self.registry.remove(&worker_id).await;
+            let _ = std::fs::remove_file(&descriptor_path);
+            return Err(anyhow!("Supervisor is shutting down"));
+        }
         if let Err(error) = self.connect_worker(&resident, deadline).await {
             let mut child = child;
             let _ = child.kill().await;
@@ -829,6 +836,18 @@ impl Supervisor {
         resident: &Arc<ResidentWorker>,
         keep_interrupted_work: bool,
     ) -> bool {
+        self.retire_worker_after_stop_with_budgets(resident, keep_interrupted_work, None)
+            .await
+    }
+
+    /// [`Self::retire_worker_after_stop`] with optional custom SIGTERM-grace and
+    /// post-SIGKILL verify budgets (used by bounded supervisor signal-drain shutdown).
+    pub(super) async fn retire_worker_after_stop_with_budgets(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        keep_interrupted_work: bool,
+        escalation_budgets: Option<(Duration, Duration)>,
+    ) -> bool {
         let (pid, start_id, recovery_journal_path, no_session) = {
             let descriptor = resident.descriptor.lock().await;
             (
@@ -844,7 +863,19 @@ impl Supervisor {
         let alive_unverified = (start_id.is_none()
             || crate::lease::get_process_start_id(pid).is_none())
             && crate::lease::is_process_alive(pid).unwrap_or(false);
-        match crate::boot_reap::stop_process(pid, start_id.clone()).await {
+        let outcome = match escalation_budgets {
+            Some((term_grace, kill_verify)) => {
+                crate::boot_reap::stop_process_with_budgets(
+                    pid,
+                    start_id.clone(),
+                    term_grace,
+                    kill_verify,
+                )
+                .await
+            }
+            None => crate::boot_reap::stop_process(pid, start_id.clone()).await,
+        };
+        match outcome {
             crate::boot_reap::ReapOutcome::Survived => {
                 self.log_line(&format!(
                     "session worker {} survived the shutdown escalation; descriptor tombstoned for the next boot",

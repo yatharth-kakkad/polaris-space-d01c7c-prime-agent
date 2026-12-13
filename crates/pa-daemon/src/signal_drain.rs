@@ -47,8 +47,10 @@ pub(crate) fn install(supervisor: Arc<Supervisor>) -> impl std::future::Future<O
             if !supervisor.begin_signal_drain() {
                 supervisor
                     .log_line("received shutdown signal while already shutting down; forcing exit");
-                // Forced exit skips teardown: a worker wedged in its settle
-                // must not hold the operator's second demand hostage.
+                // Forced exit skips graceful settle, but still performs a
+                // bounded best-effort kill of surviving workers + inode-guarded
+                // socket unlink so neither orphans nor a stale daemon.sock leak.
+                supervisor.force_exit_cleanup().await;
                 std::process::exit(0);
             }
         }

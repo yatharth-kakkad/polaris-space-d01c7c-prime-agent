@@ -65,10 +65,14 @@ pub const WORKER_SOCKET_ENV: &str = "PRIME_AGENT_INTERNAL_DAEMON_WORKER_SOCKET";
 /// Telemetry opt-out (supervisor passes the create's `telemetryDisabled`, TS parity).
 pub const WORKER_TELEMETRY_DISABLED_ENV: &str =
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER_TELEMETRY_DISABLED";
-/// Supervisor-lost exit window (ms): a worker whose supervisor socket stays
-/// unreachable for this long exits instead of lingering orphaned.
+/// Supervisor-lost exit window (ms): an idle worker whose supervisor socket
+/// stays unreachable for this long exits instead of lingering orphaned.
 pub const WORKER_SUPERVISOR_LOST_EXIT_MS_ENV: &str =
     "PRIME_AGENT_INTERNAL_WORKER_SUPERVISOR_LOST_EXIT_MS";
+/// Bounded hard cap (ms) for a busy worker whose supervisor stays unreachable
+/// when replacement-supervisor launch cannot recover.
+pub const WORKER_SUPERVISOR_LOST_BUSY_CAP_MS_ENV: &str =
+    "PRIME_AGENT_INTERNAL_WORKER_SUPERVISOR_LOST_BUSY_CAP_MS";
 
 /// The worker identity/handshake set the supervisor stamps on a worker
 /// spawn ([`crate::descriptor::worker_launch_env`]), minus the public
@@ -104,5 +108,13 @@ const INHERITED_WORKER_ENV: &[&str] = &[
 pub fn strip_inherited_worker_env() {
     for key in INHERITED_WORKER_ENV {
         std::env::remove_var(key);
+    }
+}
+
+/// Remove [`INHERITED_WORKER_ENV`] from a child `Command` before spawning a
+/// replacement supervisor from inside a worker process.
+pub(crate) fn strip_inherited_worker_env_from(command: &mut std::process::Command) {
+    for key in INHERITED_WORKER_ENV {
+        command.env_remove(key);
     }
 }

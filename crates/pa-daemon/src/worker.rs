@@ -64,11 +64,13 @@ use turn::TurnRunner;
 
 mod commands;
 
+pub(crate) use env::strip_inherited_worker_env_from;
 pub use env::{
     strip_inherited_worker_env, WORKER_ACTIVE_SESSION_ID_ENV, WORKER_CWD_ENV,
     WORKER_DECISION_CHILD_ENV, WORKER_INSTANCE_ID_ENV, WORKER_RECOVERY_JOURNAL_ENV,
-    WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV, WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
-    WORKER_SUPERVISOR_SOCKET_ENV, WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
+    WORKER_ROLE_ENV, WORKER_SCRIPT_ENV, WORKER_SOCKET_ENV, WORKER_SUPERVISOR_LOST_BUSY_CAP_MS_ENV,
+    WORKER_SUPERVISOR_LOST_EXIT_MS_ENV, WORKER_SUPERVISOR_SOCKET_ENV,
+    WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
 };
 use serde_json::Map;
 pub(crate) use session_core::SessionCore;
@@ -1076,6 +1078,14 @@ impl Worker {
     /// which precedes this confirmation, so a bound listener's own
     /// cleanup always reads a captured identity, never the gap's
     /// `None`.
+    /// Wake the registration loop immediately after a replacement supervisor
+    /// becomes reachable so this worker re-registers without waiting out backoff.
+    pub(crate) fn notify_supervisor_available(&self) {
+        if let Some(registration) = &self.registration {
+            registration.notify_supervisor_available();
+        }
+    }
+
     pub(crate) async fn close_listener_then_cleanup_socket(&self) {
         self.listener_close_requested.notify_one();
         self.listener_closed.notified().await;
