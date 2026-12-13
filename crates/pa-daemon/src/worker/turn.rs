@@ -1045,6 +1045,11 @@ impl TurnRunner {
                             "source": source.as_str(),
                         })]
                     }
+                    EngineEvent::SessionModelApplied(applied) => {
+                        crate::session_model_control::apply_session_model_event_to_core_locked(
+                            &mut core, &applied,
+                        )
+                    }
                     // The loop's run-boundary frames (TS `agent_start`/
                     // `agent_end`): the run's whole message set rides
                     // `agent_end` (one frame per agent run — retried and

@@ -370,6 +370,48 @@ impl AgentSessionEngine {
         *self.subagent_effort.read().expect("subagent effort lock")
     }
 
+    /// Current session-level subagent model override (`provider/model-id`), if set.
+    #[must_use]
+    pub fn subagent_model(&self) -> Option<String> {
+        self.subagent_model
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Update or clear the session-level subagent model override and mirror it
+    /// onto the child-sessions host so subsequent `rlm.spawn` calls use it.
+    pub fn set_subagent_model(&self, model: Option<String>) {
+        self.subagent_model
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&model);
+        if let Some(children) = &self.children {
+            children.set_subagent_model(model);
+        }
+    }
+
+    /// Current active service tier configured on the engine.
+    #[must_use]
+    pub fn active_service_tier(&self) -> Option<pa_types::ai::ServiceTier> {
+        *self
+            .service_tier
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Install the worker's [`SessionModelHost`] bridge (bound onto every built
+    /// core session's `TurnBoundaryRequests`).
+    pub fn set_session_model_host(
+        &self,
+        host: std::sync::Arc<dyn pa_core::session_engine::turn_boundary::SessionModelHost>,
+    ) {
+        *self
+            .session_model_host
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    }
+
     /// Whether this session runs as a refinement child: the fixed-prompt
     /// lane that refuses spawns, so its identity must never resolve a
     /// delegation-effort layer.

@@ -1097,8 +1097,17 @@ def _roles(role: str | tuple[str, ...]) -> list[str]:
     return [role] if isinstance(role, str) else list(role)
 
 
+_UNSET: Any = object()
+
+
+def _non_empty_str_arg(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string.")
+    return value.strip()
+
+
 class _RLMSessionNamespace:
-    """A session's transcript as data: ``await rlm.session.messages()``."""
+    """Session transcript and model controls: ``await rlm.session.messages()``, ``get_model()``, ``set_model()``."""
 
     async def messages(
         self,
@@ -1149,6 +1158,69 @@ class _RLMSessionNamespace:
         """Return how many messages of the transcript match ``role`` (``agent`` as in ``messages``)."""
         reply = await _read_transcript(0, 0, _roles(role), agent)
         return reply["total"]
+
+    async def get_model(self) -> dict[str, Any]:
+        """Return this session's current model, thinking, subagent, and service-tier state.
+
+        Read-only; works in both coordinator (depth 0) and child sessions.
+        Returns ``{model, provider, model_id, model_name, thinking,
+        available_thinking_levels, subagent_model, subagent_depth,
+        service_tier, busy, pending}``.
+        """
+        return await host_request("rlm.session.get_model", {})
+
+    async def set_model(
+        self,
+        *,
+        model: str | None = None,
+        thinking: str | None = None,
+        subagent_model: Any = _UNSET,
+        subagent_depth: int | None = None,
+        service_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect/validate and change this session's model, thinking, subagent, or tier settings.
+
+        Coordinator-only (depth 0; child agents fail with a clear error).
+        Validates target models against the live catalog immediately and
+        dynamically clamps unsupported ``thinking`` levels to the target
+        model's supported range with an explanatory ``note``. Applies
+        immediately when idle, or merges onto the turn-boundary queue when busy
+        and returns ``status: "scheduled_on_turn_end"`` with ``pending``.
+
+        Pass ``subagent_model=None`` or ``subagent_model="inherit"`` to clear a
+        subagent model override back to inheriting the session model.
+        """
+        payload: dict[str, Any] = {}
+        if model is not None:
+            payload["model"] = _non_empty_str_arg(model, "model")
+        if thinking is not None:
+            payload["thinking"] = _non_empty_str_arg(thinking, "thinking").lower()
+        if subagent_model is not _UNSET:
+            if subagent_model is None:
+                payload["subagent_model"] = None
+            elif isinstance(subagent_model, str):
+                cleaned = subagent_model.strip()
+                if cleaned.lower() in ("", "inherit", "default", "none"):
+                    payload["subagent_model"] = None
+                else:
+                    payload["subagent_model"] = cleaned
+            else:
+                raise TypeError(
+                    "subagent_model must be a 'provider/model' string, 'inherit', or None."
+                )
+        if subagent_depth is not None:
+            if isinstance(subagent_depth, bool) or not isinstance(subagent_depth, int):
+                raise TypeError("subagent_depth must be a non-negative integer.")
+            if subagent_depth < 0:
+                raise ValueError("subagent_depth must be a non-negative integer.")
+            payload["subagent_depth"] = subagent_depth
+        if service_tier is not None:
+            payload["service_tier"] = _non_empty_str_arg(service_tier, "service_tier").lower()
+        if not payload:
+            raise ValueError(
+                "Specify at least one setting to change: model, thinking, subagent_model, subagent_depth, or service_tier."
+            )
+        return await host_request("rlm.session.set_model", payload)
 
 
 async def _read_transcript(

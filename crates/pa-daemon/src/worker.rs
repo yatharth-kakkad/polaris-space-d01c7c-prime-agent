@@ -956,6 +956,14 @@ impl Worker {
                 std::sync::Arc::clone(&inbox_arrivals),
                 config.agent_dir.clone(),
             );
+            engine.set_session_model_host(std::sync::Arc::new(
+                crate::session_model_control::DaemonSessionModelHost::new(
+                    std::sync::Arc::downgrade(engine),
+                    Arc::clone(&core),
+                    Arc::clone(&events),
+                    roster_pushes.clone(),
+                ),
+            ));
         }
         // The worker's post-drain inbox seam: every session build copies
         // it onto the freshly opened store, and the kernel's read handler

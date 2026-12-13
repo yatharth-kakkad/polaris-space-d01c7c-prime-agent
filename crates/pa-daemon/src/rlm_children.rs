@@ -31,7 +31,7 @@ use retirement::Retirement;
 use run_state::{RunEvent, RunState, RunVerdict};
 
 use crate::rlm_child_model::{
-    assert_thinking_supported, cap_text, compact_rlm_text, resolve_child_cwd, resolve_child_model,
+    cap_text, clamp_child_thinking, compact_rlm_text, resolve_child_cwd, resolve_child_model,
     rlm_child_label, ANSWER_TEXT_MAX_CHARS,
 };
 use crate::supervisor_link::SupervisorLink;
@@ -412,6 +412,9 @@ struct SupervisorChildSessionsInner {
     identity: std::sync::Mutex<ParentIdentity>,
     /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
     board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Optional session-level subagent model override (`provider/id`); used
+    /// when `rlm.spawn` omits `model=`, falling back to `identity.model` when `None`.
+    subagent_model: std::sync::Mutex<Option<String>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent
     /// worker (re-)registers with the supervisor so a restarted supervisor's
@@ -659,6 +662,7 @@ impl SupervisorChildSessions {
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 board_path: std::sync::Mutex::new(None),
+                subagent_model: std::sync::Mutex::new(None),
                 children,
                 outcome_epoch,
                 outcome_queue,
@@ -1159,6 +1163,25 @@ impl SupervisorChildSessions {
     /// Panics when the identity mutex is poisoned.
     pub fn set_model(&self, model: String) {
         self.inner.identity.lock().expect("identity lock").model = Some(model);
+    }
+
+    /// Set or clear the session's subagent default model override (`provider/id`).
+    pub fn set_subagent_model(&self, model: Option<String>) {
+        *self
+            .inner
+            .subagent_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
+    }
+
+    /// Current session-level subagent model override, if any.
+    #[must_use]
+    pub fn subagent_model(&self) -> Option<String> {
+        self.inner
+            .subagent_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Set the session's RLM depth bound: the registry is the bound every

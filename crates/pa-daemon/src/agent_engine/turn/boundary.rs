@@ -32,12 +32,54 @@ impl AgentSessionEngine {
     /// turn boundary, compaction first, then refinement. A consumed
     /// compaction stops the run on purpose; the model resumes on the next
     /// prompt.
-    pub(super) fn run_turn_boundary(
+    pub(crate) fn run_turn_boundary(
         &self,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> BoundaryRun {
         // Fast path: nothing scheduled (the common turn).
         let has_pending = {
+            let guard = self.session.blocking_lock();
+            match guard.as_deref() {
+                Some(engine) => self.runtime.block_on(async {
+                    engine.turn_boundary.model_change_pending().await
+                        || engine.turn_boundary.compaction_scheduled().await
+                        || engine.turn_boundary.refine_pending().await
+                }),
+                None => false,
+            }
+        };
+        if !has_pending {
+            return BoundaryRun::Proceed;
+        }
+        // Apply any scheduled `rlm.session.set_model` change first so the
+        // switched model/thinking/subagent/tier settings take effect atomically
+        // at the turn boundary before compaction/refinement or the next turn.
+        {
+            let pending_model = {
+                let guard = self.session.blocking_lock();
+                match guard.as_deref() {
+                    Some(engine) => self
+                        .runtime
+                        .block_on(async { engine.turn_boundary.take_model_change().await }),
+                    None => None,
+                }
+            };
+            if let Some(pending) = pending_model {
+                match self.apply_session_model_change(pending) {
+                    Ok(applied) => {
+                        if !emit(EngineEvent::SessionModelApplied(applied.event)) {
+                            return BoundaryRun::Cancelled;
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("pa-daemon: scheduled session model change failed: {error:#}");
+                    }
+                }
+            }
+        }
+        // If only a model change was scheduled, we are done without resolving a
+        // compaction/refinement target.
+        let has_compact_or_refine = {
             let guard = self.session.blocking_lock();
             match guard.as_deref() {
                 Some(engine) => self.runtime.block_on(async {
@@ -47,7 +89,7 @@ impl AgentSessionEngine {
                 None => false,
             }
         };
-        if !has_pending {
+        if !has_compact_or_refine {
             return BoundaryRun::Proceed;
         }
         // The session's live model, never a fresh startup-chain resolution

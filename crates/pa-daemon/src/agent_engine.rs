@@ -203,6 +203,12 @@ pub struct AgentSessionEngine {
     /// settings default): the prompt layer's input and the spawn
     /// step-down seed. `None` is a session without the knob.
     subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
+    /// Session-level subagent model override (`provider/model-id`), seeded from
+    /// settings `subagentDefaultModel` and mutated by `rlm.session.set_model`.
+    pub(crate) subagent_model: std::sync::RwLock<Option<String>>,
+    /// Worker-installed bridge for `rlm.session.get_model` / `rlm.session.set_model`.
+    pub(crate) session_model_host:
+        std::sync::Mutex<Option<Arc<dyn pa_core::session_engine::turn_boundary::SessionModelHost>>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
     /// The `transport` setting, read by the built session's stream on every
     /// request that did not pin a transport: seeded from settings at build,
@@ -336,6 +342,7 @@ pub struct AgentSessionEngine {
     /// The depth bound's source stamp (`default` | `env` | `global` |
     /// `inherited` | `chat`).
     rlm_max_depth_source: std::sync::Mutex<&'static str>,
+    rlm_max_depth_value: std::sync::Mutex<u32>,
     /// A `set_rlm_max_depth` that landed before the first turn: the durable
     /// entry parks here and flushes at build.
     pending_max_depth: std::sync::Mutex<Option<u64>>,

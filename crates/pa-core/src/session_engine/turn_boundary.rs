@@ -1,7 +1,17 @@
-//! The turn-boundary host-request surface: `model.info`, `compact.*`, and
-//! `refine.*`, reached by the kernel-side skill modules through `rlm.host_request`.
-//! `compact.run`/`refine.run` only SCHEDULE: executing inside the active turn
-//! would abort the requesting run, so the pending request is stored here.
+//! The turn-boundary host-request surface: `model.info`, `compact.*`,
+//! `refine.*`, and `rlm.session.get_model`/`rlm.session.set_model`, reached by
+//! the kernel-side skill modules through `rlm.host_request`.
+//! `compact.run`/`refine.run` (and mid-turn `rlm.session.set_model`) only
+//! SCHEDULE: executing inside the active turn would abort the requesting run,
+//! so the pending request is stored here.
+
+mod session_model;
+
+pub use session_model::{
+    clamp_thinking_with_note, resolve_catalog_model, service_tier_from_str, service_tier_wire_name,
+    PendingModelChange, SessionModelConfig, SessionModelHost, SessionModelHostFuture,
+    SessionModelSnapshot, SessionModelState, SubagentModelChange,
+};
 
 use std::sync::Arc;
 
@@ -73,6 +83,18 @@ pub struct TurnBoundaryRequests {
     runtime: std::sync::RwLock<Option<Arc<TurnBoundaryRuntime>>>,
     compaction: Mutex<Option<PendingCompaction>>,
     refine: Mutex<Option<PendingRefine>>,
+    model_change: Mutex<Option<PendingModelChange>>,
+    /// Optional daemon host bridge for authoritative session model reads and
+    /// immediate idle mutations; standalone `pa-core` sessions leave this unset.
+    session_model_host: std::sync::OnceLock<Arc<dyn SessionModelHost>>,
+    /// Full registry model metadata for standalone `pa-core` capability reads
+    /// and dynamic thinking clamping.
+    full_model: std::sync::RwLock<Option<pa_types::ai::Model>>,
+    /// Local fallback state (`subagent_model`, `subagent_depth`, `service_tier`)
+    /// when no daemon [`SessionModelHost`] is bound.
+    local_model_state: std::sync::Mutex<session_model::LocalSessionModelState>,
+    /// `(cwd, agent_dir)` captured when session-model handlers register.
+    session_model_paths: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)>,
     /// The assembled session's refinement-flight counter — the same Arc
     /// every `refine::run_refinement` holds its flight guard on. Bound
     /// once when the session assembles; an unset cell (a session that
@@ -169,11 +191,12 @@ impl TurnBoundaryRequests {
         *self.refine.lock().await = Some(pending);
     }
 
-    /// Drop both pending requests (an aborted turn never services them;
-    /// a stale request must not leak into the next turn).
+    /// Drop all pending turn-boundary requests (an aborted turn never services
+    /// them; a stale request must not leak into the next turn).
     pub async fn clear_pending(&self) {
         *self.compaction.lock().await = None;
         *self.refine.lock().await = None;
+        *self.model_change.lock().await = None;
     }
 
     /// Whether a refinement is queued (TS `refine.status` `pending`).
@@ -430,6 +453,31 @@ impl SessionEngine {
             model.clone(),
             api_key,
         ))
+    }
+
+    /// Consume a pending model-requested session model change at a turn
+    /// boundary (standalone `pa-core` consumer; the daemon worker consumes it
+    /// through `AgentSessionEngine::run_turn_boundary`).
+    pub async fn consume_pending_model_change(&self) -> Option<anyhow::Result<SessionModelState>> {
+        let pending = self.turn_boundary.take_model_change().await?;
+        if let Some(host) = self.turn_boundary.session_model_host.get() {
+            return Some(host.apply_immediately(pending).await);
+        }
+        let Some((cwd, agent_dir)) = self.turn_boundary.session_model_paths.get().cloned() else {
+            return Some(Err(anyhow::anyhow!(
+                "session model handlers were not registered on this session"
+            )));
+        };
+        let result = self
+            .turn_boundary
+            .apply_local_model_change(&agent_dir, &cwd, pending)
+            .await;
+        if let Ok(state) = &result {
+            if let Some(full) = &state.current_model {
+                self.update_model_facts(full).await;
+            }
+        }
+        Some(result)
     }
 }
 

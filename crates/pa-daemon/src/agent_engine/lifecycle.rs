@@ -127,6 +127,9 @@ impl AgentSessionEngine {
         // Queue delivery modes arrive at create, so the engine starts
         // unseeded (None keeps the TS default "one-at-a-time").
         let queue_modes = std::sync::Mutex::new((None, None));
+        let initial_subagent_model =
+            pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir)
+                .get_subagent_default_model();
         let engine = Self {
             runtime,
             config,
@@ -159,6 +162,8 @@ impl AgentSessionEngine {
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
             subagent_effort: std::sync::RwLock::new(None),
+            subagent_model: std::sync::RwLock::new(initial_subagent_model),
+            session_model_host: std::sync::Mutex::new(None),
             service_tier: std::sync::RwLock::new(None),
             transport: std::sync::Arc::new(std::sync::RwLock::new(
                 pa_core::settings::TransportSetting::Auto,
@@ -208,6 +213,7 @@ impl AgentSessionEngine {
             factory_contract: std::sync::Mutex::new(None),
             refine_child: std::sync::atomic::AtomicBool::new(false),
             rlm_max_depth_source: std::sync::Mutex::new("default"),
+            rlm_max_depth_value: std::sync::Mutex::new(super::DEFAULT_RLM_MAX_DEPTH),
             pending_max_depth: std::sync::Mutex::new(None),
             reloaded_goal_update: std::sync::Mutex::new(None),
             faux_model: std::sync::OnceLock::new(),
@@ -1122,6 +1128,7 @@ impl AgentSessionEngine {
         }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
+            children.set_subagent_model(self.subagent_model());
         }
         // Session telemetry: the composition root is this worker; the
         // create's opt-out rides the engine config. Sinks resolve in
@@ -1343,6 +1350,14 @@ impl AgentSessionEngine {
             }
             if let Some(mode) = follow_up_mode {
                 engine.session.agent().set_follow_up_mode(mode);
+            }
+            if let Some(host) = self
+                .session_model_host
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                engine.turn_boundary.bind_session_model_host(host);
             }
         })
     }

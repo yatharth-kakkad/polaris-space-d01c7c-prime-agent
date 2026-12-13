@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
-use pa_ai::models::{get_supported_thinking_levels, thinking_level_from_str};
+use pa_ai::models::{clamp_thinking_level, get_supported_thinking_levels, thinking_level_from_str};
 use pa_core::kernel::rlm_runtime::{find_rlm_model_matches, RlmModelInfo};
 
 /// Close matches listed in model-resolution errors.
@@ -157,6 +157,38 @@ pub fn assert_thinking_supported(
     bail!(
         "Requested thinking level \"{level}\" is not supported by model \"{selector}\"; supported levels: {levels}"
     );
+}
+
+/// Dynamically clamp a child's thinking level against the resolved model's
+/// supported levels using [`pa_types::ai::clamp_thinking_level`] (zero
+/// hardcoded model names). Out-of-catalog models (scripted verification
+/// models) pass the level through unchanged.
+#[must_use]
+pub fn clamp_child_thinking(
+    agent_dir: &Path,
+    level: Option<&str>,
+    selector: &str,
+) -> Option<String> {
+    let level = level?;
+    let Some((provider, id)) = selector.split_once('/') else {
+        return Some(level.to_string());
+    };
+    let Some(requested) = thinking_level_from_str(level) else {
+        return Some(level.to_string());
+    };
+    let registry = crate::state_getters::worker_model_registry(agent_dir);
+    let Some(model) = registry
+        .get_rlm_searchable_models()
+        .into_iter()
+        .find(|model| model.provider == provider && model.id == id)
+    else {
+        return Some(level.to_string());
+    };
+    Some(
+        clamp_thinking_level(model, requested)
+            .wire_name()
+            .to_string(),
+    )
 }
 
 /// The directory a child starts in: a requested `cwd` resolves against the
@@ -415,6 +447,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(!error.to_string().contains("close matches:"), "{error}");
+    }
+
+    #[test]
+    fn clamp_child_thinking_clamps_dynamically_from_catalog_capabilities() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            json!({
+                "providers": {
+                    "test-provider": {
+                        "baseUrl": "http://localhost:9",
+                        "apiKey": "test-key",
+                        "api": "openai-completions",
+                        "models": [
+                            {
+                                "id": "capped",
+                                "name": "Capped",
+                                "reasoning": true,
+                                "thinkingLevelMap": {
+                                    "off": null,
+                                    "minimal": null,
+                                    "low": "low",
+                                    "medium": "medium",
+                                    "high": "high"
+                                },
+                                "contextWindow": 1000,
+                                "maxTokens": 100
+                            },
+                            {
+                                "id": "plain",
+                                "name": "Plain",
+                                "reasoning": false,
+                                "contextWindow": 1000,
+                                "maxTokens": 100
+                            }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // "max" clamps downward to "high" on a model supporting low/medium/high.
+        assert_eq!(
+            clamp_child_thinking(dir.path(), Some("max"), "test-provider/capped").as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            clamp_child_thinking(dir.path(), Some("medium"), "test-provider/capped").as_deref(),
+            Some("medium")
+        );
+        // Non-reasoning model clamps "high" down to "off".
+        assert_eq!(
+            clamp_child_thinking(dir.path(), Some("high"), "test-provider/plain").as_deref(),
+            Some("off")
+        );
+        // Out-of-catalog scripted models pass through unchanged.
+        assert_eq!(
+            clamp_child_thinking(dir.path(), Some("max"), "scripted/faux-1").as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            clamp_child_thinking(dir.path(), None, "test-provider/capped"),
+            None
+        );
     }
 
     #[test]

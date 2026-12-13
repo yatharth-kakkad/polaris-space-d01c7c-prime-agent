@@ -98,6 +98,7 @@ pub(crate) mod session_content_search;
 pub(crate) mod session_custom;
 pub mod session_export;
 pub mod session_input_pause;
+pub(crate) mod session_model_control;
 pub mod session_navigation;
 pub(crate) mod session_scan;
 pub mod session_stats;

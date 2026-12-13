@@ -360,6 +360,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "session_model_control",
             ]
             .iter()
             .map(std::string::ToString::to_string),
