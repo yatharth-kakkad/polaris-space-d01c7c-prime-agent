@@ -581,17 +581,19 @@ jobs:
       - name: Check full workspace compilation (all targets, locked)
         run: cargo check --workspace --all-targets --locked
 
-      - name: Run targeted Rust tests (pa-types, pa-core, pa-daemon, pa-cli)
-        run: |
-          set -euo pipefail
-          cargo test --locked -p pa-types
-          cargo test --locked -p pa-core -p pa-daemon -p pa-cli --lib --bins
-
       - name: Install uv
         run: |
           set -euo pipefail
           python3 -m pip install --user uv
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run targeted Rust tests (pa-types, pa-core, pa-daemon, pa-cli)
+        env:
+          PI_PACKAGE_DIR: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pa-types
+          cargo test --locked -p pa-core -p pa-daemon -p pa-cli --lib --bins
 
       - name: Run prime-agent-runtime Python unit tests (CPython 3.11)
         # prime-agent-runtime uses stdlib unittest (matching ci.yml's `runtime` job).
