@@ -102,6 +102,9 @@ impl Worker {
             "plan_get" => self.handle_plan_get().await,
             "plan_update" => self.handle_plan_update(payload).await,
             "plan_clear" => self.handle_plan_clear(payload).await,
+            "experiment_board_get" => self.handle_experiment_board_get().await,
+            "experiment_board_update" => self.handle_experiment_board_update(payload).await,
+            "experiment_board_clear" => self.handle_experiment_board_clear(payload).await,
             "get_session_header" => self.handle_get_session_header(),
             "get_session_stats" => self.handle_get_session_stats(),
             "get_model_catalog" => self.handle_get_model_catalog(),
@@ -244,6 +247,8 @@ impl Worker {
                 }));
             }
             self.rehydrate_plan_from_store_and_broadcast().await;
+            self.rehydrate_experiment_board_from_store_and_broadcast()
+                .await;
         }
         response
     }
@@ -688,6 +693,127 @@ impl Worker {
         };
         if let Some(state) = changed {
             super::broadcast_plan_changed(&self.core, &self.events, &state);
+        }
+    }
+
+    async fn handle_experiment_board_get(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("experiment_board_get") {
+            return response;
+        }
+        let driver = self.experiment_board_driver.lock().await;
+        let current = driver.current();
+        let revision = driver.revision();
+        response_success(
+            None,
+            "experiment_board_get",
+            Some(pa_core::experiment_board::experiment_board_rpc_response(
+                current.as_ref(),
+                revision,
+            )),
+        )
+    }
+
+    async fn handle_experiment_board_update(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("experiment_board_update") {
+            return response;
+        }
+        let updated_by = payload
+            .get("updatedBy")
+            .or_else(|| payload.get("updated_by"))
+            .and_then(Value::as_str)
+            .and_then(pa_types::experiment_board::ExperimentUpdatedBy::parse)
+            .unwrap_or(pa_types::experiment_board::ExperimentUpdatedBy::User);
+        let persisted = {
+            let mut driver = self.experiment_board_driver.lock().await;
+            match driver.apply(payload, updated_by, None) {
+                Ok(persisted) => persisted,
+                Err(error) => {
+                    return response_failure(
+                        None,
+                        "experiment_board_update",
+                        &error.to_string(),
+                        None,
+                    );
+                }
+            }
+        };
+        super::persist_and_broadcast_experiment_board_changed(&self.core, &self.events, &persisted);
+        response_success(
+            None,
+            "experiment_board_update",
+            Some(pa_core::experiment_board::experiment_board_rpc_response(
+                persisted.board.as_ref(),
+                persisted.revision,
+            )),
+        )
+    }
+
+    async fn handle_experiment_board_clear(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("experiment_board_clear") {
+            return response;
+        }
+        let updated_by = payload
+            .get("updatedBy")
+            .or_else(|| payload.get("updated_by"))
+            .and_then(Value::as_str)
+            .and_then(pa_types::experiment_board::ExperimentUpdatedBy::parse)
+            .unwrap_or(pa_types::experiment_board::ExperimentUpdatedBy::User);
+        let (persisted, had_board) = {
+            let mut driver = self.experiment_board_driver.lock().await;
+            let had_board = driver.current().is_some();
+            match driver.clear(updated_by, None) {
+                Ok(persisted) => (persisted, had_board),
+                Err(error) => {
+                    return response_failure(
+                        None,
+                        "experiment_board_clear",
+                        &error.to_string(),
+                        None,
+                    );
+                }
+            }
+        };
+        super::persist_and_broadcast_experiment_board_changed(&self.core, &self.events, &persisted);
+        response_success(
+            None,
+            "experiment_board_clear",
+            Some(
+                pa_core::experiment_board::experiment_board_clear_rpc_response(
+                    persisted.revision,
+                    had_board,
+                ),
+            ),
+        )
+    }
+
+    async fn rehydrate_experiment_board_from_store_and_broadcast(&self) {
+        let persisted = {
+            let core = self.core.lock().unwrap();
+            core.store
+                .as_ref()
+                .and_then(SessionFile::persisted_experiment_board_state)
+        };
+        let changed = {
+            let mut driver = self.experiment_board_driver.lock().await;
+            let before = driver.current();
+            driver.adopt_persisted(persisted.clone());
+            let after = driver.current();
+            if before == after {
+                None
+            } else {
+                Some(pa_types::experiment_board::PersistedExperimentBoardState {
+                    board: after,
+                    revision: driver.revision(),
+                    updated_at: persisted.as_ref().map_or(0, |state| state.updated_at),
+                    updated_by: persisted.as_ref().map_or(
+                        pa_types::experiment_board::ExperimentUpdatedBy::Agent,
+                        |state| state.updated_by,
+                    ),
+                })
+            }
+        };
+        if let Some(state) = changed {
+            super::broadcast_experiment_board_changed(&self.core, &self.events, &state);
         }
     }
 

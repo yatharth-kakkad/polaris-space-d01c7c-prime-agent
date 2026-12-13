@@ -33,6 +33,7 @@ from .factory import (
     watch_factory,
 )
 from .board import board
+from .experiments import experiments
 from .plan import plan
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 from .user_question import ask, ask_question
@@ -1324,6 +1325,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    experiments = experiments
     bash_watchdog = bash_watchdog
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -1376,6 +1378,7 @@ __all__ = [
     "delete_subagent",
     "emit",
     "end_turn",
+    "experiments",
     "find_models",
     "get_harness_state",
     "harness",

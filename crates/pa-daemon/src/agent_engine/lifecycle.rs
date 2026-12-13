@@ -224,6 +224,8 @@ impl AgentSessionEngine {
             user_question_handler: std::sync::Mutex::new(None),
             plan_driver: std::sync::Mutex::new(None),
             plan_mutation_hook: std::sync::Mutex::new(None),
+            experiment_board_driver: std::sync::Mutex::new(None),
+            experiment_board_mutation_hook: std::sync::Mutex::new(None),
             file_activity_callback: std::sync::Mutex::new(None),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
@@ -391,6 +393,38 @@ impl AgentSessionEngine {
             .plan_mutation_hook
             .lock()
             .expect("plan mutation hook lock") = Some(hook);
+    }
+
+    /// Installs the worker's shared experiment board driver, threaded into every session build.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the experiment board driver slot's mutex is poisoned.
+    pub fn set_experiment_board_driver(
+        &self,
+        driver: std::sync::Arc<
+            tokio::sync::Mutex<pa_core::experiment_board::ExperimentBoardDriver>,
+        >,
+    ) {
+        *self
+            .experiment_board_driver
+            .lock()
+            .expect("experiment board driver lock") = Some(driver);
+    }
+
+    /// Installs the worker's experiment board mutation hook, invoked after kernel updates.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the experiment board mutation hook slot's mutex is poisoned.
+    pub fn set_experiment_board_mutation_hook(
+        &self,
+        hook: pa_core::session_engine::runtime::ExperimentBoardMutationHook,
+    ) {
+        *self
+            .experiment_board_mutation_hook
+            .lock()
+            .expect("experiment board mutation hook lock") = Some(hook);
     }
 
     /// Installs the worker's file-activity callback, receiving coalesced kernel write/cwd batches.
@@ -1280,6 +1314,16 @@ impl AgentSessionEngine {
             .lock()
             .expect("plan mutation hook lock")
             .clone();
+        let experiment_board_driver = self
+            .experiment_board_driver
+            .lock()
+            .expect("experiment board driver lock")
+            .clone();
+        let experiment_board_mutation_hook = self
+            .experiment_board_mutation_hook
+            .lock()
+            .expect("experiment board mutation hook lock")
+            .clone();
         pa_core::session_engine::engine::create_session(SessionEngineConfig {
             cell_wake: Some(std::sync::Arc::clone(&self.cell_wake)),
             on_background_cell: {
@@ -1344,6 +1388,8 @@ impl AgentSessionEngine {
             on_file_activity,
             plan_driver,
             plan_mutation_hook,
+            experiment_board_driver,
+            experiment_board_mutation_hook,
             bash_notice_wake: None,
             // The worker-installed purge withdraws queued minted continuations.
             queued_goal_context_purge,

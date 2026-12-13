@@ -87,6 +87,14 @@ impl OutboundFrame {
         }
     }
 
+    pub(crate) fn experiment_board_changed(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "experiment_board_changed",
+            seq: 0,
+        }
+    }
+
     pub(crate) fn session_file_activity(payload: Vec<u8>) -> Self {
         OutboundFrame {
             payload,

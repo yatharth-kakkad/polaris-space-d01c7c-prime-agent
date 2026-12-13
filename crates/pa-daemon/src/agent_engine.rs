@@ -302,6 +302,13 @@ pub struct AgentSessionEngine {
         std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>>>,
     plan_mutation_hook:
         std::sync::Mutex<Option<pa_core::session_engine::runtime::PlanMutationHook>>,
+    experiment_board_driver: std::sync::Mutex<
+        Option<
+            std::sync::Arc<tokio::sync::Mutex<pa_core::experiment_board::ExperimentBoardDriver>>,
+        >,
+    >,
+    experiment_board_mutation_hook:
+        std::sync::Mutex<Option<pa_core::session_engine::runtime::ExperimentBoardMutationHook>>,
     file_activity_callback: std::sync::Mutex<Option<pa_core::kernel::shared::FileActivityCallback>>,
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,

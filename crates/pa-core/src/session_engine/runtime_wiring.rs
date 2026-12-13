@@ -51,6 +51,11 @@ pub struct RlmWiring {
     pub plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
     /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
     pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
+    /// Optional shared experiment board driver (owned by the daemon worker when present).
+    pub experiment_board_driver:
+        Option<Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>>,
+    /// Post-mutation hook invoked after kernel `experiment_board_write` / `experiment_board_clear`.
+    pub experiment_board_mutation_hook: Option<super::runtime::ExperimentBoardMutationHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -168,6 +173,12 @@ pub fn wire_session_runtime(
     }
     if let Some(plan_hook) = rlm.plan_mutation_hook {
         runtime.set_plan_mutation_hook(plan_hook);
+    }
+    if let Some(experiment_board_driver) = rlm.experiment_board_driver {
+        runtime.set_experiment_board_driver(experiment_board_driver);
+    }
+    if let Some(experiment_board_hook) = rlm.experiment_board_mutation_hook {
+        runtime.set_experiment_board_mutation_hook(experiment_board_hook);
     }
     let runtime = Arc::new(runtime);
     // The tree-scoped swarm board (`rlm.board.*`): one durable file at the

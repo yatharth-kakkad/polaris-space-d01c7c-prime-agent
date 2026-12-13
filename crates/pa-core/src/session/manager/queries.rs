@@ -244,6 +244,26 @@ impl SessionManager {
         })
     }
 
+    /// Latest persisted session experiment board state along the active branch, if any.
+    #[must_use]
+    pub fn active_experiment_board_state(
+        &self,
+    ) -> Option<pa_types::experiment_board::PersistedExperimentBoardState> {
+        if let Some(window) = &self.window {
+            return window.experiment_board_state().cloned();
+        }
+        self.active_branch_entries().iter().rev().find_map(|entry| {
+            let FileEntry::Custom { payload, .. } = entry else {
+                return None;
+            };
+            let data = payload.data.as_ref()?;
+            if payload.custom_type != pa_types::experiment_board::EXPERIMENT_BOARD_CUSTOM_TYPE {
+                return None;
+            }
+            crate::experiment_board::parse_persisted_experiment_board_state(data)
+        })
+    }
+
     /// The branch's newest un-resumed quota park, reachable without
     /// hydration (newest first): the loaded active branch entries first,
     /// then — for a windowed store — the window's pre-boundary metadata.

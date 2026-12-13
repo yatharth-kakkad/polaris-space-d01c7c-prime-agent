@@ -220,6 +220,8 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         on_file_activity: None,
         plan_driver: None,
         plan_mutation_hook: None,
+        experiment_board_driver: None,
+        experiment_board_mutation_hook: None,
         bash_notice_wake: None,
         queued_goal_context_purge: None,
     })

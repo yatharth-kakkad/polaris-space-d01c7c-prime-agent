@@ -101,7 +101,10 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "set_session_entry_label"
         | "plan_get"
         | "plan_update"
-        | "plan_clear" => Session,
+        | "plan_clear"
+        | "experiment_board_get"
+        | "experiment_board_update"
+        | "experiment_board_clear" => Session,
         _ => Control,
     }
 }
@@ -161,6 +164,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_tool_definition",
     "user_question_list",
     "plan_get",
+    "experiment_board_get",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.

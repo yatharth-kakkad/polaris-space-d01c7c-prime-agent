@@ -215,6 +215,8 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         on_file_activity: None,
         plan_driver: None,
         plan_mutation_hook: None,
+        experiment_board_driver: None,
+        experiment_board_mutation_hook: None,
         bash_notice_wake: Some(wake),
         queued_goal_context_purge: None,
     })

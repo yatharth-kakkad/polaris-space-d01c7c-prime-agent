@@ -29,10 +29,17 @@ pub type QueuedGoalContextPurge = Arc<dyn Fn() + Send + Sync>;
 /// broadcasts `plan_changed`.
 pub type PlanMutationHook = Arc<dyn Fn(pa_types::plan::PersistedPlanState) + Send + Sync>;
 
+/// Invoked after a kernel `experiment_board_write` / `experiment_board_clear`
+/// mutates the session experiment board; the daemon worker installs the hook
+/// that persists the durable JSONL row and broadcasts `experiment_board_changed`.
+pub type ExperimentBoardMutationHook =
+    Arc<dyn Fn(pa_types::experiment_board::PersistedExperimentBoardState) + Send + Sync>;
+
 /// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
     plan_driver: Arc<Mutex<crate::plan::PlanDriver>>,
+    experiment_board_driver: Arc<Mutex<crate::experiment_board::ExperimentBoardDriver>>,
     cron_store: Option<Arc<AgentCronJobStore>>,
     active_session_id: String,
     binding: SessionBinding,
@@ -44,6 +51,8 @@ pub struct SessionRuntime {
     cron_mutation_hook: Option<RlmHeartbeatMutationHook>,
     /// Invoked after a kernel `plan_write` / `plan_clear` mutation.
     plan_mutation_hook: Option<PlanMutationHook>,
+    /// Invoked after a kernel `experiment_board_write` / `experiment_board_clear` mutation.
+    experiment_board_mutation_hook: Option<ExperimentBoardMutationHook>,
 }
 
 impl SessionRuntime {
@@ -65,12 +74,19 @@ impl SessionRuntime {
                 session,
                 is_coordinator,
             ))),
+            experiment_board_driver: Arc::new(Mutex::new(
+                crate::experiment_board::ExperimentBoardDriver::load_persisted(
+                    session,
+                    is_coordinator,
+                ),
+            )),
             cron_store,
             active_session_id,
             binding,
             goal_complete_purge: None,
             cron_mutation_hook: None,
             plan_mutation_hook: None,
+            experiment_board_mutation_hook: None,
         }
     }
 
@@ -83,6 +99,20 @@ impl SessionRuntime {
     /// Set the plan mutation hook (persist durable row + broadcast `plan_changed`).
     pub fn set_plan_mutation_hook(&mut self, hook: PlanMutationHook) {
         self.plan_mutation_hook = Some(hook);
+    }
+
+    /// Replace the experiment board driver with a caller-owned shared handle.
+    pub fn set_experiment_board_driver(
+        &mut self,
+        driver: Arc<Mutex<crate::experiment_board::ExperimentBoardDriver>>,
+    ) {
+        self.experiment_board_driver = driver;
+    }
+
+    /// Set the experiment board mutation hook (persist durable row + broadcast
+    /// `experiment_board_changed`).
+    pub fn set_experiment_board_mutation_hook(&mut self, hook: ExperimentBoardMutationHook) {
+        self.experiment_board_mutation_hook = Some(hook);
     }
 
     /// Set the post-completion purge seam (the daemon worker's queue purge).
@@ -104,6 +134,13 @@ impl SessionRuntime {
     #[must_use]
     pub fn plan_driver(&self) -> &Arc<Mutex<crate::plan::PlanDriver>> {
         &self.plan_driver
+    }
+
+    #[must_use]
+    pub fn experiment_board_driver(
+        &self,
+    ) -> &Arc<Mutex<crate::experiment_board::ExperimentBoardDriver>> {
+        &self.experiment_board_driver
     }
 
     /// The embedding's cron store; `None` when no scheduler is wired.
@@ -159,7 +196,7 @@ impl SessionRuntime {
             );
         }
         let plan_driver = self.plan_driver.clone();
-        let plan_session = goal_session;
+        let plan_session = goal_session.clone();
         let plan_mutation_hook = self.plan_mutation_hook.clone();
         for request_type in [
             "plan_get",
@@ -183,6 +220,45 @@ impl SessionRuntime {
                             let mut driver = driver.lock().await;
                             let mut session = session.lock().await;
                             crate::plan::handle_plan_host_request(
+                                request_type,
+                                &payload.data,
+                                &mut driver,
+                                &mut session,
+                            )?
+                        };
+                        if let (Some(mutation), Some(hook)) = (outcome.mutation, hook) {
+                            hook(mutation);
+                        }
+                        Ok(outcome.response)
+                    })
+                }),
+            );
+        }
+        let experiment_board_driver = self.experiment_board_driver.clone();
+        let experiment_board_session = goal_session;
+        let experiment_board_mutation_hook = self.experiment_board_mutation_hook.clone();
+        for request_type in [
+            "experiment_board_get",
+            "experiment_board_write",
+            "experiment_board_clear",
+            "experiment_board.get",
+            "experiment_board.write",
+            "experiment_board.clear",
+        ] {
+            let driver = experiment_board_driver.clone();
+            let session = experiment_board_session.clone();
+            let hook = experiment_board_mutation_hook.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let driver = driver.clone();
+                    let session = session.clone();
+                    let hook = hook.clone();
+                    Box::pin(async move {
+                        let outcome = {
+                            let mut driver = driver.lock().await;
+                            let mut session = session.lock().await;
+                            crate::experiment_board::handle_experiment_board_host_request(
                                 request_type,
                                 &payload.data,
                                 &mut driver,

@@ -184,6 +184,8 @@ async fn abort_during_a_kernel_cell_settles_the_turn_immediately() {
         on_file_activity: None,
         plan_driver: None,
         plan_mutation_hook: None,
+        experiment_board_driver: None,
+        experiment_board_mutation_hook: None,
         bash_notice_wake: None,
         queued_goal_context_purge: None,
         queued_steering_probe: None,

@@ -1026,6 +1026,8 @@ pub(crate) async fn build_headless_engine_with(
             on_file_activity: None,
             plan_driver: None,
             plan_mutation_hook: None,
+            experiment_board_driver: None,
+            experiment_board_mutation_hook: None,
             queued_goal_context_purge: None,
             queued_steering_probe: None,
             should_stop_after_turn: None,

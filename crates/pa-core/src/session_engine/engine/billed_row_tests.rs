@@ -72,6 +72,8 @@ async fn scripted_engine(
         on_file_activity: None,
         plan_driver: None,
         plan_mutation_hook: None,
+        experiment_board_driver: None,
+        experiment_board_mutation_hook: None,
         bash_notice_wake: None,
         kernel_ready_gate: None,
         prewarm_ipython_kernel: None,
