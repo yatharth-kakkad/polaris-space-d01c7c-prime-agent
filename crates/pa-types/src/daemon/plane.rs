@@ -98,7 +98,10 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_last_assistant_text"
         | "get_system_prompt"
         | "get_tool_definition"
-        | "set_session_entry_label" => Session,
+        | "set_session_entry_label"
+        | "plan_get"
+        | "plan_update"
+        | "plan_clear" => Session,
         _ => Control,
     }
 }
@@ -157,6 +160,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_rlm_max_depth_status",
     "get_tool_definition",
     "user_question_list",
+    "plan_get",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.

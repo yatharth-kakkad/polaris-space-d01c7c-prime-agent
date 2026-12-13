@@ -81,6 +81,8 @@ pub(super) struct Snapshot {
     pub stats: WindowStats,
     pub first_user: Option<serde_json::Value>,
     pub goal: Option<crate::goals::GoalState>,
+    #[serde(default)]
+    pub plan: Option<pa_types::plan::PersistedPlanState>,
     /// Whether the active branch already carries an
     /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] row: the
     /// subscription warning's once-per-session-lifecycle gate, hydrated

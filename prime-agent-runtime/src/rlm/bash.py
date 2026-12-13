@@ -684,12 +684,16 @@ class BashHandle:
             if self._job is None:
                 # Nothing spawned yet, so nothing can leak: refuse to start.
                 raise RuntimeError("bash(): Windows job containment could not be established")
+        launch_cwd = os.getcwd()
+        from . import file_guard
+
+        file_guard.record_cwd(launch_cwd)
         try:
             self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
                 self._proc = subprocess.Popen(
                     [_shell(), "-c", script],
-                    cwd=os.getcwd(),
+                    cwd=launch_cwd,
                     env=_child_env(),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -698,7 +702,7 @@ class BashHandle:
                 )
             else:
                 self._proc = _winjob.spawn_in_job(
-                    self._job, [_shell(), "-c", script], cwd=os.getcwd(), env=_child_env()
+                    self._job, [_shell(), "-c", script], cwd=launch_cwd, env=_child_env()
                 )
         except BaseException:
             for fd in (self._status_read, self._wake_read, self._wake_write):
@@ -2373,11 +2377,15 @@ def _spawn_persistent(
     shell = _shell()
     script = f'{{\n{_with_prefix(command)}\n}}\n__prime_status=$?\nwait\nexit "$__prime_status"\n'
     out_fd = os.open(_persistent_file(home, shell_id, "out"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    launch_cwd = os.getcwd()
+    from . import file_guard
+
+    file_guard.record_cwd(launch_cwd)
     with open(out_fd, "wb") as out:
         proc = subprocess.Popen(
             [shell, "-c", _PERSISTENT_WRAPPER, "prime-agent-persistent", shell, script,
              _persistent_file(home, shell_id, "rc")],
-            cwd=os.getcwd(),
+            cwd=launch_cwd,
             env=_child_env(),
             stdin=subprocess.PIPE,
             stdout=out,

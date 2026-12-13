@@ -292,6 +292,11 @@ pub struct AgentSessionEngine {
     /// The worker's `ask_request` handler for native `rlm.ask`; `None` outside a daemon worker.
     pub(crate) user_question_handler:
         std::sync::Mutex<Option<pa_core::session_engine::user_question::UserQuestionHandler>>,
+    plan_driver:
+        std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>>>,
+    plan_mutation_hook:
+        std::sync::Mutex<Option<pa_core::session_engine::runtime::PlanMutationHook>>,
+    file_activity_callback: std::sync::Mutex<Option<pa_core::kernel::shared::FileActivityCallback>>,
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,

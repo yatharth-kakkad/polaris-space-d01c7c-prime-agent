@@ -161,6 +161,7 @@ impl SessionFile {
             lease: None,
             trace_upload: None,
             anthropic_warning_shown: false,
+            window_plan_state: None,
             skipped_lines: 0,
             usage_row_sink: UsageRowSinkSlot::default(),
         };
@@ -211,6 +212,7 @@ impl SessionFile {
         // warning gate from the whole active branch (the row may sit in the
         // discarded prefix, far outside this store's retained rows).
         let anthropic_warning_shown = window.anthropic_warning_shown();
+        let window_plan_state = window.plan_state().cloned();
         let mut file = Self {
             path: path.to_owned(),
             header,
@@ -224,6 +226,7 @@ impl SessionFile {
             lease: None,
             trace_upload: None,
             anthropic_warning_shown,
+            window_plan_state,
             skipped_lines: 0,
             usage_row_sink: UsageRowSinkSlot::default(),
         };
@@ -327,6 +330,7 @@ impl SessionFile {
             lease: None,
             trace_upload: None,
             anthropic_warning_shown: false,
+            window_plan_state: None,
             skipped_lines: 0,
             usage_row_sink: UsageRowSinkSlot::default(),
         }

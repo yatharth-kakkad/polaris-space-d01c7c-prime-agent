@@ -1295,6 +1295,8 @@ async fn parent_renames_a_child_end_to_end() {
             inbox: None,
             board_log_path: None,
             board_post_hook: None,
+            plan_driver: None,
+            plan_mutation_hook: None,
         },
         None,
         None,

@@ -332,10 +332,26 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 this.children.lock().await.push(Arc::clone(&record));
                 this.refresh_running().await;
                 this.emit_child_update(&record).await;
-                anyhow::Ok((record, created, model))
+                anyhow::Ok((
+                    record,
+                    created,
+                    model,
+                    thinking.map(str::to_string),
+                    cwd.to_string_lossy().to_string(),
+                ))
             }
             .await;
-            let (record, created, model) = admission?;
+            let (record, created, model, resolved_thinking, resolved_cwd) = admission?;
+            this.emit_subagent_lifecycle(super::SubagentLifecycleEvent::Spawned {
+                parent_active_session_id: this.parent_active_session_id.clone(),
+                parent_session_id: identity.session_id.clone(),
+                child_id: child_id.clone(),
+                child_active_session_id: created.active_session_id.clone(),
+                child_name: created.session_name.clone().unwrap_or_else(|| name.clone()),
+                model: model.clone(),
+                thinking: resolved_thinking,
+                cwd: resolved_cwd,
+            });
             // The handle returns at registration. A positive collect can
             // release this child before the parent turn boundary.
             let watcher_this = Arc::clone(&this);
@@ -897,6 +913,24 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             // Live entries first, the deleted generations' envelopes after.
             results.extend(deleted_results);
+            let settled_results: Vec<RlmChildResult> = results
+                .iter()
+                .filter(|result| result.settled)
+                .cloned()
+                .collect();
+            if !settled_results.is_empty() {
+                let parent_session_id = this
+                    .identity
+                    .lock()
+                    .expect("identity lock")
+                    .session_id
+                    .clone();
+                this.emit_subagent_lifecycle(super::SubagentLifecycleEvent::Collected {
+                    parent_active_session_id: this.parent_active_session_id.clone(),
+                    parent_session_id,
+                    results: settled_results,
+                });
+            }
             Ok(results)
         })
     }

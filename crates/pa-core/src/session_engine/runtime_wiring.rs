@@ -47,6 +47,10 @@ pub struct RlmWiring {
     /// the shared board from this file when the manager names none.
     pub board_log_path: Option<std::path::PathBuf>,
     pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
+    /// Optional shared plan driver (owned by the daemon worker when present).
+    pub plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
+    /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
+    pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -158,6 +162,12 @@ pub fn wire_session_runtime(
     }
     if let Some(hook) = mutation_hook {
         runtime.set_cron_mutation_hook(hook);
+    }
+    if let Some(plan_driver) = rlm.plan_driver {
+        runtime.set_plan_driver(plan_driver);
+    }
+    if let Some(plan_hook) = rlm.plan_mutation_hook {
+        runtime.set_plan_mutation_hook(plan_hook);
     }
     let runtime = Arc::new(runtime);
     // The tree-scoped swarm board (`rlm.board.*`): one durable file at the
@@ -302,6 +312,7 @@ pub fn kernel_provisioner(
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
     on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
+    on_file_activity: Option<crate::kernel::shared::FileActivityCallback>,
     on_unavailable_skills: Option<crate::kernel::provisioner::UnavailableSkillsCallback>,
     on_bootstrap_result: Option<crate::kernel::provisioner::KernelBootstrapResultHandler>,
     ready_gate: Option<crate::kernel::provisioner::KernelReadyGate>,
@@ -370,6 +381,7 @@ pub fn kernel_provisioner(
             ready_gate,
             on_restore,
             on_background_work_settled,
+            on_file_activity,
             on_unavailable_skills,
             on_bootstrap_result,
         },

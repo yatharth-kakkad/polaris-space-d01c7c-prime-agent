@@ -78,6 +78,38 @@ impl OutboundFrame {
             seq: 0,
         }
     }
+
+    pub(crate) fn plan_changed(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "plan_changed",
+            seq: 0,
+        }
+    }
+
+    pub(crate) fn session_file_activity(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "session_file_activity",
+            seq: 0,
+        }
+    }
+
+    pub(crate) fn subagent_spawned(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "subagent_spawned",
+            seq: 0,
+        }
+    }
+
+    pub(crate) fn subagent_collected(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "subagent_collected",
+            seq: 0,
+        }
+    }
 }
 
 /// One sequence-stamped broadcast stream shared by every frame-emitting

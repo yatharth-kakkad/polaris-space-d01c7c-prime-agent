@@ -176,6 +176,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "plan_get",
+    "plan_update",
+    "plan_clear",
 ];
 
 /// Parsed client command envelope.
@@ -366,6 +369,9 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "direct_peer_transport",
                 "bash_stall_watchdog",
                 "user_questions",
+                "native_plan",
+                "file_activity_events",
+                "subagent_lifecycle_events",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -731,6 +737,15 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::GetSessionMessages {
             active_session_id, ..
         }
+        | DaemonCommand::PlanGet {
+            active_session_id, ..
+        }
+        | DaemonCommand::PlanUpdate {
+            active_session_id, ..
+        }
+        | DaemonCommand::PlanClear {
+            active_session_id, ..
+        }
         | DaemonCommand::GetRlmChildren {
             active_session_id, ..
         }
@@ -1031,6 +1046,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetConnectionState { .. } => "get_connection_state",
         DaemonCommand::GetMessages { .. } => "get_messages",
         DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
+        DaemonCommand::PlanGet { .. } => "plan_get",
+        DaemonCommand::PlanUpdate { .. } => "plan_update",
+        DaemonCommand::PlanClear { .. } => "plan_clear",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
         DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",

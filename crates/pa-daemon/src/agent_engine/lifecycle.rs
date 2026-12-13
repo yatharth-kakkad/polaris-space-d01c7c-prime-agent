@@ -216,6 +216,9 @@ impl AgentSessionEngine {
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
             user_question_handler: std::sync::Mutex::new(None),
+            plan_driver: std::sync::Mutex::new(None),
+            plan_mutation_hook: std::sync::Mutex::new(None),
+            file_activity_callback: std::sync::Mutex::new(None),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
         };
@@ -358,6 +361,45 @@ impl AgentSessionEngine {
             .user_question_handler
             .lock()
             .expect("user question handler lock") = Some(handler);
+    }
+
+    /// Installs the worker's shared plan driver, threaded into every session build.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the plan driver slot's mutex is poisoned.
+    pub fn set_plan_driver(
+        &self,
+        driver: std::sync::Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>,
+    ) {
+        *self.plan_driver.lock().expect("plan driver lock") = Some(driver);
+    }
+
+    /// Installs the worker's plan mutation hook, invoked after kernel plan updates.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the plan mutation hook slot's mutex is poisoned.
+    pub fn set_plan_mutation_hook(&self, hook: pa_core::session_engine::runtime::PlanMutationHook) {
+        *self
+            .plan_mutation_hook
+            .lock()
+            .expect("plan mutation hook lock") = Some(hook);
+    }
+
+    /// Installs the worker's file-activity callback, receiving coalesced kernel write/cwd batches.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the file activity callback slot's mutex is poisoned.
+    pub fn set_file_activity_callback(
+        &self,
+        callback: pa_core::kernel::shared::FileActivityCallback,
+    ) {
+        *self
+            .file_activity_callback
+            .lock()
+            .expect("file activity callback lock") = Some(callback);
     }
 
     /// The stale-row guard's deferred durable write: the terminal row
@@ -1220,6 +1262,17 @@ impl AgentSessionEngine {
             .expect("factory contract lock")
             .clone();
         let subagent_effort = *self.subagent_effort.read().expect("subagent effort lock");
+        let on_file_activity = self
+            .file_activity_callback
+            .lock()
+            .expect("file activity callback lock")
+            .clone();
+        let plan_driver = self.plan_driver.lock().expect("plan driver lock").clone();
+        let plan_mutation_hook = self
+            .plan_mutation_hook
+            .lock()
+            .expect("plan mutation hook lock")
+            .clone();
         pa_core::session_engine::engine::create_session(SessionEngineConfig {
             cell_wake: Some(std::sync::Arc::clone(&self.cell_wake)),
             on_background_cell: {
@@ -1281,6 +1334,9 @@ impl AgentSessionEngine {
             kernel_ready_gate: None,
             prewarm_ipython_kernel: Some(true),
             on_background_work_settled,
+            on_file_activity,
+            plan_driver,
+            plan_mutation_hook,
             bash_notice_wake: None,
             // The worker-installed purge withdraws queued minted continuations.
             queued_goal_context_purge,

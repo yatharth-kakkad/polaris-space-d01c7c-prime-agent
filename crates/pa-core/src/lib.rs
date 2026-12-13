@@ -52,6 +52,7 @@ pub mod kernel;
 pub mod mcp;
 pub mod models;
 pub mod packages;
+pub mod plan;
 pub mod platform;
 pub mod prompts;
 pub mod refinement;

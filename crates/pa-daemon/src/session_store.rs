@@ -237,6 +237,7 @@ pub struct SessionFile {
     /// serve it through `get_state`
     /// (`SessionSummary::anthropic_warning_shown`).
     pub(crate) anthropic_warning_shown: bool,
+    pub(crate) window_plan_state: Option<pa_types::plan::PersistedPlanState>,
     /// Told about each appended row that carries usage: the engine's goal
     /// budget and telemetry read its billed rows, and the worker reports
     /// every one to the supervisor's usage ledger.

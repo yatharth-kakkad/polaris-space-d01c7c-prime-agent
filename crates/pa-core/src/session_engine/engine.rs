@@ -102,6 +102,12 @@ pub struct SessionEngineConfig {
     /// Fires when the kernel's last live background `bash()` handle
     /// settles; `None` installs nothing.
     pub on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
+    /// Receives coalesced kernel file-write / cwd activity batches.
+    pub on_file_activity: Option<crate::kernel::shared::FileActivityCallback>,
+    /// Optional externally shared plan driver (used by daemon workers).
+    pub plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
+    /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
+    pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
     /// The session's shared cell wake: the embedding fires it to end a
     /// running cell's wait early when a user message or inbox arrival must
     /// reach the session. `None` creates a private, never-fired one (cells
@@ -340,6 +346,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             inbox: config.inbox.clone(),
             board_log_path: config.conversation_log_path.clone(),
             board_post_hook: config.board_post_hook.clone(),
+            plan_driver: config.plan_driver.clone(),
+            plan_mutation_hook: config.plan_mutation_hook.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
@@ -629,6 +637,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         on_background_cell,
         on_restore,
         config.on_background_work_settled.clone(),
+        config.on_file_activity.clone(),
         on_unavailable_skills,
         on_bootstrap_result,
         config.kernel_ready_gate.clone(),

@@ -33,6 +33,7 @@ from .factory import (
     watch_factory,
 )
 from .board import board
+from .plan import plan
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 from .user_question import ask, ask_question
 
@@ -1311,6 +1312,7 @@ __all__ = [
     "inbox_read",
     "list_subagents",
     "persistent_shells",
+    "plan",
     "progress_note",
     "rename",
     "rlm",

@@ -15,11 +15,18 @@ import stat
 import sys
 import sysconfig
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
+
+FILE_ACTIVITY_DISPLAY_MIME = "application/vnd.prime-agent.file-activity+json"
+ACTIVITY_DEBOUNCE_SECONDS = 0.5
+MAX_ACTIVITY_ITEMS = 64
 
 _O_ACCMODE = getattr(os, "O_ACCMODE", os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
 _O_TRUNC = getattr(os, "O_TRUNC", 0)
+_O_CREAT = getattr(os, "O_CREAT", 0)
+_O_APPEND = getattr(os, "O_APPEND", 0)
+_WRITE_FLAGS = _O_TRUNC | _O_CREAT | _O_APPEND
 _IGNORED_POSIX_PREFIXES = ("/dev/", "/proc/", "/sys/")
 _IGNORED_SEGMENTS = (
     f"{os.sep}site-packages{os.sep}",
@@ -31,6 +38,11 @@ _lock = threading.Lock()
 _hook_registered = False
 _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
+_pending_write_paths: dict[str, None] = {}
+_pending_cwds: dict[str, None] = {}
+_activity_timer: threading.Timer | None = None
+_activity_debounce_s: float = ACTIVITY_DEBOUNCE_SECONDS
+_activity_emitter: Callable[[dict[str, Any]], None] | None = None
 _suppress_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_rlm_file_guard_suppress_depth",
     default=0,
@@ -79,6 +91,116 @@ def _is_read_open(mode: Any, flags: Any) -> bool:
     return False
 
 
+def _is_write_open(mode: Any, flags: Any) -> bool:
+    if isinstance(mode, str):
+        return any(ch in mode for ch in ("w", "a", "x", "+"))
+    if mode is None and isinstance(flags, int):
+        access = flags & _O_ACCMODE
+        if access in (os.O_WRONLY, os.O_RDWR):
+            return True
+        return bool(flags & _WRITE_FLAGS)
+    return False
+
+
+def _default_emit_activity(payload: dict[str, Any]) -> None:
+    try:
+        from . import repl
+
+        if repl._loop is None:
+            return
+        repl.emit({FILE_ACTIVITY_DISPLAY_MIME: payload})
+    except Exception:
+        pass
+
+
+def _arm_activity_timer_locked() -> None:
+    global _activity_timer
+    if _activity_timer is not None:
+        return
+    delay = _activity_debounce_s
+    timer = threading.Timer(delay, _flush_activity)
+    timer.daemon = True
+    _activity_timer = timer
+    timer.start()
+
+
+def _record_write_path_locked(canonical: str) -> None:
+    if canonical in _pending_write_paths:
+        return
+    if len(_pending_write_paths) >= MAX_ACTIVITY_ITEMS:
+        return
+    _pending_write_paths[canonical] = None
+    _arm_activity_timer_locked()
+
+
+def _record_cwd_locked(canonical: str) -> None:
+    if canonical in _pending_cwds:
+        return
+    if len(_pending_cwds) >= MAX_ACTIVITY_ITEMS:
+        return
+    _pending_cwds[canonical] = None
+    _arm_activity_timer_locked()
+
+
+def _flush_activity() -> None:
+    global _activity_timer
+    with _lock:
+        timer = _activity_timer
+        _activity_timer = None
+        paths = list(_pending_write_paths.keys())
+        cwds = list(_pending_cwds.keys())
+        _pending_write_paths.clear()
+        _pending_cwds.clear()
+        emitter = _activity_emitter or _default_emit_activity
+    if timer is not None and timer is not threading.current_thread():
+        timer.cancel()
+    if not paths and not cwds:
+        return
+    with suppress():
+        try:
+            emitter({"paths": paths, "cwds": cwds})
+        except Exception:
+            pass
+
+
+def flush_activity() -> None:
+    """Immediately flush any buffered file-write paths and bash cwds."""
+    _flush_activity()
+
+
+def set_activity_emitter(
+    emitter: Callable[[dict[str, Any]], None] | None,
+    *,
+    debounce_seconds: float | None = None,
+) -> None:
+    """Configure the file-activity notification sink and debounce window (primarily for tests)."""
+    global _activity_emitter, _activity_debounce_s
+    with _lock:
+        _activity_emitter = emitter
+        if debounce_seconds is not None:
+            _activity_debounce_s = max(0.0, float(debounce_seconds))
+
+
+def record_cwd(cwd: str | os.PathLike[str]) -> None:
+    """Record a bash command working directory in the coalesced activity buffer."""
+    if not _enabled or _suppress_depth.get() > 0:
+        return
+    try:
+        path_str = os.fsdecode(cwd)
+    except (TypeError, ValueError):
+        return
+    if not path_str or _is_fast_ignored(path_str):
+        return
+    try:
+        canonical = _canonical_key(path_str)
+    except (OSError, ValueError):
+        return
+    if _is_ignored_canonical(canonical):
+        return
+    with _lock:
+        _record_cwd_locked(canonical)
+
+
 def _is_fast_ignored(path_str: str) -> bool:
     lower = path_str.lower()
     if lower.endswith((".pyc", ".pyo")):
@@ -115,7 +237,11 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if len(args) < 3:
         return
     path, mode, flags = args[0], args[1], args[2]
-    if isinstance(path, int) or not _is_read_open(mode, flags):
+    if isinstance(path, int):
+        return
+    is_read = _is_read_open(mode, flags)
+    is_write = _is_write_open(mode, flags)
+    if not is_read and not is_write:
         return
     try:
         path_str = os.fsdecode(path)
@@ -129,11 +255,14 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         return
     if _is_ignored_canonical(canonical):
         return
-    snapshot = _stat_snapshot(canonical)
-    if snapshot is None:
+    snapshot = _stat_snapshot(canonical) if is_read else None
+    if snapshot is None and not is_write:
         return
     with _lock:
-        _read_snapshots[canonical] = snapshot
+        if snapshot is not None:
+            _read_snapshots[canonical] = snapshot
+        if is_write:
+            _record_write_path_locked(canonical)
 
 
 def install() -> None:
@@ -149,17 +278,30 @@ def install() -> None:
 
 def disable(*, clear: bool = True) -> None:
     """Disable tracking (primarily for test isolation)."""
-    global _enabled
+    global _enabled, _activity_timer
     with _lock:
         _enabled = False
+        timer = _activity_timer
+        _activity_timer = None
         if clear:
             _read_snapshots.clear()
+            _pending_write_paths.clear()
+            _pending_cwds.clear()
+    if timer is not None:
+        timer.cancel()
 
 
 def reset() -> None:
-    """Clear all recorded read snapshots while keeping the guard state."""
+    """Clear all recorded read snapshots and buffered activity while keeping guard state."""
+    global _activity_timer
     with _lock:
+        timer = _activity_timer
+        _activity_timer = None
         _read_snapshots.clear()
+        _pending_write_paths.clear()
+        _pending_cwds.clear()
+    if timer is not None:
+        timer.cancel()
 
 
 def enter_suppress() -> contextvars.Token[int]:
@@ -219,7 +361,7 @@ def record_written(path: str | os.PathLike[str]) -> None:
     if _is_ignored_canonical(canonical):
         return
     current = _stat_snapshot(canonical)
-    if current is None:
-        return
     with _lock:
-        _read_snapshots[canonical] = current
+        if current is not None:
+            _read_snapshots[canonical] = current
+        _record_write_path_locked(canonical)

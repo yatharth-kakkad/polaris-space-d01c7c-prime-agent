@@ -280,6 +280,7 @@ impl WindowedSessionStore {
         let mut compaction_count = 0;
         let mut non_bootstrap = false;
         let mut goal = None;
+        let mut plan = None;
         // The Anthropic subscription warning's once-per-session-lifecycle
         // gate: set when the walk meets the marked-shown custom row (any
         // position on the active branch hydrates it, exactly like `goal`).
@@ -452,6 +453,9 @@ impl WindowedSessionStore {
                     ) || (goal.is_none()
                         && meta.custom_type.as_deref()
                             == Some(crate::goals::GOAL_STATE_CUSTOM_TYPE))
+                        || (plan.is_none()
+                            && meta.custom_type.as_deref()
+                                == Some(pa_types::plan::PLAN_STATE_CUSTOM_TYPE))
                         || (!anthropic_warning_shown
                             && meta.custom_type.as_deref()
                                 == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
@@ -466,6 +470,9 @@ impl WindowedSessionStore {
             if on_path {
                 if goal.is_none() {
                     goal = entry.as_ref().and_then(valid_goal);
+                }
+                if plan.is_none() {
+                    plan = entry.as_ref().and_then(valid_plan);
                 }
                 if !anthropic_warning_shown {
                     anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
@@ -593,6 +600,7 @@ impl WindowedSessionStore {
             stats: older_path_stats.clone(),
             first_user: first_user_message.clone(),
             goal,
+            plan,
             anthropic_warning_shown,
             non_bootstrap,
             retained_whole_file: !window_done,
@@ -765,6 +773,10 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn goal_state(&self) -> Option<&crate::goals::GoalState> {
         self.snapshot.goal.as_ref()
+    }
+    #[must_use]
+    pub fn plan_state(&self) -> Option<&pa_types::plan::PersistedPlanState> {
+        self.snapshot.plan.as_ref()
     }
     /// Whether the active branch already carries the Anthropic subscription
     /// warning's shown marker (the once-per-session-lifecycle gate's
@@ -953,6 +965,17 @@ fn valid_goal(entry: &FileEntry) -> Option<crate::goals::GoalState> {
         .ok()
         .map(crate::goals::normalize_goal_state)
 }
+
+fn valid_plan(entry: &FileEntry) -> Option<pa_types::plan::PersistedPlanState> {
+    let FileEntry::Custom { payload, .. } = entry else {
+        return None;
+    };
+    let data = payload.data.as_ref()?;
+    if payload.custom_type != pa_types::plan::PLAN_STATE_CUSTOM_TYPE {
+        return None;
+    }
+    crate::plan::parse_persisted_plan_state(data)
+}
 fn apply_attributions(entries: &mut [FileEntry], metadata: &[String]) {
     for row in metadata {
         if let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row) {
@@ -982,6 +1005,9 @@ pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     }
     if let Some(goal) = valid_goal(entry) {
         snapshot.goal = Some(goal);
+    }
+    if let Some(plan) = valid_plan(entry) {
+        snapshot.plan = Some(plan);
     }
     // A live append of the warning marker folds into the retained window's
     // snapshot the same way, so the sidecar the next reload serves stays

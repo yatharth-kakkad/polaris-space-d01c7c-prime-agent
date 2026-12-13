@@ -296,6 +296,175 @@ pub(crate) fn persist_and_emit_goal_update(
     );
 }
 
+/// Persist one durable `session_plan_state` custom row to the session JSONL and
+/// broadcast `plan_changed` daemon-wide.
+pub(crate) fn persist_and_broadcast_plan_changed(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    persisted: &pa_types::plan::PersistedPlanState,
+) {
+    let payload = {
+        let mut core = core.lock().unwrap();
+        if let Some(store) = core.store.as_mut() {
+            if let Ok(data) = serde_json::to_value(persisted) {
+                let _ = store.persist_entry(
+                    "custom",
+                    json!({
+                        "customType": pa_types::plan::PLAN_STATE_CUSTOM_TYPE,
+                        "data": data,
+                    }),
+                );
+            }
+        }
+        let session_id = core
+            .store
+            .as_ref()
+            .map(|store| store.session_id().to_string());
+        let outbound = DaemonOutbound::PlanChanged {
+            active_session_id: core.active_session_id.clone(),
+            session_id,
+            plan: persisted.plan.clone(),
+            revision: persisted.revision,
+            updated_by: persisted.updated_by,
+            updated_at: persisted.updated_at,
+            rest: Map::default(),
+        };
+        serde_json::to_vec(&outbound).unwrap_or_default()
+    };
+    if !payload.is_empty() {
+        events.send(OutboundFrame::plan_changed(payload));
+    }
+}
+
+/// Broadcast `plan_changed` without writing a new JSONL row (e.g. after branch navigation).
+pub(crate) fn broadcast_plan_changed(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    persisted: &pa_types::plan::PersistedPlanState,
+) {
+    let payload = {
+        let core = core.lock().unwrap();
+        let session_id = core
+            .store
+            .as_ref()
+            .map(|store| store.session_id().to_string());
+        let outbound = DaemonOutbound::PlanChanged {
+            active_session_id: core.active_session_id.clone(),
+            session_id,
+            plan: persisted.plan.clone(),
+            revision: persisted.revision,
+            updated_by: persisted.updated_by,
+            updated_at: persisted.updated_at,
+            rest: Map::default(),
+        };
+        serde_json::to_vec(&outbound).unwrap_or_default()
+    };
+    if !payload.is_empty() {
+        events.send(OutboundFrame::plan_changed(payload));
+    }
+}
+
+/// Broadcast coalesced kernel file-write / cwd activity as `session_file_activity`.
+pub(crate) fn broadcast_session_file_activity(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    activity: pa_core::kernel::shared::KernelFileActivity,
+) {
+    if activity.paths.is_empty() && activity.cwds.is_empty() {
+        return;
+    }
+    let payload = {
+        let core = core.lock().unwrap();
+        let active_session_id = core.active_session_id.clone();
+        let session_id = core
+            .store
+            .as_ref()
+            .map(|store| store.session_id().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| active_session_id.clone());
+        let outbound = DaemonOutbound::SessionFileActivity {
+            active_session_id,
+            session_id,
+            paths: activity.paths,
+            cwds: activity.cwds,
+            rest: Map::default(),
+        };
+        serde_json::to_vec(&outbound).unwrap_or_default()
+    };
+    if !payload.is_empty() {
+        events.send(OutboundFrame::session_file_activity(payload));
+    }
+}
+
+/// Broadcast structured subagent lifecycle events (`subagent_spawned` / `subagent_collected`).
+pub(crate) fn broadcast_subagent_lifecycle(
+    events: &Arc<EventPump>,
+    event: crate::rlm_children::SubagentLifecycleEvent,
+) {
+    match event {
+        crate::rlm_children::SubagentLifecycleEvent::Spawned {
+            parent_active_session_id,
+            parent_session_id,
+            child_id,
+            child_active_session_id,
+            child_name,
+            model,
+            thinking,
+            cwd,
+        } => {
+            let outbound = DaemonOutbound::SubagentSpawned {
+                parent_session_id: parent_active_session_id,
+                parent_durable_session_id: parent_session_id,
+                child_id,
+                child_active_session_id: Some(child_active_session_id),
+                child_name,
+                model,
+                thinking,
+                cwd,
+                rest: Map::default(),
+            };
+            if let Ok(payload) = serde_json::to_vec(&outbound) {
+                events.send(OutboundFrame::subagent_spawned(payload));
+            }
+        }
+        crate::rlm_children::SubagentLifecycleEvent::Collected {
+            parent_active_session_id,
+            parent_session_id,
+            results,
+        } => {
+            let wire_results: Vec<Value> = results
+                .into_iter()
+                .map(|result| {
+                    json!({
+                        "rlmChildId": result.rlm_child_id,
+                        "sessionName": result.session_name,
+                        "sessionDir": result.session_dir,
+                        "status": result.status,
+                        "settled": result.settled,
+                        "answerPreview": result.answer_preview,
+                        "error": result.error,
+                        "durationMs": result.duration_ms,
+                        "toolUses": result.tool_uses,
+                        "inputTokens": result.input_tokens,
+                        "outputTokens": result.output_tokens,
+                        "costUsd": result.cost_usd,
+                        "boardPosts": result.board_posts,
+                    })
+                })
+                .collect();
+            let outbound = DaemonOutbound::SubagentCollected {
+                parent_session_id: parent_active_session_id,
+                parent_durable_session_id: parent_session_id,
+                results: wire_results,
+                rest: Map::default(),
+            };
+            if let Ok(payload) = serde_json::to_vec(&outbound) {
+                events.send(OutboundFrame::subagent_collected(payload));
+            }
+        }
+    }
+}
+
 pub(crate) fn emit_worker_event_with(
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<EventPump>,

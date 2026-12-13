@@ -56,9 +56,11 @@ use create::{active_session_id_of, worker_server_capabilities};
 // session_summary/SummaryInputs serve the in-crate test modules only, so allow the unused import.
 #[allow(unused_imports)]
 pub(crate) use summary::{
-    broadcast_custom_row_locked, compact_action_label, emit_worker_event_locked,
-    emit_worker_event_with, persist_and_emit_goal_update, persist_custom_row, push_roster_delta,
-    session_snapshot, session_summary, RosterPushContext, SummaryInputs,
+    broadcast_custom_row_locked, broadcast_plan_changed, broadcast_session_file_activity,
+    broadcast_subagent_lifecycle, compact_action_label, emit_worker_event_locked,
+    emit_worker_event_with, persist_and_broadcast_plan_changed, persist_and_emit_goal_update,
+    persist_custom_row, push_roster_delta, session_snapshot, session_summary, RosterPushContext,
+    SummaryInputs,
 };
 use turn::TurnRunner;
 
@@ -226,6 +228,7 @@ pub struct Worker {
     /// both pass the `core.created` check while the first still awaits
     /// its session-model restore — duplicating creation-prefix rows and
     /// overwriting the initialized core state.
+    pub(crate) plan_driver: Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>,
     create_gate: tokio::sync::Mutex<()>,
     /// Whole-session replacements are one serialized critical section:
     /// the swap must move the worker onto the replacement as one unit.
@@ -852,10 +855,24 @@ impl Worker {
                         );
                     });
                 concrete.set_progress_note_emit(note_emit);
+                let file_core = Arc::clone(&core);
+                let file_events = Arc::clone(&events);
+                concrete.set_file_activity_callback(Arc::new(move |activity| {
+                    broadcast_session_file_activity(&file_core, &file_events, activity);
+                }));
             }
             (engine, agent_engine)
         };
+        let plan_driver = Arc::new(tokio::sync::Mutex::new(pa_core::plan::PlanDriver::new(
+            true,
+        )));
         if let Some(concrete) = agent_engine.as_ref() {
+            concrete.set_plan_driver(Arc::clone(&plan_driver));
+            let plan_core = Arc::clone(&core);
+            let plan_events = Arc::clone(&events);
+            concrete.set_plan_mutation_hook(Arc::new(move |persisted| {
+                persist_and_broadcast_plan_changed(&plan_core, &plan_events, &persisted);
+            }));
             concrete.set_usage_store(std::sync::Arc::new(CoreUsageStore {
                 core: Arc::clone(&core),
                 usage_reports: crate::usage_report::UsageReports::spawn(
@@ -1042,6 +1059,7 @@ impl Worker {
             scheduled,
             herdr: std::sync::Arc::clone(&herdr_slot),
             herdr_generation: std::sync::Arc::clone(&herdr_generation),
+            plan_driver,
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
         }

@@ -13,6 +13,7 @@ pub mod goal;
 pub mod inbox_notice;
 pub mod incident;
 pub mod memory_release;
+pub mod plan;
 pub mod platform;
 pub mod session;
 pub mod skill_blocks;
