@@ -581,15 +581,16 @@ jobs:
       - name: Check full workspace compilation (all targets, locked)
         run: cargo check --workspace --all-targets --locked
 
-      - name: Install uv & pre-bootstrap kernel venv
+      - name: Install uv & bootstrap kernel venv (matching ci.yml)
+        env:
+          PI_PACKAGE_DIR: ${{ github.workspace }}
         run: |
           set -euo pipefail
           python3 -m pip install --user uv
           export PATH="$HOME/.local/bin:$PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          mkdir -p "$HOME/.prime/agent"
-          uv venv --python 3.11 "$HOME/.prime/agent/kernel-venv"
-          uv pip install --python "$HOME/.prime/agent/kernel-venv/bin/python" -e ./prime-agent-runtime -e ./skills/goal
+          cargo build --locked -p pa-cli --bin prime-agent
+          ./target/debug/prime-agent --prime-agent-bootstrap
 
       - name: Run targeted Rust tests (pa-types, pa-core, pa-daemon, pa-cli)
         env:
