@@ -171,8 +171,10 @@ impl PackageManager {
     }
 
     /// Settings flag for the bundled websearch skill: an explicit
-    /// `bundledSkills.websearch` value wins; unset rides with the selected
-    /// provider's credential (see [`Self::websearch_enabled_by_credential`]).
+    /// `bundledSkills.websearch` value wins; unset rides with a configured
+    /// local `SearXNG` backend or the selected provider's credential (see
+    /// [`Self::websearch_enabled_by_searxng`] and
+    /// [`Self::websearch_enabled_by_credential`]).
     pub(super) fn bundled_websearch_enabled(&self) -> bool {
         self.settings
             .settings()
@@ -181,12 +183,43 @@ impl PackageManager {
             .and_then(|bundled| bundled.websearch)
             .unwrap_or_else(|| {
                 let provider = self.settings.get_web_search_provider();
-                Self::websearch_enabled_by_credential(
+                Self::websearch_enabled_by_searxng(
+                    self.settings.global_raw(),
+                    std::env::var("PRIME_AGENT_SEARXNG_SOCKET").ok().as_deref(),
+                    std::env::var("PRIME_AGENT_SEARXNG_URL").ok().as_deref(),
+                ) || Self::websearch_enabled_by_credential(
                     self.agent_dir(),
                     provider,
                     std::env::var(provider.api_key_env()).ok().as_deref(),
                 )
             })
+    }
+
+    /// Whether a local `SearXNG` backend is configured via environment
+    /// (`PRIME_AGENT_SEARXNG_SOCKET` / `PRIME_AGENT_SEARXNG_URL`) or global
+    /// `settings.json` (`websearch.searxngSocket` / `websearch.searxngUrl`).
+    fn websearch_enabled_by_searxng(
+        global_raw: Option<&serde_json::Value>,
+        ambient_socket: Option<&str>,
+        ambient_url: Option<&str>,
+    ) -> bool {
+        if ambient_socket.is_some_and(|value| !value.trim().is_empty())
+            || ambient_url.is_some_and(|value| !value.trim().is_empty())
+        {
+            return true;
+        }
+        let Some(websearch) = global_raw
+            .and_then(|root| root.get("websearch"))
+            .and_then(serde_json::Value::as_object)
+        else {
+            return false;
+        };
+        ["searxngSocket", "searxngUrl"].iter().any(|key| {
+            websearch
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
     }
 
     /// The unset-setting default: the skill follows its credential, so it is
@@ -729,6 +762,48 @@ mod tests {
         // An unparseable store is no credential, not an error.
         std::fs::write(agent_dir.join("auth.json"), "{ not json").unwrap();
         assert!(!enabled(WebSearchProvider::Serper, None));
+    }
+
+    #[test]
+    fn websearch_searxng_configuration_gates_the_skill() {
+        assert!(!PackageManager::websearch_enabled_by_searxng(
+            None, None, None
+        ));
+        assert!(!PackageManager::websearch_enabled_by_searxng(
+            None,
+            Some("   "),
+            Some("")
+        ));
+        assert!(PackageManager::websearch_enabled_by_searxng(
+            None,
+            Some("/tmp/searxng.sock"),
+            None
+        ));
+        assert!(PackageManager::websearch_enabled_by_searxng(
+            None,
+            None,
+            Some("http://127.0.0.1:8888")
+        ));
+
+        let with_socket = serde_json::json!({ "websearch": { "searxngSocket": "/tmp/s.sock" } });
+        assert!(PackageManager::websearch_enabled_by_searxng(
+            Some(&with_socket),
+            None,
+            None
+        ));
+        let with_url =
+            serde_json::json!({ "websearch": { "searxngUrl": "http://127.0.0.1:8888" } });
+        assert!(PackageManager::websearch_enabled_by_searxng(
+            Some(&with_url),
+            None,
+            None
+        ));
+        let blank_socket = serde_json::json!({ "websearch": { "searxngSocket": "  " } });
+        assert!(!PackageManager::websearch_enabled_by_searxng(
+            Some(&blank_socket),
+            None,
+            None
+        ));
     }
 
     #[test]

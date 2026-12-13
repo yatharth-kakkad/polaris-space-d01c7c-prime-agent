@@ -936,9 +936,12 @@ fn bundled_skills_collect_with_websearch_excluded_until_enabled() {
         .iter()
         .find(|r| r.path.to_string_lossy().contains("websearch"))
         .expect("websearch collected");
-    // Unset settings ride with the credential: a keyless machine stays off,
-    // a machine carrying an ambient key rides with it.
-    let ambient_key = std::env::var("SERPER_API_KEY").is_ok_and(|value| !value.trim().is_empty());
+    // Unset settings ride with the credential (or a configured SearXNG
+    // backend): a keyless machine stays off, a machine carrying an ambient
+    // key or SearXNG env rides with it.
+    let ambient_key = std::env::var("SERPER_API_KEY").is_ok_and(|value| !value.trim().is_empty())
+        || std::env::var("PRIME_AGENT_SEARXNG_SOCKET").is_ok_and(|value| !value.trim().is_empty())
+        || std::env::var("PRIME_AGENT_SEARXNG_URL").is_ok_and(|value| !value.trim().is_empty());
     assert_eq!(
         websearch.enabled(),
         ambient_key,
@@ -1019,6 +1022,60 @@ fn bundled_skills_collect_with_websearch_excluded_until_enabled() {
     assert!(
         !websearch.enabled(),
         "explicit false overrides a stored credential"
+    );
+}
+
+#[test]
+fn bundled_websearch_enables_with_searxng_socket_setting_without_api_key() {
+    let fixture = Fixture::new();
+    let bundled = fixture.temp_dir.join("bundled-skills");
+    skill_md(&bundled, "websearch", "Search the web");
+    let settings_path = fixture.agent_dir.join("settings.json");
+    std::fs::create_dir_all(&fixture.agent_dir).unwrap();
+
+    std::fs::write(
+        &settings_path,
+        serde_json::json!({"websearch": {"searxngSocket": "/tmp/searxng.sock"}}).to_string(),
+    )
+    .unwrap();
+    let mut manager = PackageManager::with_options(PackageManagerOptions {
+        cwd: fixture.manager.cwd().to_path_buf(),
+        agent_dir: fixture.agent_dir.clone(),
+        settings: SettingsManager::create(fixture.manager.cwd(), &fixture.agent_dir),
+        bundled_skills_dir: BundledSkillsDir::Directory(bundled),
+        extra_builtin_skill_overrides: Vec::new(),
+    });
+    let result = manager.resolve().unwrap();
+    let websearch = result
+        .skills
+        .iter()
+        .find(|r| r.path.to_string_lossy().contains("websearch"))
+        .expect("websearch collected");
+    assert!(
+        websearch.enabled(),
+        "websearch.searxngSocket enables bundled websearch without an API key"
+    );
+
+    // Explicit bundledSkills.websearch: false still overrides searxngSocket.
+    std::fs::write(
+        &settings_path,
+        serde_json::json!({
+            "bundledSkills": {"websearch": false},
+            "websearch": {"searxngSocket": "/tmp/searxng.sock"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    manager.reload_settings().unwrap();
+    let result = manager.resolve().unwrap();
+    let websearch = result
+        .skills
+        .iter()
+        .find(|r| r.path.to_string_lossy().contains("websearch"))
+        .expect("websearch still collected");
+    assert!(
+        !websearch.enabled(),
+        "explicit false overrides websearch.searxngSocket"
     );
 }
 

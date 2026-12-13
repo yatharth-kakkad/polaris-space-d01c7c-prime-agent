@@ -448,6 +448,7 @@ jobs:
           cd prime-agent-runtime
           uv run --python 3.11 python -m unittest discover -s test
           PYTHONPATH=../skills/attach-video/src uv run --python 3.11 python -m unittest discover -s ../skills/attach-video/tests
+          PYTHONPATH=../skills/websearch/src uv run --python 3.11 --with 'httpx>=0.27,<1' python -m unittest discover -s ../skills/websearch/tests
 
   # The Windows job set + the supply-chain deny gate:
   #
