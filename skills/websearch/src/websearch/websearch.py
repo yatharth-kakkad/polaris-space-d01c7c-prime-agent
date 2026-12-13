@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # httpx is imported inside each `_fetch_*` on first call: importing it at
 # module level would put its full import cost on every kernel bootstrap, in
@@ -176,6 +178,158 @@ async def _fetch_eco(query: str, api_key: str, timeout: int = 45, num_results: i
     return _format_eco_results(data, query, num_results=num_results)
 
 
+def _resolve_searxng_target() -> tuple[str, str] | None:
+    """Resolve an optional local SearXNG socket or URL from env or settings.json."""
+    env_socket = os.environ.get("PRIME_AGENT_SEARXNG_SOCKET", "").strip()
+    if env_socket:
+        return ("socket", os.path.expanduser(env_socket))
+
+    env_url = os.environ.get("PRIME_AGENT_SEARXNG_URL", "").strip()
+    if env_url:
+        return ("url", env_url)
+
+    try:
+        settings = json.loads((_agent_dir() / "settings.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(settings, dict):
+        return None
+
+    websearch = settings.get("websearch")
+    if not isinstance(websearch, dict):
+        return None
+
+    socket_path = websearch.get("searxngSocket")
+    if isinstance(socket_path, str) and socket_path.strip():
+        return ("socket", os.path.expanduser(socket_path.strip()))
+
+    base_url = websearch.get("searxngUrl")
+    if isinstance(base_url, str) and base_url.strip():
+        return ("url", base_url.strip())
+
+    return None
+
+
+def _verify_unix_socket(socket_path: str) -> None:
+    """Verify a Unix domain socket exists and is owned by the current user."""
+    if not hasattr(os, "getuid"):
+        raise RuntimeError("SearXNG Unix domain sockets are only supported on POSIX systems.")
+    try:
+        info = os.lstat(socket_path)
+    except OSError as e:
+        raise RuntimeError(f"SearXNG socket is unreachable ({socket_path}): {e}") from e
+    if not stat.S_ISSOCK(info.st_mode):
+        raise RuntimeError(
+            f"Refusing to connect to SearXNG socket ({socket_path}): path is not a Unix domain socket."
+        )
+    uid = os.getuid()
+    if info.st_uid != uid:
+        raise RuntimeError(
+            f"Refusing to connect to SearXNG socket ({socket_path}): "
+            f"socket owner uid {info.st_uid} does not match current uid {uid}."
+        )
+
+
+def _validate_searxng_url(base_url: str) -> str:
+    """Validate an HTTP(S) SearXNG base URL."""
+    cleaned = base_url.strip().rstrip("/")
+    parts = urlsplit(cleaned)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.query
+        or parts.fragment
+    ):
+        raise RuntimeError(f"Invalid SearXNG URL: {base_url!r}")
+    return cleaned
+
+
+def _format_searxng_results(data: object, query: str, num_results: int = 5) -> str:
+    """Format a SearXNG JSON response into the standard websearch text shape."""
+    if not isinstance(data, dict):
+        raise RuntimeError("SearXNG returned an invalid JSON payload")
+    raw_results = data.get("results")
+    if raw_results is not None and not isinstance(raw_results, list):
+        raise RuntimeError("SearXNG returned a malformed results list")
+
+    organic = [
+        {
+            "title": item.get("title"),
+            "link": item.get("url"),
+            "snippet": item.get("content") if item.get("content") is not None else item.get("snippet"),
+        }
+        for item in (raw_results or [])
+        if isinstance(item, dict)
+    ]
+    payload: dict = {"organic": organic}
+
+    infoboxes = data.get("infoboxes")
+    if isinstance(infoboxes, list) and infoboxes and isinstance(infoboxes[0], dict):
+        box = infoboxes[0]
+        attrs: dict = {}
+        for attr in box.get("attributes") or []:
+            if isinstance(attr, dict):
+                label = (attr.get("label") or "").strip()
+                value = attr.get("value")
+                if label and value is not None:
+                    attrs[label] = value
+        kg = {
+            "title": box.get("infobox"),
+            "description": box.get("content"),
+            "attributes": attrs,
+        }
+        if kg["title"] or kg["description"] or kg["attributes"]:
+            payload["knowledgeGraph"] = kg
+
+    return _format_serper_results(payload, query, num_results=num_results)
+
+
+async def _fetch_searxng(
+    query: str,
+    target: tuple[str, str],
+    timeout: int = 45,
+    num_results: int = 5,
+) -> str:
+    """Execute a single SearXNG search over a Unix domain socket or HTTP(S) URL."""
+    import httpx
+
+    kind, value = target
+    client_kwargs: dict = {
+        "timeout": timeout,
+        "trust_env": False,
+        "follow_redirects": False,
+        "headers": {"Accept": "application/json"},
+    }
+    if kind == "socket":
+        _verify_unix_socket(value)
+        client_kwargs["transport"] = httpx.AsyncHTTPTransport(uds=value, trust_env=False)
+        endpoint = "http://localhost/search"
+        label = f"SearXNG socket ({value})"
+    else:
+        base_url = _validate_searxng_url(value)
+        endpoint = f"{base_url}/search"
+        label = f"SearXNG ({base_url})"
+
+    try:
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            resp = await client.get(endpoint, params={"q": query, "format": "json"})
+            resp.raise_for_status()
+            data = resp.json()
+    except httpx.HTTPStatusError as e:
+        body = e.response.text if e.response is not None else ""
+        raise RuntimeError(f"{label} search error ({e.response.status_code}): {body}") from e
+    except httpx.TimeoutException as e:
+        raise RuntimeError(f"{label} timed out after {timeout}s") from e
+    except httpx.ConnectError as e:
+        raise RuntimeError(f"{label} is unreachable: {e}") from e
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"{label} request failed: {e}") from e
+    except ValueError as e:
+        raise RuntimeError(f"{label} returned invalid JSON: {e}") from e
+
+    return _format_searxng_results(data, query, num_results=num_results)
+
+
 async def run(
     query: str,
     *,
@@ -183,7 +337,7 @@ async def run(
     timeout: int | None = None,
     num_results: int | None = None,
 ) -> str:
-    """Run a web search with the provider chosen in /settings and return formatted results.
+    """Run a web search with the configured backend and return formatted results.
 
     Args:
         query: Web search query.
@@ -194,28 +348,38 @@ async def run(
     Returns:
         Formatted search results.
     """
-    provider = os.environ.get("PRIME_AGENT_WEBSEARCH_PROVIDER") or "serper"
-    api_key = _resolve_api_key(provider)
-    if not api_key:
-        _, name, signup_url = _PROVIDERS[provider]
-        return (
-            f"Web search is not set up yet: no {name} API key is configured.\n"
-            "Tell the user how to enable it:\n"
-            f"  1. Get a free API key at {signup_url} (sign up, copy the key).\n"
-            f"  2. In Prime Agent, run /mcp, choose \"{name} (web search)\", and paste the key.\n"
-            "Do not ask the user to set environment variables. Once the key is saved, web search works automatically."
-        )
-
     if timeout is None:
         timeout = _env_int("PRIME_AGENT_WEBSEARCH_TIMEOUT", 45)
     if num_results is None:
         num_results = _env_int("PRIME_AGENT_WEBSEARCH_NUM_RESULTS", 5)
 
-    fetch = _fetch_eco if provider == "eco" else _fetch_serper
-    try:
-        result = await fetch(query, api_key, timeout=timeout, num_results=num_results)
-    except Exception as e:
-        result = f"Error searching for '{query}': {e}"
+    searxng_target = _resolve_searxng_target()
+    if searxng_target is not None:
+        try:
+            result = await _fetch_searxng(
+                query, searxng_target, timeout=timeout, num_results=num_results
+            )
+        except Exception as e:
+            result = f"Error searching for '{query}': {e}"
+    else:
+        provider = os.environ.get("PRIME_AGENT_WEBSEARCH_PROVIDER") or "serper"
+        api_key = _resolve_api_key(provider)
+        if not api_key:
+            _, name, signup_url = _PROVIDERS[provider]
+            return (
+                f"Web search is not set up yet: no {name} API key is configured.\n"
+                "Tell the user how to enable it:\n"
+                f"  1. Get a free API key at {signup_url} (sign up, copy the key).\n"
+                f"  2. In Prime Agent, run /mcp, choose \"{name} (web search)\", and paste the key.\n"
+                "Do not ask the user to set environment variables. Once the key is saved, web search works automatically."
+            )
+
+        fetch = _fetch_eco if provider == "eco" else _fetch_serper
+        try:
+            result = await fetch(query, api_key, timeout=timeout, num_results=num_results)
+        except Exception as e:
+            result = f"Error searching for '{query}': {e}"
+
     output = f'Results for query "{query}":\n\n{result}'
 
     if len(output) > max_output:
