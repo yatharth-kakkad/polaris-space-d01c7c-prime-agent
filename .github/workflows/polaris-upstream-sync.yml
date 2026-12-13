@@ -1,0 +1,1039 @@
+# Automated upstream-sync, verification, and release pipeline for the
+# yatharth-kakkad/prime-agent fork (`polaris` integration branch).
+#
+# Tracks canonical PrimeIntellect-ai/prime-agent releases:
+#   1. sync-upstream: resolves the latest stable upstream `v*` tag (or an
+#      explicit `upstream_ref`), exits cleanly in seconds if the current
+#      `polaris` tip already has a matching `<tag>-polaris.*` release, and
+#      otherwise rebases `origin/polaris` onto the upstream tag on a temporary
+#      staging branch `polaris-sync/<tag>`. On rebase conflict, aborts cleanly
+#      and opens/updates a single `upstream-sync-conflict` issue without ever
+#      force-pushing a broken branch.
+#   2. verify: checks workspace compilation and runs targeted Rust tests plus
+#      the `prime-agent-runtime` Python unit test suite on the candidate commit.
+#   3. build-linux-x64 (optional, `build_linux=true`): builds the GLIBC 2.17
+#      `linux-x64` tarball + split-debug decoder using the repo's exact release
+#      packaging pipeline.
+#   4. build-and-release (only after verify passes and only on
+#      `yatharth-kakkad/prime-agent`): builds `darwin-arm64`, merges optional
+#      `linux-x64`, emits `.archive-sha256` + `SHA256SUMS` + enriched
+#      `manifest.json`, advances `polaris` with `--force-with-lease`, deletes
+#      the staging branch, closes any open conflict issue, and publishes the
+#      GitHub Release `<tag>-polaris.<n>`.
+
+name: polaris-upstream-sync
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Optional upstream tag to sync onto (e.g. v0.10.9 or v0.10.9-beta.1). Leave empty for latest stable v* tag."
+        required: false
+        type: string
+        default: ""
+      publish_release:
+        description: "Build and publish a GitHub Release after verification passes"
+        required: false
+        type: boolean
+        default: true
+      build_linux:
+        description: "Also build and attach the optional linux-x64 release archive"
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches:
+      - polaris
+
+permissions: {}
+
+concurrency:
+  group: polaris-upstream-sync-${{ github.event_name == 'push' && github.ref || 'sync' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  UPSTREAM_URL: https://github.com/PrimeIntellect-ai/prime-agent.git
+  FORK_REPO: yatharth-kakkad/prime-agent
+  POLARIS_BRANCH: polaris
+
+jobs:
+  sync-upstream:
+    name: sync upstream -> staging branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    outputs:
+      needs_verify: ${{ steps.sync.outputs.needs_verify }}
+      should_publish: ${{ steps.sync.outputs.should_publish }}
+      build_linux: ${{ steps.sync.outputs.build_linux }}
+      checkout_ref: ${{ steps.sync.outputs.checkout_ref }}
+      staging_branch: ${{ steps.sync.outputs.staging_branch }}
+      polaris_tip_before: ${{ steps.sync.outputs.polaris_tip_before }}
+      upstream_tag: ${{ steps.sync.outputs.upstream_tag }}
+      upstream_commit: ${{ steps.sync.outputs.upstream_commit }}
+      fork_commit: ${{ steps.sync.outputs.fork_commit }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+      release_version: ${{ steps.sync.outputs.release_version }}
+      rebased: ${{ steps.sync.outputs.rebased }}
+      catalog_ref: ${{ steps.catalog.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ github.token }}
+          persist-credentials: true
+
+      - name: Resolve upstream target and rebase polaris onto staging branch
+        id: sync
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_BUILD_LINUX: ${{ inputs.build_linux }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from __future__ import annotations
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          UPSTREAM_URL = os.environ["UPSTREAM_URL"]
+          FORK_REPO = os.environ["FORK_REPO"]
+          POLARIS_BRANCH = os.environ["POLARIS_BRANCH"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          INPUT_UPSTREAM_REF = os.environ.get("INPUT_UPSTREAM_REF", "").strip()
+          INPUT_PUBLISH_RELEASE = os.environ.get("INPUT_PUBLISH_RELEASE", "").strip().lower()
+          INPUT_BUILD_LINUX = os.environ.get("INPUT_BUILD_LINUX", "").strip().lower()
+          GITHUB_SHA_VAL = os.environ["GITHUB_SHA_VAL"]
+          GH_REPO = os.environ["GH_REPO"]
+          RUN_URL = os.environ["RUN_URL"]
+          GITHUB_OUTPUT = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+
+          STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          SAFE_REF_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+          CONFLICT_LABEL = "upstream-sync-conflict"
+
+          def emit(outputs: dict[str, str]) -> None:
+              with GITHUB_OUTPUT.open("a", encoding="utf-8") as handle:
+                  for key, value in outputs.items():
+                      handle.write(f"{key}={value}\n")
+
+          def run(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return subprocess.run(args, text=True, capture_output=True, check=check)
+
+          def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return run(["git", *args], check=check)
+
+          def gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+              return run(["gh", *args], check=check)
+
+          def peel_tag_commit_from_api(repo: str, tag_name: str) -> str | None:
+              res = gh("api", f"repos/{repo}/git/ref/tags/{tag_name}", check=False)
+              if res.returncode != 0:
+                  return None
+              obj = json.loads(res.stdout).get("object", {})
+              obj_type = obj.get("type")
+              obj_sha = obj.get("sha")
+              while obj_type == "tag" and obj_sha:
+                  tag_res = gh("api", f"repos/{repo}/git/tags/{obj_sha}", check=False)
+                  if tag_res.returncode != 0:
+                      return None
+                  obj = json.loads(tag_res.stdout).get("object", {})
+                  obj_type = obj.get("type")
+                  obj_sha = obj.get("sha")
+              return obj_sha if obj_type == "commit" else None
+
+          def find_polaris_releases(repo: str, upstream_tag: str) -> tuple[int, dict[str, str]]:
+              """Return (max_n_seen, {release_tag: commit_sha}) for non-draft releases."""
+              pattern = re.compile(rf"^{re.escape(upstream_tag)}-polaris\.(\d+)$")
+              max_n = 0
+              published: dict[str, str] = {}
+
+              # Check existing git tags on origin so we never collide with a tag
+              # whose release was deleted or left behind by a partial run.
+              ls = git("ls-remote", "--tags", "origin", f"refs/tags/{upstream_tag}-polaris.*", check=False)
+              if ls.returncode == 0:
+                  for line in ls.stdout.splitlines():
+                      parts = line.split("\t")
+                      if len(parts) != 2:
+                          continue
+                      ref = parts[1].removeprefix("refs/tags/").removesuffix("^{}")
+                      m = pattern.match(ref)
+                      if m:
+                          max_n = max(max_n, int(m.group(1)))
+
+              # Inspect GitHub releases on the fork.
+              rel_res = gh("api", "--paginate", f"repos/{repo}/releases?per_page=100", check=False)
+              if rel_res.returncode != 0:
+                  print(f"::warning::Could not list releases on {repo}: {rel_res.stderr.strip()}")
+                  return max_n, published
+
+              # --paginate may concatenate multiple JSON arrays across pages.
+              decoder = json.JSONDecoder()
+              raw = rel_res.stdout.strip()
+              idx = 0
+              releases: list[dict] = []
+              while idx < len(raw):
+                  while idx < len(raw) and raw[idx].isspace():
+                      idx += 1
+                  if idx >= len(raw):
+                      break
+                  chunk, idx = decoder.raw_decode(raw, idx)
+                  if isinstance(chunk, list):
+                      releases.extend(chunk)
+
+              for rel in releases:
+                  tag_name = rel.get("tag_name") or ""
+                  m = pattern.match(tag_name)
+                  if not m:
+                      continue
+                  max_n = max(max_n, int(m.group(1)))
+                  if rel.get("draft"):
+                      continue
+                  commit = peel_tag_commit_from_api(repo, tag_name)
+                  if commit:
+                      published[tag_name] = commit
+
+              return max_n, published
+
+          def list_upstream_tags() -> list[str]:
+              res = git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/upstream-tags/")
+              return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+          def resolve_latest_stable_tag(tags: list[str]) -> str:
+              stable: list[tuple[tuple[int, int, int], str]] = []
+              for tag in tags:
+                  m = STABLE_TAG_RE.match(tag)
+                  if m:
+                      stable.append(((int(m.group(1)), int(m.group(2)), int(m.group(3))), tag))
+              if not stable:
+                  sys.exit("error: no stable vX.Y.Z tags found on PrimeIntellect-ai/prime-agent")
+              stable.sort()
+              return stable[-1][1]
+
+          def open_or_update_conflict_issue(
+              upstream_tag: str,
+              upstream_commit: str,
+              polaris_tip: str,
+              failing_commit: str,
+              conflict_files: list[str],
+              status_short: str,
+              diff_excerpt: str,
+              polaris_commits: str,
+          ) -> None:
+              marker = f"<!-- polaris-sync-key:{upstream_tag}:{polaris_tip} -->"
+              title = f"Upstream sync conflict: rebase {POLARIS_BRANCH} onto {upstream_tag}"
+              files_md = "\n".join(f"- `{f}`" for f in conflict_files) or "- _(could not enumerate unmerged paths)_"
+              body = "\n".join([
+                  marker,
+                  f"Automated rebase of `{POLARIS_BRANCH}` onto upstream `{upstream_tag}` (`{upstream_commit[:12]}`) hit a merge conflict.",
+                  "",
+                  "No branch was force-pushed; `polaris` remains untouched at its last verified commit.",
+                  "",
+                  "### Summary",
+                  f"- **Upstream tag:** `{upstream_tag}` (`{upstream_commit}`)",
+                  f"- **Current `{POLARIS_BRANCH}` tip:** `{polaris_tip}`",
+                  f"- **Stopped commit:** `{failing_commit or 'unknown'}`",
+                  f"- **Workflow run:** {RUN_URL}",
+                  "",
+                  "### Conflicting files",
+                  files_md,
+                  "",
+                  "### Polaris commits being replayed",
+                  "```text",
+                  polaris_commits.strip() or "(none listed)",
+                  "```",
+                  "",
+                  "### Git status at conflict",
+                  "```text",
+                  status_short.strip() or "(empty)",
+                  "```",
+                  "",
+                  "<details>",
+                  "<summary>Conflict diff excerpt</summary>",
+                  "",
+                  "```diff",
+                  diff_excerpt.strip() or "(no diff output)",
+                  "```",
+                  "</details>",
+                  "",
+                  "### Local resolution (~2 minutes)",
+                  "```bash",
+                  f"git fetch origin {POLARIS_BRANCH} && git fetch upstream --tags && git checkout {POLARIS_BRANCH} && git rebase {upstream_tag}",
+                  "# Resolve the conflicting files listed above, then:",
+                  "git add <resolved-files> && git rebase --continue",
+                  f"git push --force-with-lease origin {POLARIS_BRANCH}",
+                  "```",
+                  "",
+                  "Once pushed, the `polaris-upstream-sync` workflow will verify and publish the next release and close this issue automatically.",
+              ])
+
+              gh(
+                  "label", "create", CONFLICT_LABEL,
+                  "--repo", GH_REPO,
+                  "--color", "B60205",
+                  "--description", "Automated upstream rebase conflict on polaris branch",
+                  "--force",
+                  check=False,
+              )
+
+              existing_res = gh(
+                  "issue", "list",
+                  "--repo", GH_REPO,
+                  "--state", "open",
+                  "--label", CONFLICT_LABEL,
+                  "--limit", "1",
+                  "--json", "number,body",
+              )
+              existing = json.loads(existing_res.stdout)
+              if existing:
+                  number = str(existing[0]["number"])
+                  old_body = existing[0].get("body") or ""
+                  if marker in old_body:
+                      print(f"Conflict issue #{number} already tracks {upstream_tag} @ {polaris_tip[:12]}; skipping duplicate update.")
+                      return
+                  gh("issue", "edit", number, "--repo", GH_REPO, "--title", title, "--body", body)
+                  gh(
+                      "issue", "comment", number,
+                      "--repo", GH_REPO,
+                      "--body", f"Updated conflict report for `{upstream_tag}` (`{upstream_commit[:12]}`) against `{POLARIS_BRANCH}` `{polaris_tip[:12]}` ({RUN_URL}).",
+                  )
+                  print(f"Updated existing conflict issue #{number}.")
+              else:
+                  create_res = gh(
+                      "issue", "create",
+                      "--repo", GH_REPO,
+                      "--title", title,
+                      "--label", CONFLICT_LABEL,
+                      "--body", body,
+                  )
+                  print(f"Opened conflict issue: {create_res.stdout.strip()}")
+
+          # Configure bot committer identity for automated rebase commits.
+          git("config", "user.name", "github-actions[bot]")
+          git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+
+          # Fetch canonical upstream main + v* tags into an isolated ref namespace
+          # so upstream tags never collide with fork tags (`<tag>-polaris.*`).
+          print(f"Fetching upstream refs from {UPSTREAM_URL} ...")
+          git(
+              "fetch", "--no-tags", UPSTREAM_URL,
+              "+refs/heads/main:refs/remotes/upstream/main",
+              "+refs/tags/v*:refs/upstream-tags/v*",
+          )
+          upstream_tags = list_upstream_tags()
+
+          # Case 1: direct push to `polaris` -> verify only (no rebase, no release).
+          if EVENT_NAME == "push":
+              base_tag = ""
+              base_commit = ""
+              # Find the newest stable upstream tag reachable from GITHUB_SHA_VAL in one git call.
+              merged = git(
+                  "for-each-ref", f"--merged={GITHUB_SHA_VAL}",
+                  "--format=%(*objectname)%09%(objectname)%09%(refname:lstrip=2)",
+                  "refs/upstream-tags/",
+              ).stdout
+              stable_reachable: list[tuple[tuple[int, int, int], str, str]] = []
+              for line in merged.splitlines():
+                  peeled, raw_oid, tag = line.split("\t", 2)
+                  m = STABLE_TAG_RE.match(tag)
+                  if m:
+                      stable_reachable.append(((int(m.group(1)), int(m.group(2)), int(m.group(3))), tag, peeled or raw_oid))
+              if stable_reachable:
+                  stable_reachable.sort()
+                  _, base_tag, base_commit = stable_reachable[-1]
+              print(f"Push to {POLARIS_BRANCH} ({GITHUB_SHA_VAL[:12]}); base upstream tag={base_tag or 'unknown'}; running verify.")
+              emit({
+                  "needs_verify": "true",
+                  "should_publish": "false",
+                  "build_linux": "false",
+                  "checkout_ref": GITHUB_SHA_VAL,
+                  "staging_branch": "",
+                  "polaris_tip_before": GITHUB_SHA_VAL,
+                  "upstream_tag": base_tag,
+                  "upstream_commit": base_commit,
+                  "fork_commit": GITHUB_SHA_VAL,
+                  "release_tag": "",
+                  "release_version": "",
+                  "rebased": "false",
+              })
+              sys.exit(0)
+
+          # Case 2: schedule or workflow_dispatch.
+          if INPUT_UPSTREAM_REF:
+              if not SAFE_REF_RE.match(INPUT_UPSTREAM_REF):
+                  sys.exit(f"::error::Invalid upstream_ref '{INPUT_UPSTREAM_REF}' (expected semver tag like v0.10.9 or v0.10.9-beta.1)")
+              if INPUT_UPSTREAM_REF not in upstream_tags:
+                  sys.exit(f"::error::Upstream tag '{INPUT_UPSTREAM_REF}' not found on {UPSTREAM_URL}")
+              upstream_tag = INPUT_UPSTREAM_REF
+          else:
+              upstream_tag = resolve_latest_stable_tag(upstream_tags)
+
+          upstream_commit = git("rev-parse", f"refs/upstream-tags/{upstream_tag}^{{commit}}").stdout.strip()
+          print(f"Resolved upstream target: {upstream_tag} ({upstream_commit})")
+
+          # Fetch the fork's `polaris` branch explicitly.
+          fetch_polaris = git("fetch", "origin", f"+refs/heads/{POLARIS_BRANCH}:refs/remotes/origin/{POLARIS_BRANCH}", check=False)
+          if fetch_polaris.returncode != 0:
+              sys.exit(
+                  f"::error::Branch '{POLARIS_BRANCH}' does not exist on origin ({GH_REPO}). "
+                  f"Create it from {upstream_tag} first (see docs/polaris-fork-sync.md)."
+              )
+          polaris_tip = git("rev-parse", f"refs/remotes/origin/{POLARIS_BRANCH}").stdout.strip()
+          print(f"Current origin/{POLARIS_BRANCH} tip: {polaris_tip}")
+
+          max_n, published_releases = find_polaris_releases(GH_REPO, upstream_tag)
+          print(f"Existing {upstream_tag}-polaris.* releases: {sorted(published_releases.keys())} (max_n={max_n})")
+
+          publish_enabled = (
+              GH_REPO == FORK_REPO
+              and (EVENT_NAME == "schedule" or INPUT_PUBLISH_RELEASE == "true")
+          )
+          build_linux = "true" if (EVENT_NAME == "workflow_dispatch" and INPUT_BUILD_LINUX == "true") else "false"
+
+          already_on_upstream = (
+              git("merge-base", "--is-ancestor", upstream_commit, polaris_tip, check=False).returncode == 0
+          )
+
+          if already_on_upstream:
+              matching_rel = next((t for t, sha in published_releases.items() if sha == polaris_tip), None)
+              if matching_rel is not None:
+                  print(f"Already up to date: {POLARIS_BRANCH} ({polaris_tip[:12]}) already contains {upstream_tag} and release {matching_rel} exists.")
+                  emit({
+                      "needs_verify": "false",
+                      "should_publish": "false",
+                      "build_linux": "false",
+                      "checkout_ref": polaris_tip,
+                      "staging_branch": "",
+                      "polaris_tip_before": polaris_tip,
+                      "upstream_tag": upstream_tag,
+                      "upstream_commit": upstream_commit,
+                      "fork_commit": polaris_tip,
+                      "release_tag": matching_rel,
+                      "release_version": matching_rel.removeprefix("v"),
+                      "rebased": "false",
+                  })
+                  sys.exit(0)
+
+              next_n = max_n + 1
+              release_tag = f"{upstream_tag}-polaris.{next_n}"
+              print(f"{POLARIS_BRANCH} already contains {upstream_tag} but has no release for {polaris_tip[:12]}; queuing {release_tag}.")
+              git("checkout", "--detach", polaris_tip)
+              emit({
+                  "needs_verify": "true",
+                  "should_publish": "true" if publish_enabled else "false",
+                  "build_linux": build_linux,
+                  "checkout_ref": polaris_tip,
+                  "staging_branch": "",
+                  "polaris_tip_before": polaris_tip,
+                  "upstream_tag": upstream_tag,
+                  "upstream_commit": upstream_commit,
+                  "fork_commit": polaris_tip,
+                  "release_tag": release_tag,
+                  "release_version": release_tag.removeprefix("v"),
+                  "rebased": "false",
+              })
+              sys.exit(0)
+
+          # Rebase `origin/polaris` onto `upstream_tag` on a temporary branch.
+          git("checkout", "-B", "polaris-sync-work", polaris_tip)
+
+          # If `polaris` previously sat on a tag-only prerelease commit (not an
+          # ancestor of upstream/main), replay only commits after that tag so we
+          # do not replay upstream's tag-only version-bump commit.
+          rebase_cmd = ["rebase", upstream_commit]
+          rebase_base = git("merge-base", polaris_tip, upstream_commit).stdout.strip()
+          side_tags = git(
+              "for-each-ref",
+              f"--merged={polaris_tip}",
+              "--no-merged=refs/remotes/upstream/main",
+              "--format=%(*objectname)%09%(objectname)%09%(refname:lstrip=2)",
+              "refs/upstream-tags/",
+          ).stdout
+          for line in side_tags.splitlines():
+              if not line.strip():
+                  continue
+              peeled, raw_oid, _tag = line.split("\t", 2)
+              t_commit = peeled or raw_oid
+              if git("merge-base", "--is-ancestor", rebase_base, t_commit, check=False).returncode == 0:
+                  rebase_base = t_commit
+                  rebase_cmd = ["rebase", "--onto", upstream_commit, t_commit]
+
+          polaris_commits = git("log", "--oneline", f"{rebase_base}..{polaris_tip}").stdout
+          print(f"Rebasing {POLARIS_BRANCH} ({polaris_tip[:12]}) onto {upstream_tag} ({upstream_commit[:12]}) ...")
+          rebase_res = git(*rebase_cmd, check=False)
+
+          if rebase_res.returncode != 0:
+              conflict_files = [
+                  line.strip()
+                  for line in git("diff", "--name-only", "--diff-filter=U", check=False).stdout.splitlines()
+                  if line.strip()
+              ]
+              status_short = git("status", "--short", check=False).stdout
+              diff_lines = git("diff", check=False).stdout.splitlines()
+              diff_excerpt = "\n".join(diff_lines[:200])
+              if len(diff_lines) > 200:
+                  diff_excerpt += f"\n... ({len(diff_lines) - 200} more lines truncated)"
+              failing_commit = git("log", "-1", "--oneline", "REBASE_HEAD", check=False).stdout.strip()
+
+              # Always abort cleanly; never push a broken or half-rebased branch.
+              git("rebase", "--abort", check=False)
+
+              open_or_update_conflict_issue(
+                  upstream_tag=upstream_tag,
+                  upstream_commit=upstream_commit,
+                  polaris_tip=polaris_tip,
+                  failing_commit=failing_commit,
+                  conflict_files=conflict_files,
+                  status_short=status_short,
+                  diff_excerpt=diff_excerpt,
+                  polaris_commits=polaris_commits,
+              )
+              emit({
+                  "needs_verify": "false",
+                  "should_publish": "false",
+                  "build_linux": "false",
+                  "checkout_ref": polaris_tip,
+                  "staging_branch": "",
+                  "polaris_tip_before": polaris_tip,
+                  "upstream_tag": upstream_tag,
+                  "upstream_commit": upstream_commit,
+                  "fork_commit": polaris_tip,
+                  "release_tag": "",
+                  "release_version": "",
+                  "rebased": "false",
+              })
+              sys.exit(f"::error::Rebase of {POLARIS_BRANCH} onto {upstream_tag} conflicted in: {', '.join(conflict_files) or 'unknown files'}")
+
+          fork_commit = git("rev-parse", "HEAD").stdout.strip()
+          staging_branch = f"polaris-sync/{upstream_tag}"
+          print(f"Rebase succeeded cleanly -> {fork_commit}. Pushing staging branch {staging_branch} ...")
+          git("push", "--force", "origin", f"HEAD:refs/heads/{staging_branch}")
+
+          next_n = max_n + 1
+          release_tag = f"{upstream_tag}-polaris.{next_n}"
+          emit({
+              "needs_verify": "true",
+              "should_publish": "true" if publish_enabled else "false",
+              "build_linux": build_linux,
+              "checkout_ref": fork_commit,
+              "staging_branch": staging_branch,
+              "polaris_tip_before": polaris_tip,
+              "upstream_tag": upstream_tag,
+              "upstream_commit": upstream_commit,
+              "fork_commit": fork_commit,
+              "release_tag": release_tag,
+              "release_version": release_tag.removeprefix("v"),
+              "rebased": "true",
+          })
+          PY
+
+      - name: Resolve bundled prime-agent-catalog commit
+        id: catalog
+        if: steps.sync.outputs.should_publish == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="$(python3 scripts/release/bundle_catalog.py resolve-ref)"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved prime-agent-catalog commit: ${sha}"
+
+  verify:
+    name: verify (Rust + prime-agent-runtime tests)
+    needs: [sync-upstream]
+    if: needs.sync-upstream.outputs.needs_verify == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync-upstream.outputs.checkout_ref }}
+          persist-credentials: false
+
+      # Pinned SHA selects Rust 1.98.1 (matching .github/workflows/ci.yml and release.yml).
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: polaris-verify
+          cache-on-failure: true
+
+      - name: Check full workspace compilation (all targets, locked)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Run targeted Rust tests (pa-types, pa-core, pa-daemon, pa-cli)
+        run: |
+          set -euo pipefail
+          cargo test --locked -p pa-types
+          cargo test --locked -p pa-core -p pa-daemon -p pa-cli --lib --bins
+
+      - name: Install uv
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user uv
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run prime-agent-runtime Python unit tests (CPython 3.11)
+        # prime-agent-runtime uses stdlib unittest (matching ci.yml's `runtime` job).
+        run: |
+          set -euo pipefail
+          cd prime-agent-runtime
+          uv run --python 3.11 python -m unittest discover -s test
+
+  build-linux-x64:
+    name: build-linux-x64 (optional)
+    needs: [sync-upstream, verify]
+    if: >-
+      !cancelled()
+      && github.repository == 'yatharth-kakkad/prime-agent'
+      && needs.sync-upstream.outputs.should_publish == 'true'
+      && needs.sync-upstream.outputs.build_linux == 'true'
+      && needs.verify.result == 'success'
+    runs-on: ubuntu-24.04
+    container:
+      # Same digest-pinned Ubuntu 22.04 build container as release.yml.
+      image: mirror.gcr.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      COPYFILE_DISABLE: "1"
+      RELEASE_VERSION: ${{ needs.sync-upstream.outputs.release_version }}
+      CATALOG_REF: ${{ needs.sync-upstream.outputs.catalog_ref }}
+    steps:
+      - name: Install build prerequisites (Ubuntu 22.04 container)
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential curl ca-certificates python3 git binutils xz-utils
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync-upstream.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Trust the mounted checkout for release packaging
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install pinned zig 0.13.0 and cargo-zigbuild v0.24.1 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ZIG_DIR="zig-linux-x86_64-0.13.0"
+          ZIG_URL="https://ziglang.org/download/0.13.0/${ZIG_DIR}.tar.xz"
+          ZIG_SHA="d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"
+          ZB_DIR="cargo-zigbuild-x86_64-unknown-linux-musl"
+          ZB_URL="https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/${ZB_DIR}.tar.xz"
+          ZB_SHA="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd48c61e489b3020c68c2"
+          tools_dir="${RUNNER_TEMP}/zigbuild-tools"
+          mkdir -p "${tools_dir}"
+          curl -fsSL "${ZIG_URL}" -o "${tools_dir}/zig.tar.xz"
+          printf '%s  %s\n' "${ZIG_SHA}" "${tools_dir}/zig.tar.xz" | sha256sum -c -
+          tar -xJf "${tools_dir}/zig.tar.xz" -C "${tools_dir}"
+          rm -f "${tools_dir}/zig.tar.xz"
+          curl -fsSL "${ZB_URL}" -o "${tools_dir}/cargo-zigbuild.tar.xz"
+          printf '%s  %s\n' "${ZB_SHA}" "${tools_dir}/cargo-zigbuild.tar.xz" | sha256sum -c -
+          tar -xJf "${tools_dir}/cargo-zigbuild.tar.xz" -C "${tools_dir}"
+          rm -f "${tools_dir}/cargo-zigbuild.tar.xz"
+          echo "${tools_dir}/${ZIG_DIR}" >> "${GITHUB_PATH}"
+          echo "${tools_dir}/${ZB_DIR}" >> "${GITHUB_PATH}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: polaris-x86_64-unknown-linux-gnu-glibc217
+
+      - name: Build prime-agent (release, locked, GLIBC 2.17)
+        run: >-
+          cargo-zigbuild rustc --release --locked
+          --target x86_64-unknown-linux-gnu.2.17 -j 4
+          -p pa-cli --bin prime-agent
+          -- -C link-arg=-Wl,--build-id=sha1
+
+      - name: Split shipped ELF and split-debug decoder
+        run: |
+          set -euo pipefail
+          python3 scripts/release/split_debug.py \
+            --binary target/x86_64-unknown-linux-gnu/release/prime-agent \
+            --shipped target/x86_64-unknown-linux-gnu/dist/prime-agent \
+            --out target/x86_64-unknown-linux-gnu/dist \
+            --version "${RELEASE_VERSION}" \
+            --target x86_64-unknown-linux-gnu
+
+      - name: Verify GLIBC 2.17 baseline and raw binary version
+        run: |
+          set -euo pipefail
+          bin="target/x86_64-unknown-linux-gnu/dist/prime-agent"
+          cargo_ver="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          out="$("${bin}" --version)"
+          [[ "${out}" == "${cargo_ver}" ]] \
+            || { echo "::error::binary reports '${out}', expected Cargo.toml version '${cargo_ver}'"; exit 1; }
+          syms="$(objdump -T "${bin}" | grep -o 'GLIBC_[0-9.]*' || true)"
+          [ -n "${syms}" ] || { echo "::error::no GLIBC symbols found in ${bin}"; exit 1; }
+          max_glibc="$(printf '%s\n' "${syms}" | sort -Vu | tail -1)"
+          top="$(printf '%s\nGLIBC_2.17\n' "${max_glibc}" | sort -Vu | tail -1)"
+          [[ "${top}" == "GLIBC_2.17" ]] \
+            || { echo "::error::binary requires ${max_glibc}, above GLIBC_2.17"; exit 1; }
+
+      - name: Generate bundled catalog assets
+        run: |
+          set -euo pipefail
+          python3 scripts/release/bundle_catalog.py generate --network \
+            --catalog-ref "${CATALOG_REF}" \
+            --out target/x86_64-unknown-linux-gnu/catalog-assets
+
+      - name: Install cargo-about (renders third-party notices)
+        uses: ./.github/actions/install-cargo-about
+
+      - name: Assemble linux-x64 release archive
+        run: |
+          set -euo pipefail
+          python3 scripts/release/assemble_artifacts.py \
+            --repo-root . \
+            --version "${RELEASE_VERSION}" \
+            --target x86_64-unknown-linux-gnu \
+            --binary target/x86_64-unknown-linux-gnu/dist/prime-agent \
+            --decoder "target/x86_64-unknown-linux-gnu/dist/prime-agent-${RELEASE_VERSION}-linux-x64.debug.gz" \
+            --catalog-assets target/x86_64-unknown-linux-gnu/catalog-assets \
+            --out-dir target/x86_64-unknown-linux-gnu/dist
+
+      - name: Verify packaged archive reports polaris release version
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          tar -xzf "target/x86_64-unknown-linux-gnu/dist/prime-agent-${RELEASE_VERSION}-linux-x64.tar.gz" -C "${tmp}"
+          out="$("${tmp}/prime-agent" --version)"
+          [[ "${out}" == "${RELEASE_VERSION}" ]] \
+            || { echo "::error::packaged binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
+
+      - name: Upload linux-x64 release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: polaris-artifact-linux-x64
+          path: |
+            target/x86_64-unknown-linux-gnu/dist/prime-agent-*
+            target/x86_64-unknown-linux-gnu/dist/SHA256SUMS
+            target/x86_64-unknown-linux-gnu/dist/manifest.json
+          if-no-files-found: error
+
+  build-and-release:
+    name: build darwin-arm64 & publish release
+    needs: [sync-upstream, verify, build-linux-x64]
+    if: >-
+      !cancelled()
+      && github.repository == 'yatharth-kakkad/prime-agent'
+      && needs.sync-upstream.outputs.should_publish == 'true'
+      && needs.verify.result == 'success'
+      && (needs.build-linux-x64.result == 'success' || needs.build-linux-x64.result == 'skipped')
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      issues: write
+    env:
+      COPYFILE_DISABLE: "1"
+      UPSTREAM_TAG: ${{ needs.sync-upstream.outputs.upstream_tag }}
+      UPSTREAM_COMMIT: ${{ needs.sync-upstream.outputs.upstream_commit }}
+      FORK_COMMIT: ${{ needs.sync-upstream.outputs.fork_commit }}
+      RELEASE_TAG: ${{ needs.sync-upstream.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.sync-upstream.outputs.release_version }}
+      STAGING_BRANCH: ${{ needs.sync-upstream.outputs.staging_branch }}
+      POLARIS_TIP_BEFORE: ${{ needs.sync-upstream.outputs.polaris_tip_before }}
+      REBASED: ${{ needs.sync-upstream.outputs.rebased }}
+      CATALOG_REF: ${{ needs.sync-upstream.outputs.catalog_ref }}
+      BUILD_LINUX: ${{ needs.sync-upstream.outputs.build_linux }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync-upstream.outputs.checkout_ref }}
+          fetch-depth: 0
+          token: ${{ github.token }}
+          persist-credentials: true
+
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: polaris-aarch64-apple-darwin
+
+      - name: Build prime-agent (darwin-arm64, release, locked)
+        run: >-
+          cargo build --release --locked
+          --target aarch64-apple-darwin -j 4
+          -p pa-cli --bin prime-agent
+
+      - name: Livecheck raw binary version against Cargo.toml
+        run: |
+          set -euo pipefail
+          bin="target/aarch64-apple-darwin/release/prime-agent"
+          cargo_ver="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          out="$("${bin}" --version)"
+          [[ "${out}" == "${cargo_ver}" ]] \
+            || { echo "::error::binary reports '${out}', expected Cargo.toml version '${cargo_ver}'"; exit 1; }
+
+      - name: Generate bundled catalog assets
+        run: |
+          set -euo pipefail
+          python3 scripts/release/bundle_catalog.py generate --network \
+            --catalog-ref "${CATALOG_REF}" \
+            --out target/aarch64-apple-darwin/catalog-assets
+
+      - name: Install cargo-about (renders third-party notices)
+        uses: ./.github/actions/install-cargo-about
+
+      - name: Assemble darwin-arm64 release archive
+        run: |
+          set -euo pipefail
+          python3 scripts/release/assemble_artifacts.py \
+            --repo-root . \
+            --version "${RELEASE_VERSION}" \
+            --target aarch64-apple-darwin \
+            --binary target/aarch64-apple-darwin/release/prime-agent \
+            --catalog-assets target/aarch64-apple-darwin/catalog-assets \
+            --out-dir target/aarch64-apple-darwin/dist
+
+      - name: Verify packaged darwin-arm64 archive reports polaris release version
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          tar -xzf "target/aarch64-apple-darwin/dist/prime-agent-${RELEASE_VERSION}-darwin-arm64.tar.gz" -C "${tmp}"
+          out="$("${tmp}/prime-agent" --version)"
+          [[ "${out}" == "${RELEASE_VERSION}" ]] \
+            || { echo "::error::packaged binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
+
+      - name: Download optional linux-x64 release artifact
+        if: needs.build-linux-x64.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: polaris-artifact-linux-x64
+          path: incoming-linux-x64
+
+      - name: Generate .archive-sha256, SHA256SUMS, and Polaris manifest.json
+        run: |
+          set -euo pipefail
+          RUSTC_VERSION="$(rustc --version | awk '{print $2}')"
+          export RUSTC_VERSION
+          python3 - <<'PY'
+          from __future__ import annotations
+          import datetime
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import shutil
+          import sys
+
+          out = pathlib.Path("release-out")
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir(parents=True)
+
+          source_dirs = [pathlib.Path("target/aarch64-apple-darwin/dist")]
+          linux_dir = pathlib.Path("incoming-linux-x64")
+          if linux_dir.is_dir():
+              source_dirs.append(linux_dir)
+
+          binaries: list[dict] = []
+          decoders: list[dict] = []
+
+          def sha256_file(path: pathlib.Path) -> str:
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          for src_dir in source_dirs:
+              m = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+              for b in m["binaries"]:
+                  src_archive = src_dir / b["file"]
+                  dst_archive = out / b["file"]
+                  shutil.copy2(src_archive, dst_archive)
+                  actual_sha = sha256_file(dst_archive)
+                  if actual_sha != b["sha256"]:
+                      sys.exit(f"sha256 mismatch for {b['file']}: expected {b['sha256']}, got {actual_sha}")
+                  enriched = dict(b)
+                  enriched["archiveBytes"] = dst_archive.stat().st_size
+                  binaries.append(enriched)
+                  # Per-archive .archive-sha256 sidecar directly consumable by Polaris tooling.
+                  (out / f"{b['file']}.archive-sha256").write_text(
+                      f"{actual_sha}  {b['file']}\n", encoding="utf-8"
+                  )
+              for d in m.get("decoders", []):
+                  src_dec = src_dir / d["file"]
+                  dst_dec = out / d["file"]
+                  shutil.copy2(src_dec, dst_dec)
+                  actual_sha = sha256_file(dst_dec)
+                  if actual_sha != d["sha256"]:
+                      sys.exit(f"sha256 mismatch for decoder {d['file']}")
+                  decoders.append(d)
+
+          binaries.sort(key=lambda b: b["file"])
+          decoders.sort(key=lambda d: d["file"])
+
+          darwin = next((b for b in binaries if b["platform"] == "darwin-arm64"), None)
+          if darwin is None:
+              sys.exit("error: darwin-arm64 archive missing from release payload")
+
+          built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          manifest: dict = {
+              "version": os.environ["RELEASE_TAG"],
+              "releaseTag": os.environ["RELEASE_TAG"],
+              "upstreamTag": os.environ["UPSTREAM_TAG"],
+              "upstreamCommit": os.environ["UPSTREAM_COMMIT"],
+              "forkCommit": os.environ["FORK_COMMIT"],
+              "archiveFile": darwin["file"],
+              "archiveSha256": darwin["sha256"],
+              "archiveBytes": darwin["archiveBytes"],
+              "executableSha256": darwin["executableSha256"],
+              "toolchain": os.environ["RUSTC_VERSION"],
+              "catalogRef": os.environ["CATALOG_REF"],
+              "builtAt": built_at,
+              "binaries": binaries,
+          }
+          if decoders:
+              manifest["decoders"] = decoders
+
+          (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+          checksum_entries = [(b["sha256"], b["file"]) for b in binaries] + [
+              (d["sha256"], d["file"]) for d in decoders
+          ]
+          checksum_entries.sort(key=lambda item: item[1])
+          (out / "SHA256SUMS").write_text(
+              "\n".join(f"{digest}  {name}" for digest, name in checksum_entries) + "\n",
+              encoding="utf-8",
+          )
+
+          print("=== release-out/manifest.json ===")
+          print((out / "manifest.json").read_text(encoding="utf-8"))
+          print("=== release-out/SHA256SUMS ===")
+          print((out / "SHA256SUMS").read_text(encoding="utf-8"))
+          PY
+
+      - name: Advance polaris branch ref (atomic lease) and clean up staging branch
+        if: env.REBASED == 'true'
+        run: |
+          set -euo pipefail
+          # Only advance `polaris` if it has not moved since sync-upstream ran.
+          git push \
+            --force-with-lease="refs/heads/${POLARIS_BRANCH}:${POLARIS_TIP_BEFORE}" \
+            origin "${FORK_COMMIT}:refs/heads/${POLARIS_BRANCH}"
+          if [ -n "${STAGING_BRANCH}" ]; then
+            git push origin --delete "${STAGING_BRANCH}" || true
+          fi
+
+      - name: Publish GitHub Release
+        run: |
+          set -euo pipefail
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          python3 - "${notes_file}" <<'PY'
+          from __future__ import annotations
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          notes_path = pathlib.Path(sys.argv[1])
+          manifest = json.loads(pathlib.Path("release-out/manifest.json").read_text(encoding="utf-8"))
+          upstream_tag = manifest["upstreamTag"]
+          upstream_commit = manifest["upstreamCommit"]
+          fork_commit = manifest["forkCommit"]
+
+          commits = subprocess.run(
+              ["git", "log", "--oneline", f"{upstream_commit}..{fork_commit}"],
+              text=True, capture_output=True, check=False,
+          ).stdout.strip()
+
+          rows = [
+              f"| `{b['platform']}` | `{b['file']}` | `{b['sha256']}` |"
+              for b in manifest["binaries"]
+          ]
+
+          lines = [
+              f"Polaris fork release tracking canonical [`PrimeIntellect-ai/prime-agent` `{upstream_tag}`](https://github.com/PrimeIntellect-ai/prime-agent/releases/tag/{upstream_tag}).",
+              "",
+              "### Provenance",
+              f"- **Upstream tag:** `{upstream_tag}` (`{upstream_commit}`)",
+              f"- **Fork commit (`polaris`):** `{fork_commit}`",
+              f"- **Rust toolchain:** `{manifest['toolchain']}`",
+              f"- **Bundled catalog commit:** `{manifest['catalogRef']}`",
+              f"- **Built at:** `{manifest['builtAt']}`",
+              "",
+              "### Artifacts",
+              "| Platform | Archive | SHA-256 |",
+              "| --- | --- | --- |",
+              *rows,
+              "",
+              "### Polaris extension commits on top of upstream",
+              "```text",
+              commits or "(none — exact upstream tag)",
+              "```",
+          ]
+          notes_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+          prerelease_args=()
+          if [[ "${UPSTREAM_TAG}" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+
+          assets=(
+            release-out/prime-agent-*.tar.gz
+            release-out/prime-agent-*.tar.gz.archive-sha256
+            release-out/SHA256SUMS
+            release-out/manifest.json
+          )
+          shopt -s nullglob
+          for dec in release-out/prime-agent-*.debug.gz; do
+            assets+=("${dec}")
+          done
+          shopt -u nullglob
+
+          gh release create "${RELEASE_TAG}" \
+            --repo "${GH_REPO}" \
+            --target "${FORK_COMMIT}" \
+            --title "${RELEASE_TAG}" \
+            --notes-file "${notes_file}" \
+            "${prerelease_args[@]}" \
+            "${assets[@]}"
+
+      - name: Close open upstream-sync-conflict issue after clean sync
+        run: |
+          set -euo pipefail
+          open_issues="$(gh issue list --repo "${GH_REPO}" --state open --label upstream-sync-conflict --json number --jq '.[].number')"
+          for num in ${open_issues}; do
+            gh issue close "${num}" \
+              --repo "${GH_REPO}" \
+              --comment "Resolved: \`${POLARIS_BRANCH}\` is now synced to \`${UPSTREAM_TAG}\` (\`${FORK_COMMIT:0:12}\`) and published as release \`${RELEASE_TAG}\`." || true
+          done
