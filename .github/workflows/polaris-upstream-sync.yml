@@ -923,7 +923,9 @@ jobs:
           if decoders:
               manifest["decoders"] = decoders
 
-          (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          manifest_text = json.dumps(manifest, indent=2) + "\n"
+          (out / "manifest.json").write_text(manifest_text, encoding="utf-8")
+          (out / "latest.json").write_text(manifest_text, encoding="utf-8")
 
           checksum_entries = [(b["sha256"], b["file"]) for b in binaries] + [
               (d["sha256"], d["file"]) for d in decoders
@@ -1013,6 +1015,7 @@ jobs:
             release-out/prime-agent-*.tar.gz.archive-sha256
             release-out/SHA256SUMS
             release-out/manifest.json
+            release-out/latest.json
           )
           shopt -s nullglob
           for dec in release-out/prime-agent-*.debug.gz; do
