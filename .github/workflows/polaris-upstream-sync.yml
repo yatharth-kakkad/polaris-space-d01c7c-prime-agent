@@ -1038,7 +1038,7 @@ jobs:
             --target "${FORK_COMMIT}" \
             --title "${RELEASE_TAG}" \
             --notes-file "${notes_file}" \
-            "${prerelease_args[@]}" \
+            ${prerelease_args[@]+"${prerelease_args[@]}"} \
             "${assets[@]}"
 
       - name: Close open upstream-sync-conflict issue after clean sync
