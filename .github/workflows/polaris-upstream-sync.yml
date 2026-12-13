@@ -560,6 +560,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       RUST_MIN_STACK: "8388608"
+      PRIME_AGENT_KERNEL_VENV: "${{ runner.temp }}/pa-kernel-venv"
     timeout-minutes: 45
     permissions:
       contents: read
