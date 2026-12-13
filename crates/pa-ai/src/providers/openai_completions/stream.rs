@@ -33,7 +33,7 @@ use crate::utils_inner::json_parse::{
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
-    record_stream_failure, stream_drop_failure, OpenStreamBlock, ProviderError,
+    record_stream_failure, stream_drop_failure, stream_error_frame, OpenStreamBlock, ProviderError,
 };
 
 struct StreamingState {
@@ -781,6 +781,9 @@ fn handle_event(
     };
     if let Some(error) = chunk.get("error").filter(|error| error.is_object()) {
         return Err(openai_stream_error(error, response.headers.clone()));
+    }
+    if let Some(failure) = stream_error_frame(&chunk, &event.data) {
+        return Err(ProviderError::StreamFailure(failure));
     }
     handle_chunk(&chunk, model, cache_write_cost, state, writer);
     Ok(())

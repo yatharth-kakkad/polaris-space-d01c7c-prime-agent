@@ -271,6 +271,9 @@ pub struct WorkerQueueSnapshotRecord {
     /// queue stays parked until an explicit resume site clears it.
     #[serde(default)]
     pub suspended: bool,
+    /// Sticky pause for work whose execution was uncertain after a restart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_review_required: bool,
     pub recorded_at: String,
 }
 
@@ -433,6 +436,29 @@ impl WorkerRecoveryJournal {
         follow_up: &[WorkerQueueItemRecord],
         suspended: bool,
     ) -> Result<()> {
+        self.record_queue_review(
+            active_session_id,
+            steering,
+            follow_up,
+            suspended,
+            self.queue_review_required(active_session_id),
+        )
+    }
+
+    pub(crate) fn queue_review_required(&self, active_session_id: &str) -> bool {
+        self.queue_snapshots
+            .get(active_session_id)
+            .is_some_and(|row| row.recovery_review_required)
+    }
+
+    pub(crate) fn record_queue_review(
+        &mut self,
+        active_session_id: &str,
+        steering: &[WorkerQueueItemRecord],
+        follow_up: &[WorkerQueueItemRecord],
+        suspended: bool,
+        recovery_review_required: bool,
+    ) -> Result<()> {
         let record = WorkerQueueSnapshotRecord {
             version: QUEUE_SNAPSHOT_VERSION,
             r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
@@ -440,6 +466,7 @@ impl WorkerRecoveryJournal {
             steering: steering.to_vec(),
             follow_up: follow_up.to_vec(),
             suspended,
+            recovery_review_required,
             recorded_at: crate::util::now_iso(),
         };
         append_record(&self.path, &serde_json::to_value(&record)?)?;
@@ -468,6 +495,33 @@ impl WorkerRecoveryJournal {
         follow_up: &[WorkerQueueItemRecord],
         suspended: bool,
     ) -> Result<()> {
+        self.record_queue_checkpoint_review(
+            active_session_id,
+            session_id,
+            session_file,
+            busy,
+            operation,
+            steering,
+            follow_up,
+            suspended,
+            self.queue_review_required(active_session_id),
+        )
+    }
+
+    /// Commit the recovery acknowledgement and resumed queue in the same append.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_queue_checkpoint_review(
+        &mut self,
+        active_session_id: &str,
+        session_id: &str,
+        session_file: Option<&str>,
+        busy: bool,
+        operation: &str,
+        steering: &[WorkerQueueItemRecord],
+        follow_up: &[WorkerQueueItemRecord],
+        suspended: bool,
+        recovery_review_required: bool,
+    ) -> Result<()> {
         let snapshot = WorkerQueueSnapshotRecord {
             version: QUEUE_SNAPSHOT_VERSION,
             r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
@@ -475,6 +529,7 @@ impl WorkerRecoveryJournal {
             steering: steering.to_vec(),
             follow_up: follow_up.to_vec(),
             suspended,
+            recovery_review_required,
             recorded_at: crate::util::now_iso(),
         };
         let verdict_unchanged = self.latest.get(active_session_id).is_some_and(|previous| {
@@ -592,6 +647,11 @@ fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQue
             active_session_id: active_session_id.to_string(),
             steering: parse_snapshot_lane(record.get("steering")),
             follow_up: parse_snapshot_lane(record.get("follow_up")),
+            recovery_review_required: match record.get("recovery_review_required") {
+                None => false,
+                Some(Value::Bool(required)) => *required,
+                Some(_) => anyhow::bail!("invalid recovery review flag in {}", path.display()),
+            },
             suspended: record
                 .get("suspended")
                 .and_then(Value::as_bool)
@@ -643,6 +703,82 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pa-daemon-journal-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir.join(name)
+    }
+
+    #[test]
+    fn recovery_review_survives_checkpoints_compaction_and_reopen_without_changing_lanes() {
+        let path = temp_path("review.recovery.jsonl");
+        let row: WorkerQueueItemRecord = serde_json::from_value(serde_json::json!({
+            "message": "original body", "preview": "label", "priority": "human",
+            "custom_message": { "role": "custom", "content": "original body" },
+            "queue_key": "owned-key", "queue_visible": false, "policy": "injected"
+        }))
+        .unwrap();
+        let mut journal = WorkerRecoveryJournal::open(&path).unwrap();
+        journal
+            .record_queue_snapshot(
+                "s1",
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&row),
+                true,
+            )
+            .unwrap();
+        assert!(!journal.queue_review_required("s1"));
+        journal
+            .record_queue_review(
+                "s1",
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&row),
+                /*suspended*/ true,
+                /*recovery_review_required*/ true,
+            )
+            .unwrap();
+        journal
+            .record_queue_checkpoint(
+                "s1",
+                "session1",
+                None,
+                false,
+                "shutdown",
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&row),
+                true,
+            )
+            .unwrap();
+        journal
+            .record_queue_snapshot(
+                "s1",
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&row),
+                true,
+            )
+            .unwrap();
+        drop(journal);
+        let journal = WorkerRecoveryJournal::open(&path).unwrap();
+        assert!(journal.queue_review_required("s1"));
+        assert_eq!(
+            journal.latest_queue_snapshot("s1"),
+            Some((vec![row.clone()], vec![row], true))
+        );
+        // Only the already-supported v2 snapshot type is emitted. Older parsers
+        // ignore unknown object fields and still read these same lanes.
+        for line in fs::read_to_string(&path).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            if row.get("type").is_some() {
+                assert_eq!(row["type"], "queue_snapshot");
+                assert_eq!(row["version"], 2);
+            }
+        }
+        drop(journal);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recovery_review_rejects_a_malformed_flag_instead_of_resuming() {
+        let path = temp_path("invalid-review.recovery.jsonl");
+        fs::write(&path, "{\"type\":\"queue_snapshot\",\"version\":2,\"active_session_id\":\"s1\",\"steering\":[],\"follow_up\":[],\"recovery_review_required\":\"true\"}\n").unwrap();
+        assert!(WorkerRecoveryJournal::open(&path).is_err());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

@@ -1358,3 +1358,45 @@ async fn a_draining_turn_sweeps_the_queued_reminder_and_parks_settled() {
         "the parked verdict reads idle: no swept row revives as interrupted work"
     );
 }
+
+#[tokio::test]
+async fn recovery_review_parks_even_after_an_ordinary_suspension_is_cleared() {
+    let runner = burst_runner(Arc::new(ScriptedEngine::default()));
+    let (done_tx, done_rx) = oneshot::channel();
+    {
+        let mut core = runner.core.lock().unwrap();
+        core.recovery_review_required = true;
+        core.queued_input_suspended = false;
+        let mut item = queued_prompt("uncertain recovered row", TurnPolicy::Queued);
+        item.done = Some(done_tx);
+        core.steering.push_back(item);
+    }
+    let core = Arc::clone(&runner.core);
+    let wake = Arc::clone(&runner.work_notify);
+    let idle = Arc::clone(&runner.idle_notify);
+    let parked = idle.notified();
+    tokio::pin!(parked);
+    parked.as_mut().enable();
+    let task = tokio::spawn(runner.run());
+    tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+        .await
+        .unwrap();
+    {
+        let mut core = core.lock().unwrap();
+        assert!(!core.busy);
+        assert_eq!(
+            core.steering.len(),
+            1,
+            "recovery invoked the model before review"
+        );
+        core.recovery_review_required = false;
+    }
+    wake.notify_one();
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), done_rx).await;
+    task.abort();
+    let _ = task.await;
+    assert!(
+        settled.unwrap().is_ok(),
+        "explicitly resumed work did not settle"
+    );
+}

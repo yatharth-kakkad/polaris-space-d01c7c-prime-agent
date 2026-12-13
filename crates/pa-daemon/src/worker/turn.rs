@@ -295,6 +295,7 @@ impl TurnRunner {
                     // A paused pump or an input pause keeps the session resident:
                     // a revival starts un-suspended and would accept a post-abort prompt.
                     || core.queued_input_suspended
+                    || core.recovery_review_required
                     || self.input_pauses.paused(),
                 core.last_activity_ms,
                 core.cwd.clone(),
@@ -335,6 +336,7 @@ impl TurnRunner {
                     || !core.follow_up.is_empty()
                     || !core.pending_next_turn.is_empty()
                     || core.queued_input_suspended
+                    || core.recovery_review_required
                     || self.input_pauses.paused(),
                 core.last_activity_ms,
                 core.cwd.clone(),
@@ -380,6 +382,7 @@ impl TurnRunner {
             if core.compacting
                 || core.shutdown_requested
                 || core.queued_input_suspended
+                || core.recovery_review_required
                 || !core.attached_client_ids.is_empty()
                 || !core.steering.is_empty()
                 || !core.follow_up.is_empty()

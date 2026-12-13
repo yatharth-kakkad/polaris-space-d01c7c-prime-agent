@@ -8,7 +8,7 @@ fn worker_with_journal() -> Arc<Worker> {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
         token: "token".to_string(),
-        worker_instance_id: String::new(),
+        worker_instance_id: uuid::Uuid::new_v4().to_string(),
         active_session_id: "target-session".to_string(),
         agent_dir: dir.join("agent"),
         recovery_journal_path: dir.join("recovery.jsonl"),
@@ -303,4 +303,328 @@ async fn mid_turn_withdrawal_keeps_the_in_flight_turn_busy() {
         "the settled session proves nothing"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+/// Seed exactly the admitted snapshot a crashed worker leaves; no session history rewrite.
+async fn recovery_review_worker(busy: bool) -> Arc<Worker> {
+    let worker = worker_with_journal();
+    let item = |message: &str| crate::journal::WorkerQueueItemRecord {
+        message: message.to_string(),
+        priority: Some(QueuePriority::Human),
+        preview: None,
+        custom_message: None,
+        queue_key: None,
+        queue_visible: true,
+        policy: "queued".to_string(),
+        images: vec![],
+        forced_batch: false,
+    };
+    worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_checkpoint(
+            "target-session",
+            "saved-session",
+            None,
+            busy,
+            if busy { "prompt_accepted" } else { "shutdown" },
+            &[item("possibly interrupted"), item("never started")],
+            &[item("later follow up")],
+            false,
+        )
+        .unwrap();
+    let created = worker
+        .dispatch("create", &json!({ "noSession": true, "cwd": "/tmp" }))
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+    worker
+}
+
+async fn recovery_resume_payload(worker: &Worker) -> Value {
+    let response = worker.dispatch("get_queue", &json!({})).await;
+    let queue = response.data.expect("reviewed queue");
+    assert_eq!(queue["workerInstanceId"], worker.config.worker_instance_id);
+    json!({ "recoveryReviewToken": queue["recoveryReviewToken"] })
+}
+
+#[tokio::test]
+async fn recovery_review_preserves_all_lanes_and_rejects_implicit_resume() {
+    let worker = recovery_review_worker(/*busy*/ true).await;
+    let before = {
+        let core = worker.core.lock().unwrap();
+        queue_lanes(&core)
+    };
+    for command in [
+        "prompt",
+        "prompt_and_wait",
+        "steer",
+        "follow_up",
+        "abort_and_send_queued",
+    ] {
+        let response = worker
+            .dispatch(
+                command,
+                &json!({ "message": "must not run", "streamingBehavior": "steer" }),
+            )
+            .await;
+        assert!(
+            !response.success,
+            "implicit resume via {command}: {response:?}"
+        );
+    }
+    // The shared resume helper is also used by compaction, queue edits and abort helpers.
+    worker.resume_queued_input();
+    for command in ["get_state", "get_queue"] {
+        let response = worker.dispatch(command, &json!({})).await;
+        assert_eq!(response.data.unwrap()["recoveryReviewRequired"], true);
+    }
+    let after = {
+        let core = worker.core.lock().unwrap();
+        assert!(core.recovery_review_required && core.queued_input_suspended);
+        queue_lanes(&core)
+    };
+    assert_eq!(
+        (before.steering, before.follow_up),
+        (after.steering, after.follow_up)
+    );
+
+    // An explicit edit stays held and is durable; it must not silently acknowledge recovery.
+    let reviewed = recovery_resume_payload(&worker).await;
+    let edit = worker
+        .dispatch(
+            "mutate_queued_message",
+            &json!({
+                "lane": "steering", "index": 0, "expectedText": "possibly interrupted",
+                "recoveryReviewToken": reviewed["recoveryReviewToken"],
+                "mutation": { "type": "replace", "text": "reviewed replacement" }
+            }),
+        )
+        .await;
+    assert!(edit.success);
+    let journal = worker.recovery.lock().unwrap();
+    let journal = journal.as_ref().unwrap();
+    assert!(journal.queue_review_required("target-session"));
+    let lanes = journal.latest_queue_snapshot("target-session").unwrap();
+    assert_eq!(
+        lanes
+            .0
+            .iter()
+            .map(|row| row.message.as_str())
+            .collect::<Vec<_>>(),
+        ["reviewed replacement", "never started"]
+    );
+    assert_eq!(lanes.1[0].message, "later follow up");
+    worker.core.lock().unwrap().shutdown_requested = true;
+    worker.work_notify.notify_one();
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn recovery_review_survives_clean_stop_and_failed_explicit_resume() {
+    let worker = recovery_review_worker(/*busy*/ true).await;
+    let path = worker.config.recovery_journal_path.clone();
+    // A later clean stop must not erase the previously unreviewed recovery.
+    worker.record_recovery(false, "shutdown").unwrap();
+    let original = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let payload = recovery_resume_payload(&worker).await;
+    let response = worker.dispatch("resume_queue", &payload).await;
+    assert!(!response.success);
+    assert!(worker.core.lock().unwrap().recovery_review_required);
+    assert!(worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .queue_review_required("target-session"));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, original).unwrap();
+
+    // Re-open the exact persisted snapshot, as a second worker would do.
+    *worker.recovery.lock().unwrap() = None;
+    let reopened = WorkerRecoveryJournal::open(&path).unwrap();
+    assert!(reopened.queue_review_required("target-session"));
+    *worker.recovery.lock().unwrap() = Some(reopened);
+    // Clearing all rows still leaves an explicit review to acknowledge. It is not an error
+    // to resume an empty recovery queue: the user deliberately removed the uncertain work.
+    assert!(worker.dispatch("clear_queue", &json!({})).await.success);
+    assert!(worker.core.lock().unwrap().recovery_review_required);
+    let payload = recovery_resume_payload(&worker).await;
+    assert!(worker.dispatch("resume_queue", &payload).await.success);
+    assert!(!worker.core.lock().unwrap().recovery_review_required);
+    assert!(!worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .queue_review_required("target-session"));
+    worker.core.lock().unwrap().shutdown_requested = true;
+    worker.work_notify.notify_one();
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn recovery_review_is_not_newly_required_after_a_confirmed_clean_stop() {
+    let worker = recovery_review_worker(/*busy*/ false).await;
+    assert!(!worker.core.lock().unwrap().recovery_review_required);
+    assert!(!worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .queue_review_required("target-session"));
+    let response = worker.dispatch("get_state", &json!({})).await;
+    assert_eq!(response.data.unwrap()["recoveryReviewRequired"], false);
+    worker.core.lock().unwrap().shutdown_requested = true;
+    worker.work_notify.notify_one();
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn recovery_review_explicit_resume_durably_releases_the_preserved_queue() {
+    let worker = recovery_review_worker(/*busy*/ true).await;
+    let (done, settled) = tokio::sync::oneshot::channel();
+    worker
+        .core
+        .lock()
+        .unwrap()
+        .follow_up
+        .back_mut()
+        .unwrap()
+        .done = Some(done);
+    let payload = recovery_resume_payload(&worker).await;
+    let response = worker.dispatch("resume_queue", &payload).await;
+    assert!(response.success, "resume failed: {response:?}");
+    tokio::time::timeout(std::time::Duration::from_secs(5), settled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!worker.core.lock().unwrap().recovery_review_required);
+    assert!(!worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .queue_review_required("target-session"));
+    worker.core.lock().unwrap().shutdown_requested = true;
+    worker.work_notify.notify_one();
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn recovery_review_includes_give_up_and_pending_rows_without_a_verdict() {
+    for operation in [None, Some("worker_gave_up")] {
+        let worker = worker_with_journal();
+        {
+            let mut guard = worker.recovery.lock().unwrap();
+            let journal = guard.as_mut().unwrap();
+            let row = serde_json::from_value(json!({ "message": "preserve this row" })).unwrap();
+            journal
+                .record_queue_snapshot("target-session", &[row], &[], false)
+                .unwrap();
+            if let Some(operation) = operation {
+                journal
+                    .record("target-session", "saved-session", None, false, operation)
+                    .unwrap();
+            }
+        }
+        assert!(
+            worker
+                .dispatch("create", &json!({ "noSession": true, "cwd": "/tmp" }))
+                .await
+                .success
+        );
+        let core = worker.core.lock().unwrap();
+        assert!(core.recovery_review_required);
+        assert_eq!(core.steering.front().unwrap().message, "preserve this row");
+        drop(core);
+        worker.core.lock().unwrap().shutdown_requested = true;
+        worker.work_notify.notify_one();
+        let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn recovery_review_rejects_missing_changed_queue_and_replaced_worker_tokens() {
+    let worker = recovery_review_worker(/*busy*/ true).await;
+    let reviewed = recovery_resume_payload(&worker).await;
+    assert!(!worker.dispatch("resume_queue", &json!({})).await.success);
+
+    // Same visible queue and active ID, but a different worker cannot accept the old review.
+    let replacement = recovery_review_worker(/*busy*/ true).await;
+    assert_ne!(
+        worker.config.worker_instance_id,
+        replacement.config.worker_instance_id
+    );
+    assert!(
+        !replacement
+            .dispatch("resume_queue", &reviewed)
+            .await
+            .success
+    );
+    assert!(replacement.core.lock().unwrap().recovery_review_required);
+    let stale_delete = json!({
+        "lane": "steering", "index": 0, "expectedText": "possibly interrupted",
+        "recoveryReviewToken": reviewed["recoveryReviewToken"],
+        "mutation": { "type": "delete" }
+    });
+    assert!(
+        !replacement
+            .dispatch("mutate_queued_message", &stale_delete)
+            .await
+            .success
+    );
+    assert_eq!(replacement.core.lock().unwrap().steering.len(), 2);
+
+    // Even unchanged text with new attachments invalidates review; journal lanes alone
+    // cannot detect this change when attachments are modified in memory.
+    let edited = worker
+        .dispatch(
+            "mutate_queued_message",
+            &json!({
+                "lane": "steering", "index": 0, "expectedText": "possibly interrupted",
+                "recoveryReviewToken": reviewed["recoveryReviewToken"],
+                "mutation": { "type": "replace", "text": "possibly interrupted",
+                    "images": [{ "type": "image", "mimeType": "image/png", "data": "ZmFrZQ==" }] }
+            }),
+        )
+        .await;
+    assert_eq!(edited.data.unwrap()["status"], "applied");
+    assert!(!worker.dispatch("resume_queue", &reviewed).await.success);
+    assert!(worker.core.lock().unwrap().recovery_review_required);
+    let updated = recovery_resume_payload(&worker).await;
+    assert_ne!(reviewed, updated);
+    assert!(
+        !worker
+            .dispatch("mutate_queued_message", &stale_delete)
+            .await
+            .success
+    );
+    assert_eq!(worker.core.lock().unwrap().steering.len(), 2);
+    // Clearing the queue also invalidates a token. The reviewed empty queue still can
+    // be explicitly acknowledged without invoking the scripted model with fake images.
+    assert!(worker.dispatch("clear_queue", &json!({})).await.success);
+    assert!(!worker.dispatch("resume_queue", &updated).await.success);
+    let empty = recovery_resume_payload(&worker).await;
+    assert!(worker.dispatch("resume_queue", &empty).await.success);
+    assert!(!worker.dispatch("resume_queue", &empty).await.success);
+    assert!(
+        !worker
+            .dispatch("mutate_queued_message", &stale_delete)
+            .await
+            .success
+    );
+    for fixture in [worker, replacement] {
+        fixture.core.lock().unwrap().shutdown_requested = true;
+        fixture.work_notify.notify_one();
+        let _ = std::fs::remove_dir_all(fixture.config.socket_path.parent().unwrap());
+    }
 }

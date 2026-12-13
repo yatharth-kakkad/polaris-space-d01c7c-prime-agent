@@ -962,6 +962,25 @@ mod tests {
     }
 
     #[test]
+    fn bedrock_validation_error_classifies_as_invalid_request() {
+        let error = bedrock_http_error(
+            400,
+            "{\"__type\":\"ValidationException\",\"message\":\"bad input\"}",
+            &HashMap::default(),
+        );
+        let info = crate::utils_inner::stream_failure::extract_stream_failure_info(&error);
+        assert_eq!(
+            info.provider_error_type.as_deref(),
+            Some("ValidationException")
+        );
+        assert_eq!(info.status, None);
+        assert_eq!(
+            info.kind,
+            crate::utils_inner::stream_failure::StreamFailureKind::InvalidRequest
+        );
+    }
+
+    #[test]
     fn parses_standard_endpoint_regions() {
         assert_eq!(
             get_standard_bedrock_endpoint_region("https://bedrock-runtime.us-west-2.amazonaws.com"),
