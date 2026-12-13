@@ -11,7 +11,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .bash import BashHandle, BashResult, BashSnapshot, bash, persistent_shells, _set_completion_notices_wired
+from .bash import (
+    BashHandle,
+    BashResult,
+    BashSnapshot,
+    _set_completion_notices_wired,
+    bash,
+    bash_watchdog,
+    persistent_shells,
+)
 from .factory import (
     FACTORY_HELP,
     FactoryEmitError,
@@ -144,7 +152,7 @@ class RLMChildResult:
 class RLMInboxMessage:
     """One machine-generated notice waiting in the session inbox.
 
-    `inbox_class` is `bash-done`, `factory-progress`, `agent-message`,
+    `inbox_class` is `bash-done`, `bash-stalled`, `factory-progress`, `agent-message`,
     `child-exited`, `child-failed`, or `heartbeat`; `arrived_at_ms` is
     the epoch-ms arrival time; `sender` is the command for a bash
     completion, the run id for a factory milestone, the agent name for
@@ -814,7 +822,7 @@ async def inbox_read(
     everything. ``sender`` matches exactly (a command, a run id, an
     agent name, a child's session name, or a heartbeat job id);
     ``inbox_class`` matches the message class (``bash-done``,
-    ``factory-progress``, ``agent-message``, ``child-exited``,
+    ``bash-stalled``, ``factory-progress``, ``agent-message``, ``child-exited``,
     ``child-failed``, ``heartbeat``); ``since_ms`` is the inclusive
     arrival lower bound and ``before_ms`` the exclusive upper bound
     (epoch milliseconds). Only the matching messages leave the inbox.
@@ -1224,6 +1232,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    bash_watchdog = bash_watchdog
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
@@ -1268,6 +1277,7 @@ __all__ = [
     "create_session",
     "RefinementEvent",
     "bash",
+    "bash_watchdog",
     "board",
     "delete_subagent",
     "emit",

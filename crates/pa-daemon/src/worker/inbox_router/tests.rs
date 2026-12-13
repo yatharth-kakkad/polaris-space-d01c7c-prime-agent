@@ -193,3 +193,46 @@ fn bash_completion_stays_bounded_to_capped_tail_in_one_item_wake_row() {
         assert!(rendered.contains("rlm.inbox.read()"), "{rendered}");
     }
 }
+
+#[test]
+fn bash_stalled_inline_item_unwraps_without_duplicating_tail() {
+    let notice = pa_core::session_engine::bash_notices::KernelNotice::bash_stalled(
+        909,
+        "cargo check",
+        120.0,
+        150.0,
+        Some("Compiling pa-core v0.1.0\nCompiling pa-daemon v0.1.0"),
+        Some("act-909"),
+    );
+    let fields = pa_core::session_engine::inbox::inbox_notice_fields(&notice).expect("routed");
+    let delay = super::wake_delay(&fields, None);
+    let default_debounce = std::time::Duration::from_millis(
+        pa_core::settings::SettingsManager::in_memory(&pa_core::settings::Settings::default())
+            .get_agent_inbox_idle_debounce_ms(),
+    );
+    assert_eq!(delay, default_debounce);
+
+    let msg = InboxMessage {
+        id: "inbox-stall-1".to_string(),
+        class: fields.class.to_string(),
+        arrived_at_ms: 1_700_000_000_000,
+        sender: fields.sender,
+        text: fields.text,
+        meta: fields.meta,
+    };
+    let rendered = delivered_notice_text(std::slice::from_ref(&msg), 0).1;
+    assert!(
+        rendered.contains("<inbox_item kind=\"bash_stalled\" pid=\"909\""),
+        "{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("Compiling pa-daemon v0.1.0").count(),
+        1,
+        "tail must not be duplicated: {rendered}"
+    );
+    assert_eq!(
+        rendered.matches("</harness_notice>").count(),
+        1,
+        "outer harness_notice must close exactly once: {rendered}"
+    );
+}

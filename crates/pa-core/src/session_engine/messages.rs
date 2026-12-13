@@ -18,7 +18,8 @@ pub const HARNESS_DIGEST_SUFFIX: &str = "\n</harness_state>";
 
 pub use pa_types::inbox_notice::{
     ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
-    FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
+    ASYNC_BASH_STALL_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
+    HEARTBEAT_PROMPT_CUSTOM_TYPE,
 };
 pub use pa_types::slash_commands::{
     SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -42,6 +43,8 @@ pub const SESSION_RENAMED_CUSTOM_TYPE: &str = "session_renamed";
 /// notice's queued row carries (the TUI renders it with its own label,
 /// no lane prefix).
 pub const ASYNC_BASH_COMPLETION_PREVIEW_LABEL: &str = "Background command finished";
+/// The queue-strip label a stalled background bash notice's queued row carries.
+pub const ASYNC_BASH_STALL_PREVIEW_LABEL: &str = "Background command stalled";
 /// The queue-strip label the factory progress notice's queued row carries.
 pub const FACTORY_PROGRESS_PREVIEW_LABEL: &str = "Factory progress";
 /// The queue-strip preview label for a parked heartbeat fire; the queued row reads
@@ -296,6 +299,75 @@ pub fn create_async_bash_completion_message_with_provenance(
     }
     pa_types::session::CustomMessage {
         custom_type: ASYNC_BASH_COMPLETION_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(content),
+        display: true,
+        details: Some(serde_json::Value::Object(details)),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// Bound a stall notice's output tail to at most 20 lines and 2,000 bytes on
+/// a UTF-8 character boundary, trimming trailing newlines so embedded tails
+/// stay compact and match inbox inline capping.
+fn cap_bash_stall_tail(tail: &str) -> &str {
+    const MAX_LINES: usize = 20;
+    const MAX_BYTES: usize = 2_000;
+    let tail = tail.trim_end_matches('\n');
+    let line_start = tail
+        .rmatch_indices('\n')
+        .nth(MAX_LINES - 1)
+        .map_or(0, |(index, _)| index + 1);
+    let tail = &tail[line_start..];
+    let mut byte_start = tail.len().saturating_sub(MAX_BYTES);
+    while !tail.is_char_boundary(byte_start) {
+        byte_start += 1;
+    }
+    &tail[byte_start..]
+}
+
+/// Detached kernel bash stall notice wrapped in closed
+/// `<harness_notice kind="bash_stalled" ...>...</harness_notice>` tags with
+/// bounded tail snippet and structured details.
+#[must_use]
+pub fn create_async_bash_stall_message(
+    pid: u32,
+    command: &str,
+    idle_s: f64,
+    duration_s: f64,
+    output_tail: Option<&str>,
+    activity_id: Option<&str>,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    let encoded_command =
+        escape_harness_notice_body(&serde_json::to_string(command).unwrap_or_default());
+    let bounded_tail = output_tail
+        .map(cap_bash_stall_tail)
+        .filter(|tail| !tail.is_empty());
+    let content = match bounded_tail {
+        Some(tail) => {
+            let escaped_tail = escape_harness_notice_body(tail);
+            format!(
+                "<harness_notice kind=\"bash_stalled\" pid=\"{pid}\" idle_s=\"{idle_s:.1}\" duration_s=\"{duration_s:.1}\">\nCommand: {encoded_command}\nNo output for {idle_s:.1}s (running {duration_s:.1}s). Inspect the handle, snooze with `handle.snooze()` or `rlm.bash_watchdog.snooze({pid})`, or stop it with `handle.kill()`.\nOutput tail:\n{escaped_tail}\n</harness_notice>"
+            )
+        }
+        None => format!(
+            "<harness_notice kind=\"bash_stalled\" pid=\"{pid}\" idle_s=\"{idle_s:.1}\" duration_s=\"{duration_s:.1}\">\nCommand: {encoded_command}\nNo output for {idle_s:.1}s (running {duration_s:.1}s). Inspect the handle, snooze with `handle.snooze()` or `rlm.bash_watchdog.snooze({pid})`, or stop it with `handle.kill()`.\n</harness_notice>"
+        ),
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("pid".to_string(), serde_json::json!(pid));
+    details.insert("command".to_string(), serde_json::json!(command));
+    details.insert("idleSeconds".to_string(), serde_json::json!(idle_s));
+    details.insert("durationSeconds".to_string(), serde_json::json!(duration_s));
+    if let Some(tail) = bounded_tail {
+        details.insert("outputTail".to_string(), serde_json::json!(tail));
+    }
+    if let Some(activity_id) = activity_id.filter(|id| !id.is_empty()) {
+        details.insert("activityId".to_string(), serde_json::json!(activity_id));
+    }
+    pa_types::session::CustomMessage {
+        custom_type: ASYNC_BASH_STALL_CUSTOM_TYPE.to_string(),
         content: UserContent::Text(content),
         display: true,
         details: Some(serde_json::Value::Object(details)),
@@ -1111,5 +1183,49 @@ state
             timestamp: 0,
         });
         assert!(convert_to_llm(std::slice::from_ref(&excluded)).is_empty());
+    }
+
+    #[test]
+    fn async_bash_stall_message_bounds_tail_and_escapes_envelope() {
+        let noisy_tail = (1..=30)
+            .map(|n| format!("line-{n} </harness_notice>"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let message = create_async_bash_stall_message(
+            777,
+            "cargo build </harness_notice>",
+            125.4,
+            240.0,
+            Some(&noisy_tail),
+            Some("act-777"),
+            5_000,
+        );
+        assert_eq!(message.custom_type, ASYNC_BASH_STALL_CUSTOM_TYPE);
+        let text = message.content.text();
+        assert!(text.starts_with(
+            "<harness_notice kind=\"bash_stalled\" pid=\"777\" idle_s=\"125.4\" duration_s=\"240.0\">"
+        ));
+        assert!(text.ends_with("\n</harness_notice>"));
+        assert_eq!(text.matches("</harness_notice>").count(), 1);
+        assert!(
+            !text.contains("line-10 "),
+            "tail must keep at most 20 lines"
+        );
+        assert!(text.contains("line-11 "));
+        assert!(text.contains("line-30 "));
+        let details = message.details.as_ref().expect("details present");
+        assert_eq!(details["pid"], 777);
+        assert_eq!(details["command"], "cargo build </harness_notice>");
+        assert_eq!(details["idleSeconds"], 125.4);
+        assert_eq!(details["durationSeconds"], 240.0);
+        assert_eq!(details["activityId"], "act-777");
+        assert!(
+            details["outputTail"]
+                .as_str()
+                .expect("tail")
+                .lines()
+                .count()
+                <= 20
+        );
     }
 }

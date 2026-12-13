@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 
-use crate::kernel::shared::{host_handler, HostRequestHandlers, BASH_COMPLETED_REQUEST_TYPE};
+use crate::kernel::shared::{
+    host_handler, HostRequestHandlers, BASH_COMPLETED_REQUEST_TYPE, BASH_STALLED_REQUEST_TYPE,
+};
 use pa_agent::types::AgentMessage;
 use pa_types::session::CustomMessage;
 
 use super::messages::{
     self, ASYNC_BASH_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
-    BACKGROUND_CELL_PREVIEW_LABEL, FACTORY_PROGRESS_PREVIEW_LABEL,
+    ASYNC_BASH_STALL_PREVIEW_LABEL, BACKGROUND_CELL_PREVIEW_LABEL, FACTORY_PROGRESS_PREVIEW_LABEL,
 };
 use super::{session_message_to_loop, SessionAgentMessage};
 
@@ -57,6 +59,31 @@ impl KernelNotice {
                 crate::autonomous::now_millis(),
             ),
             preview_label: ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
+        }
+    }
+
+    /// The stall notice for one running background command whose stdout/stderr
+    /// has been silent past its stall threshold.
+    #[must_use]
+    pub fn bash_stalled(
+        pid: u32,
+        command: &str,
+        idle_s: f64,
+        duration_s: f64,
+        output_tail: Option<&str>,
+        activity_id: Option<&str>,
+    ) -> Self {
+        Self {
+            row: messages::create_async_bash_stall_message(
+                pid,
+                command,
+                idle_s,
+                duration_s,
+                output_tail,
+                activity_id,
+                crate::autonomous::now_millis(),
+            ),
+            preview_label: ASYNC_BASH_STALL_PREVIEW_LABEL,
         }
     }
 
@@ -149,6 +176,18 @@ pub fn register_kernel_notice_host_handlers(
             })
         }),
     );
+    let stalled = Arc::clone(&notice);
+    handlers.register(
+        BASH_STALLED_REQUEST_TYPE,
+        host_handler(move |payload| {
+            let stalled = stalled.clone();
+            Box::pin(async move {
+                let notice = validate_stalled(&payload.data)?;
+                stalled(notice);
+                Ok(serde_json::json!({}))
+            })
+        }),
+    );
     handlers.register(
         "bash.consumed",
         host_handler(move |payload| {
@@ -201,6 +240,55 @@ fn validate_completion(data: &Value) -> anyhow::Result<KernelNotice> {
         details["outputTail"] = tail.into();
     }
     Ok(notice)
+}
+
+/// Validation for one `bash.stalled` host request: positive integer pid,
+/// non-empty command, finite non-negative `idleSeconds` and `durationSeconds`,
+/// plus optional `outputTail` and `activityId` strings.
+fn validate_stalled(data: &Value) -> anyhow::Result<KernelNotice> {
+    let pid = data
+        .get("pid")
+        .and_then(Value::as_u64)
+        .filter(|pid| *pid > 0 && u32::try_from(*pid).is_ok())
+        .ok_or_else(|| anyhow::anyhow!("bash.stalled pid must be a positive integer"))?
+        as u32;
+    let command = data
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("bash.stalled command must be a non-empty string"))?;
+    let idle_s = data
+        .get("idleSeconds")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("bash.stalled idleSeconds must be a non-negative finite number")
+        })?;
+    let duration_s = data
+        .get("durationSeconds")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .ok_or_else(|| {
+            anyhow::anyhow!("bash.stalled durationSeconds must be a non-negative finite number")
+        })?;
+    let output_tail = match data.get("outputTail") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(tail)) => Some(tail.as_str()),
+        Some(_) => anyhow::bail!("bash.stalled outputTail must be a string"),
+    };
+    let activity_id = match data.get("activityId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) => (!id.is_empty()).then_some(id.as_str()),
+        Some(_) => anyhow::bail!("bash.stalled activityId must be a string"),
+    };
+    Ok(KernelNotice::bash_stalled(
+        pid,
+        command,
+        idle_s,
+        duration_s,
+        output_tail,
+        activity_id,
+    ))
 }
 
 /// TS `createAsyncBashConsumedHostHandler` validation: a positive integer pid and a
@@ -848,5 +936,68 @@ mod tests {
         let details = zero.row.details.as_ref().expect("details present");
         assert_eq!(details["exitCode"], 0);
         assert!(details.get("stopped").is_none());
+    }
+
+    #[tokio::test]
+    async fn bash_stalled_host_handler_validates_and_admits_notice() {
+        let admitted = Arc::new(Mutex::new(Vec::<KernelNotice>::new()));
+        let admitted_sink = Arc::clone(&admitted);
+        let mut handlers = HostRequestHandlers::new();
+        register_kernel_notice_host_handlers(
+            Arc::new(move |notice| admitted_sink.lock().unwrap().push(notice)),
+            Arc::new(|_| {}),
+            &mut handlers,
+        );
+        let handler = handlers
+            .get(BASH_STALLED_REQUEST_TYPE)
+            .expect("bash.stalled handler registered")
+            .clone();
+        dispatch(
+            &handler,
+            serde_json::json!({
+                "type": "bash.stalled",
+                "pid": 888,
+                "command": "sleep 300",
+                "idleSeconds": 120.5,
+                "durationSeconds": 125.0,
+                "outputTail": "compiling crate a\ncompiling crate b\n",
+                "activityId": "act-888",
+            }),
+        )
+        .await
+        .expect("valid bash.stalled succeeds");
+        {
+            let notices = admitted.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                notices[0].row.custom_type,
+                super::messages::ASYNC_BASH_STALL_CUSTOM_TYPE
+            );
+            assert_eq!(notices[0].preview_label, ASYNC_BASH_STALL_PREVIEW_LABEL);
+            let details = notices[0].row.details.as_ref().expect("details");
+            assert_eq!(details["pid"], 888);
+            assert_eq!(details["command"], "sleep 300");
+            assert_eq!(details["idleSeconds"], 120.5);
+            assert_eq!(details["durationSeconds"], 125.0);
+            assert_eq!(
+                details["outputTail"],
+                "compiling crate a\ncompiling crate b"
+            );
+            assert_eq!(details["activityId"], "act-888");
+        }
+
+        // Invalid idleSeconds fails validation cleanly.
+        assert!(dispatch(
+            &handler,
+            serde_json::json!({
+                "type": "bash.stalled",
+                "pid": 888,
+                "command": "sleep 300",
+                "idleSeconds": -1.0,
+                "durationSeconds": 10.0,
+            }),
+        )
+        .await
+        .is_err());
     }
 }
