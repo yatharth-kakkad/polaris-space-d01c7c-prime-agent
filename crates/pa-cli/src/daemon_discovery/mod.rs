@@ -18,8 +18,8 @@ pub(crate) mod plan;
 pub(crate) mod scan;
 pub(crate) mod stop;
 
-pub(crate) use format::format_daemon_list_table;
-pub(crate) use stop::{run_ps, run_reap, run_shutdown_all};
+pub(crate) use format::{format_daemon_list_table, format_orphaned_workers_table};
+pub(crate) use stop::{run_doctor, run_ps, run_reap, run_shutdown_all};
 
 #[derive(Debug, Clone)]
 pub(crate) struct DiscoveredDaemonProcess {
@@ -223,12 +223,32 @@ fn is_socket_file(path: &Path) -> bool {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedWorker {
+    pub session_id: String,
     pub descriptor_path: PathBuf,
     pub supervisor_socket_path: PathBuf,
     pub worker_socket_path: PathBuf,
     pub pid: u32,
     pub process_start_id: Option<String>,
     pub recovery_journal_path: PathBuf,
+}
+
+/// One live session worker whose supervisor socket is dead/refused (orphaned).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrphanedWorkerInfo {
+    pub pid: u32,
+    pub session_id: String,
+    pub busy: bool,
+    pub supervisor_socket_path: PathBuf,
+    pub worker_socket_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    #[serde(skip)]
+    pub descriptor_path: PathBuf,
+    #[serde(skip)]
+    pub recovery_journal_path: PathBuf,
+    #[serde(skip)]
+    pub process_start_id: Option<String>,
 }
 
 /// Every tracked worker recorded in this agent dir: `daemon-workers/*/<worker>.json`
@@ -270,7 +290,20 @@ fn read_tracked_worker(path: &Path) -> Option<TrackedWorker> {
     if worker_id.is_empty() {
         return None;
     }
+    let session_id = descriptor
+        .get("rootSessionId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            descriptor
+                .get("rootActiveSessionId")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+        })
+        .unwrap_or(worker_id)
+        .to_string();
     Some(TrackedWorker {
+        session_id,
         descriptor_path: path.to_path_buf(),
         supervisor_socket_path: PathBuf::from(descriptor.get("supervisorSocketPath")?.as_str()?),
         worker_socket_path: PathBuf::from(descriptor.get("socketPath")?.as_str()?),
@@ -506,6 +539,97 @@ fn discover_daemons_with(root: &DaemonStateRoot, named_pipes: bool) -> Vec<Daemo
         .collect();
     sort_daemons(&mut infos);
     infos
+}
+
+/// Whether a worker's recovery journal indicates active/interrupted work
+/// (as opposed to an idle worker after `create` or `turn_end`). An unreadable
+/// or corrupt journal fails closed as busy so `doctor --fix` never silently
+/// kills a worker whose state cannot be proven idle.
+pub(crate) fn worker_journal_is_busy(recovery_journal_path: &Path) -> bool {
+    match pa_daemon::journal::WorkerRecoveryJournal::read_latest(recovery_journal_path) {
+        Ok(records) => records
+            .iter()
+            .any(|record| record.busy && record.operation != "create"),
+        Err(_) => true,
+    }
+}
+
+/// True when `socket_path` is an existing Unix socket file with no live
+/// listener/holder in `root` and nonblocking connect returns `ECONNREFUSED`
+/// (or `ENOENT`). Never returns true for a live or foreign-owned listener.
+#[cfg(unix)]
+pub(crate) fn is_socket_refused_and_unheld(socket_path: &Path, root: &DaemonStateRoot) -> bool {
+    if !is_socket_file(socket_path) {
+        return false;
+    }
+    if scan_listening_daemons(root)
+        .iter()
+        .any(|daemon| daemon.socket_path == socket_path)
+    {
+        return false;
+    }
+    !pa_types::platform::transport::unix_listener_is_live_nonblocking(socket_path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_socket_refused_and_unheld(_socket_path: &Path, _root: &DaemonStateRoot) -> bool {
+    false
+}
+
+/// Discover live session workers inside `root` that are orphaned (their
+/// supervisor socket refuses connections / has no live listener, and their
+/// parent is dead or reparented to init).
+pub(crate) fn discover_orphaned_workers(root: &DaemonStateRoot) -> Vec<OrphanedWorkerInfo> {
+    let listening_sockets: BTreeSet<PathBuf> = scan_listening_daemons(root)
+        .into_iter()
+        .map(|daemon| daemon.socket_path)
+        .collect();
+    let mut supervisor_alive_cache: std::collections::HashMap<PathBuf, bool> =
+        std::collections::HashMap::new();
+    let mut orphans = Vec::new();
+    for worker in find_all_tracked_workers(&root.agent_dir) {
+        if !state_root_matches(root, &worker.supervisor_socket_path) {
+            continue;
+        }
+        let supervisor_live = *supervisor_alive_cache
+            .entry(worker.supervisor_socket_path.clone())
+            .or_insert_with(|| {
+                listening_sockets.contains(&worker.supervisor_socket_path)
+                    || probe_daemon(&worker.supervisor_socket_path).reachable
+            });
+        if supervisor_live {
+            continue;
+        }
+        let process_live = matches!(
+            pa_types::platform::process::RecordedProcess::probe(
+                worker.pid,
+                worker.process_start_id.as_deref(),
+            ),
+            pa_types::platform::process::RecordedProcess::Live
+        );
+        if !process_live {
+            continue;
+        }
+        let ppid = scan::process_parent_pid(worker.pid);
+        let busy = worker_journal_is_busy(&worker.recovery_journal_path);
+        orphans.push(OrphanedWorkerInfo {
+            pid: worker.pid,
+            session_id: worker.session_id,
+            busy,
+            supervisor_socket_path: worker.supervisor_socket_path,
+            worker_socket_path: worker.worker_socket_path,
+            ppid,
+            descriptor_path: worker.descriptor_path,
+            recovery_journal_path: worker.recovery_journal_path,
+            process_start_id: worker.process_start_id,
+        });
+    }
+    orphans.sort_by(|left, right| {
+        left.pid
+            .cmp(&right.pid)
+            .then_with(|| left.session_id.cmp(&right.session_id))
+    });
+    orphans
 }
 
 /// Default first, then by status severity, then by socket path.

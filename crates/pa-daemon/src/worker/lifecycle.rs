@@ -92,6 +92,13 @@ impl Worker {
             core.abort_requested = true;
             interrupted_turn
         };
+        // Persist the interrupted-turn verdict BEFORE waiting for in-flight
+        // tools/turns to settle: if the supervisor's bounded drain deadline
+        // escalates to SIGTERM/SIGKILL while a long tool command is blocked,
+        // the recovery journal already durably records the interrupted turn.
+        if daemon_wide && interrupted_turn {
+            let _ = self.record_recovery(true, "shutdown_interrupted");
+        }
         // The running user bash goes with the stop: the passivation stop must
         // never leave the user's process running after the worker exits. Each
         // run kills its tree in its own task, so the stop waits (bounded) for

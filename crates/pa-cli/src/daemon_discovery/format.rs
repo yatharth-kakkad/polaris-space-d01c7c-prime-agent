@@ -3,7 +3,7 @@
 //! output only when stdout is a terminal and `NO_COLOR` is unset. Piped
 //! output (the differential corpus) is plain.
 
-use super::{DaemonInfo, DaemonStatus};
+use super::{DaemonInfo, DaemonStatus, OrphanedWorkerInfo};
 
 fn status_name(status: DaemonStatus) -> String {
     match status {
@@ -152,6 +152,57 @@ fn pad_end(text: &str, width: usize) -> String {
     } else {
         format!("{text}{}", " ".repeat(width - length))
     }
+}
+
+/// The orphaned-workers table for `prime-agent doctor`: pid, `session_id`, busy,
+/// and supervisor socket path.
+pub(crate) fn format_orphaned_workers_table(workers: &[OrphanedWorkerInfo]) -> String {
+    let headers = ["pid", "session_id", "busy", "socket"];
+    let rows: Vec<[String; 4]> = workers
+        .iter()
+        .map(|worker| {
+            [
+                worker.pid.to_string(),
+                worker.session_id.clone(),
+                if worker.busy {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                },
+                worker.supervisor_socket_path.display().to_string(),
+            ]
+        })
+        .collect();
+    let widths: Vec<usize> = headers
+        .iter()
+        .enumerate()
+        .map(|(column, header)| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .chain([header.len()])
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut lines = vec![headers
+        .iter()
+        .enumerate()
+        .map(|(column, header)| pad_end(header, widths[column]))
+        .collect::<Vec<_>>()
+        .join("  ")];
+    for row in &rows {
+        lines.push(
+            row.iter()
+                .enumerate()
+                .map(|(column, value)| pad_end(value, widths[column]))
+                .collect::<Vec<_>>()
+                .join("  "),
+        );
+    }
+    lines.join(
+        "
+",
+    )
 }
 
 /// The reap report: green `reaped` lines then dim `kept` lines.

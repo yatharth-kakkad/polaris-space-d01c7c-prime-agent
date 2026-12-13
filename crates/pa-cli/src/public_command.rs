@@ -487,7 +487,7 @@ fn run_doctor(args: &[String]) -> PublicCommandResult {
             &daemon_discovery::current_state_root(),
         );
     } else {
-        daemon_discovery::run_ps(
+        daemon_discovery::run_doctor(
             options.contains("--json"),
             &daemon_discovery::current_state_root(),
         );

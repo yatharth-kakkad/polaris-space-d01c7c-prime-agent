@@ -263,6 +263,68 @@ pub fn cleanup_socket_path_after_close(path: &Path, expected_identity: Option<So
 #[cfg(not(unix))]
 pub fn cleanup_socket_path_after_close(_path: &Path, _expected_identity: Option<SocketIdentity>) {}
 
+/// Supervisor exit socket cleanup after the supervisor's own listener has been
+/// dropped. Never unlinks when a live listener accepts connections (protecting
+/// a replacement supervisor even under a poisoned bind->capture identity) or
+/// when the on-disk inode no longer matches `expected_identity`. Unlike the
+/// worker-only `cleanup_socket_path_after_close`, this runs on every Unix
+/// platform (including macOS) so supervisor shutdown never leaves a dead
+/// `daemon.sock` behind returning `ECONNREFUSED`.
+#[cfg(unix)]
+pub fn cleanup_supervisor_socket_after_close(
+    path: &Path,
+    expected_identity: Option<SocketIdentity>,
+) {
+    if expected_identity.is_none()
+        || !path.exists()
+        || pa_types::platform::transport::unix_listener_is_live_nonblocking(path)
+    {
+        return;
+    }
+    cleanup_socket_path(path, expected_identity);
+}
+
+#[cfg(not(unix))]
+pub fn cleanup_supervisor_socket_after_close(
+    _path: &Path,
+    _expected_identity: Option<SocketIdentity>,
+) {
+}
+
+/// RAII Drop guard that unlinks the supervisor's bound socket path on graceful
+/// exit, error return, or panic unwind. Declare BEFORE binding the listener so
+/// Rust drops the listener first and then runs this guard with the bind
+/// provably released.
+pub struct SupervisorSocketGuard {
+    path: std::path::PathBuf,
+    identity: Option<SocketIdentity>,
+    armed: bool,
+}
+
+impl SupervisorSocketGuard {
+    #[must_use]
+    pub fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            identity: None,
+            armed: false,
+        }
+    }
+
+    pub fn arm(&mut self, identity: Option<SocketIdentity>) {
+        self.identity = identity;
+        self.armed = true;
+    }
+}
+
+impl Drop for SupervisorSocketGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            cleanup_supervisor_socket_after_close(&self.path, self.identity.clone());
+        }
+    }
+}
+
 /// Restrict the bound socket file to its owner (Unix mode 0o600; Windows
 /// named pipes use ACLs on the pipe object instead).
 ///

@@ -385,6 +385,30 @@ fn scan_listening_daemons_machine_wide(app_name: &str) -> Vec<DiscoveredDaemonPr
     merge_discovered(&[by_name, by_pid, from_proc])
 }
 
+/// Best-effort parent pid (`ppid`) lookup for a live Unix process.
+#[cfg(unix)]
+pub(crate) fn process_parent_pid(pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some((_, rest)) = stat.rsplit_once(')') {
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next()?;
+            if let Some(ppid) = fields.next().and_then(|raw| raw.parse::<u32>().ok()) {
+                return Some(ppid);
+            }
+        }
+    }
+    let stdout = capture_stdout("ps", &["-o", "ppid=", "-p", &pid.to_string()])?;
+    stdout.trim().parse::<u32>().ok()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn process_parent_pid(_pid: u32) -> Option<u32> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

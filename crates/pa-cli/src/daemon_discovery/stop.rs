@@ -15,13 +15,16 @@ use serde::Serialize;
 use super::format::{print_reap_report, print_shutdown_report};
 use super::kill::{
     force_kill_daemon, force_stop_tracked_workers, kill_daemon, remove_socket_file,
-    terminate_verified_residuals,
+    stop_tracked_process, terminate_verified_residuals,
 };
 use super::plan::{
     plan_reap, plan_shutdown_all, plan_shutdown_confirmation, ReapActionKind,
     ShutdownConfirmationPlan,
 };
-use super::{discover_daemons, is_daemon_process_listening, probe_daemon, DaemonStateRoot};
+use super::{
+    discover_daemons, discover_orphaned_workers, is_daemon_process_listening,
+    is_socket_refused_and_unheld, probe_daemon, DaemonInfo, DaemonStateRoot, OrphanedWorkerInfo,
+};
 
 /// `status`: the daemons discovered in the given state root as JSON or
 /// as the table.
@@ -41,9 +44,60 @@ pub(crate) fn run_ps(json: bool, root: &DaemonStateRoot) {
     println!("{}", super::format_daemon_list_table(&daemons));
 }
 
-/// `doctor --fix`: clean up clearly-safe daemons. Returns the process
-/// exit code (always 0 — failures are reported as kept lines).
-pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
+/// The JSON payload for `prime-agent doctor --json`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorReport {
+    daemons: Vec<DaemonInfo>,
+    orphaned_workers: Vec<OrphanedWorkerInfo>,
+}
+
+/// `doctor`: inspect background services and orphaned live workers in `root`.
+pub(crate) fn run_doctor(json: bool, root: &DaemonStateRoot) {
+    let daemons = discover_daemons(root);
+    let orphaned_workers = discover_orphaned_workers(root);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&DoctorReport {
+                daemons,
+                orphaned_workers,
+            })
+            .unwrap_or_default()
+        );
+        return;
+    }
+    if daemons.is_empty() && orphaned_workers.is_empty() {
+        println!("No background services found.");
+        return;
+    }
+    if !daemons.is_empty() {
+        println!("{}", super::format_daemon_list_table(&daemons));
+    }
+    if !orphaned_workers.is_empty() {
+        if !daemons.is_empty() {
+            println!();
+        }
+        println!(
+            "Orphaned workers:
+{}",
+            super::format_orphaned_workers_table(&orphaned_workers)
+        );
+    }
+}
+
+/// Execute `doctor --fix` in `root`, returning `(reaped, skipped)` rows:
+/// - removes dead socket files (including dead default `daemon.sock` when
+///   `ECONNREFUSED` and unheld by any live listener),
+/// - stops idle non-default daemons,
+/// - stops **idle** orphaned workers (identity-gated) and cleans their records,
+/// - preserves **busy** orphaned workers with an explicit warning.
+pub(crate) struct ReapOutcomes {
+    pub reaped: Vec<(String, String)>,
+    pub skipped: Vec<(String, String)>,
+}
+
+pub(crate) fn reap_in_root(root: &DaemonStateRoot) -> ReapOutcomes {
     let daemons = discover_daemons(root);
     let mut reaped: Vec<(String, String)> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -53,12 +107,15 @@ pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
         match action.kind {
             ReapActionKind::Skip => skipped.push((socket_path, action.reason.unwrap_or_default())),
             ReapActionKind::RemoveFile => {
-                // Re-probe before unlinking: the path may have become a live
-                // listener since discovery.
-                if probe_daemon(&action.daemon.socket_path).reachable {
+                // Re-probe before unlinking: the socket must refuse connections
+                // (ECONNREFUSED) with no live listener/holder.
+                if probe_daemon(&action.daemon.socket_path).reachable
+                    || !is_socket_refused_and_unheld(&action.daemon.socket_path, root)
+                {
                     skipped.push((
                         socket_path,
-                        "now reachable; not removing socket file".to_string(),
+                        "now reachable or held by a live listener; not removing socket file"
+                            .to_string(),
                     ));
                 } else if remove_socket_file(&action.daemon.socket_path) {
                     reaped.push((socket_path, "removed stale socket file".to_string()));
@@ -95,6 +152,49 @@ pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
             }
         }
     }
+
+    for worker in discover_orphaned_workers(root) {
+        let worker_socket = worker.worker_socket_path.display().to_string();
+        if worker.busy {
+            skipped.push((
+                worker_socket,
+                format!(
+                    r#"warning: busy orphaned worker (pid {}, session {}) left running; use "prime-agent shutdown --force" to force-stop"#,
+                    worker.pid, worker.session_id
+                ),
+            ));
+            continue;
+        }
+        if stop_tracked_process(worker.pid, worker.process_start_id.as_deref()) {
+            let _ = remove_socket_file(&worker.worker_socket_path);
+            let _ = std::fs::remove_file(&worker.descriptor_path);
+            let _ = std::fs::remove_file(&worker.recovery_journal_path);
+            reaped.push((
+                worker_socket,
+                format!(
+                    "stopped idle orphaned worker (pid {}, session {})",
+                    worker.pid, worker.session_id
+                ),
+            ));
+        } else {
+            skipped.push((
+                worker_socket,
+                format!(
+                    "could not safely stop idle orphaned worker (pid {}, session {})",
+                    worker.pid, worker.session_id
+                ),
+            ));
+        }
+    }
+
+    ReapOutcomes { reaped, skipped }
+}
+
+/// `doctor --fix`: clean up clearly-safe daemons, dead sockets, and idle
+/// orphaned workers. Returns the process exit code (always 0 — failures and
+/// busy warnings are reported as kept lines).
+pub(crate) fn run_reap(json: bool, root: &DaemonStateRoot) -> i32 {
+    let ReapOutcomes { reaped, skipped } = reap_in_root(root);
     if json {
         println!("{}", reap_report_json(&reaped, &skipped));
         return 0;
@@ -555,5 +655,240 @@ mod tests {
                 ]
             })
         );
+    }
+
+    #[cfg(unix)]
+    fn write_orphan_worker_fixture(
+        root: &DaemonStateRoot,
+        worker_id: &str,
+        session_id: &str,
+        pid: u32,
+        busy: bool,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let descriptor_dir = root.agent_dir.join("daemon-workers").join("fixture-sup");
+        std::fs::create_dir_all(&descriptor_dir).expect("descriptor dir");
+        let socket_dir = root.socket_dir.as_ref().expect("socket dir");
+        std::fs::create_dir_all(socket_dir).expect("socket dir");
+        let worker_socket = socket_dir.join(format!("worker-fixture-{worker_id}.sock"));
+        std::fs::write(&worker_socket, b"").expect("worker socket placeholder");
+        let journal = descriptor_dir.join(format!("{worker_id}.recovery.jsonl"));
+        let op = if busy { "prompt_accepted" } else { "turn_end" };
+        std::fs::write(
+            &journal,
+            format!(
+                "{}
+",
+                serde_json::json!({
+                    "activeSessionId": worker_id,
+                    "sessionId": session_id,
+                    "busy": busy,
+                    "operation": op,
+                    "recordedAt": "2026-12-13T00:00:00Z",
+                })
+            ),
+        )
+        .expect("write recovery journal");
+        let start_id = pa_types::platform::process::process_start_id(pid)
+            .expect("live child process_start_id");
+        let descriptor = descriptor_dir.join(format!("{worker_id}.json"));
+        std::fs::write(
+            &descriptor,
+            serde_json::json!({
+                "workerId": worker_id,
+                "rootActiveSessionId": worker_id,
+                "rootSessionId": session_id,
+                "pid": pid,
+                "processStartId": start_id,
+                "supervisorSocketPath": root.default_socket_path.display().to_string(),
+                "socketPath": worker_socket.display().to_string(),
+                "recoveryJournalPath": journal.display().to_string(),
+            })
+            .to_string(),
+        )
+        .expect("write descriptor");
+        (descriptor, worker_socket, journal)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_discovers_orphaned_workers_with_busy_flags_and_formats_output() {
+        let tmp =
+            tempfile::tempdir_in(Path::new("/tmp").canonicalize().expect("/tmp")).expect("tempdir");
+        let socket_dir = tmp.path().join("sockets");
+        std::fs::create_dir_all(&socket_dir).expect("socket dir");
+        let default_socket = socket_dir.join("daemon.sock");
+        // Bind and drop to create a dead ECONNREFUSED default daemon.sock.
+        drop(std::os::unix::net::UnixListener::bind(&default_socket).expect("bind dead sock"));
+
+        let root = DaemonStateRoot {
+            agent_dir: tmp.path().join("agent"),
+            socket_dir: Some(socket_dir),
+            default_socket_path: default_socket.clone(),
+        };
+
+        let mut idle_child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn idle child");
+        let mut busy_child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn busy child");
+
+        let _ = write_orphan_worker_fixture(&root, "w-idle", "sess-idle-1", idle_child.id(), false);
+        let _ = write_orphan_worker_fixture(&root, "w-busy", "sess-busy-2", busy_child.id(), true);
+
+        let orphans = discover_orphaned_workers(&root);
+        assert_eq!(
+            orphans.len(),
+            2,
+            "both orphaned workers discovered: {orphans:?}"
+        );
+        let idle = orphans
+            .iter()
+            .find(|w| w.session_id == "sess-idle-1")
+            .expect("idle orphan");
+        let busy = orphans
+            .iter()
+            .find(|w| w.session_id == "sess-busy-2")
+            .expect("busy orphan");
+        assert_eq!(idle.pid, idle_child.id());
+        assert!(!idle.busy);
+        assert_eq!(busy.pid, busy_child.id());
+        assert!(busy.busy);
+
+        // Verify human table and JSON report shapes carry pid, session_id, and busy.
+        let table = super::super::format_orphaned_workers_table(&orphans);
+        assert!(table.contains("pid") && table.contains("session_id") && table.contains("busy"));
+        assert!(table.contains("sess-idle-1") && table.contains("false"));
+        assert!(table.contains("sess-busy-2") && table.contains("true"));
+
+        let json_val = serde_json::to_value(DoctorReport {
+            daemons: discover_daemons(&root),
+            orphaned_workers: orphans,
+        })
+        .expect("serialize DoctorReport");
+        let json_orphans = json_val["orphanedWorkers"]
+            .as_array()
+            .expect("orphanedWorkers");
+        assert_eq!(json_orphans.len(), 2);
+        assert!(json_orphans.iter().any(|w| {
+            w["pid"] == idle_child.id() && w["sessionId"] == "sess-idle-1" && w["busy"] == false
+        }));
+        assert!(json_orphans.iter().any(|w| {
+            w["pid"] == busy_child.id() && w["sessionId"] == "sess-busy-2" && w["busy"] == true
+        }));
+
+        // When a live listener owns the supervisor socket, workers are NOT orphaned.
+        std::fs::remove_file(&default_socket).expect("remove dead sock");
+        let live_listener =
+            std::os::unix::net::UnixListener::bind(&default_socket).expect("bind live sock");
+        let live_orphans = discover_orphaned_workers(&root);
+        assert!(
+            live_orphans.is_empty(),
+            "workers under a live supervisor must not be reported orphaned: {live_orphans:?}"
+        );
+        drop(live_listener);
+
+        let _ = idle_child.kill();
+        let _ = idle_child.wait();
+        let _ = busy_child.kill();
+        let _ = busy_child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_fix_removes_dead_default_socket_stops_idle_orphan_and_preserves_busy_orphan() {
+        let tmp =
+            tempfile::tempdir_in(Path::new("/tmp").canonicalize().expect("/tmp")).expect("tempdir");
+        let socket_dir = tmp.path().join("sockets");
+        std::fs::create_dir_all(&socket_dir).expect("socket dir");
+        let default_socket = socket_dir.join("daemon.sock");
+        // Bind and drop: dead ECONNREFUSED default daemon.sock with no listener.
+        drop(std::os::unix::net::UnixListener::bind(&default_socket).expect("bind dead sock"));
+        assert!(default_socket.exists());
+
+        let root = DaemonStateRoot {
+            agent_dir: tmp.path().join("agent"),
+            socket_dir: Some(socket_dir),
+            default_socket_path: default_socket.clone(),
+        };
+
+        let mut idle_child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn idle child");
+        let mut busy_child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn busy child");
+        let idle_pid = idle_child.id();
+        let busy_pid = busy_child.id();
+
+        let (idle_desc, idle_sock, idle_journal) =
+            write_orphan_worker_fixture(&root, "w-idle", "sess-idle-fix", idle_pid, false);
+        let (busy_desc, _busy_sock, _busy_journal) =
+            write_orphan_worker_fixture(&root, "w-busy", "sess-busy-fix", busy_pid, true);
+
+        // Reap the direct idle child on exit so wait/liveness doesn't see a zombie.
+        let reaper = std::thread::spawn(move || idle_child.wait());
+
+        let ReapOutcomes { reaped, skipped } = reap_in_root(&root);
+        let _ = reaper.join();
+
+        assert!(
+            !default_socket.exists(),
+            "dead default daemon.sock must be removed by doctor --fix; reaped={reaped:?}, skipped={skipped:?}"
+        );
+        assert!(
+            reaped.iter().any(
+                |(path, action)| path == &default_socket.display().to_string()
+                    && action == "removed stale socket file"
+            ),
+            "dead default socket removal must be reported: {reaped:?}"
+        );
+        assert!(
+            reaped.iter().any(
+                |(_, action)| action.contains("stopped idle orphaned worker")
+                    && action.contains("sess-idle-fix")
+            ),
+            "idle orphaned worker stop must be reported: {reaped:?}"
+        );
+        assert!(
+            !idle_desc.exists() && !idle_sock.exists() && !idle_journal.exists(),
+            "stopped idle orphan records must be cleaned up"
+        );
+        assert!(
+            !pa_types::platform::process::is_process_alive(idle_pid).unwrap_or(false),
+            "idle orphaned worker process must be stopped"
+        );
+
+        assert!(
+            pa_types::platform::process::is_process_alive(busy_pid).unwrap_or(false),
+            "busy orphaned worker must NOT be silently killed"
+        );
+        assert!(busy_desc.exists(), "busy orphan descriptor must remain");
+        assert!(
+            skipped.iter().any(
+                |(_, reason)| reason.contains("warning: busy orphaned worker")
+                    && reason.contains("sess-busy-fix")
+            ),
+            "busy orphaned worker warning must be reported in skipped: {skipped:?}"
+        );
+
+        let _ = busy_child.kill();
+        let _ = busy_child.wait();
     }
 }

@@ -534,6 +534,11 @@ impl SessionRegistry {
         self.workers.lock().await.values().cloned().collect()
     }
 
+    /// Snapshot of every accepted registration record (epoch 1, 2, ...).
+    pub(crate) async fn list_registrations(&self) -> Vec<RegistrationRecord> {
+        self.registrations.lock().await.values().cloned().collect()
+    }
+
     /// The resident hosting one session file (the wake path reuses the
     /// owner); canonicalized, so a respawned descriptor path still matches.
     pub(crate) async fn find_by_session_file(

@@ -422,6 +422,37 @@ fn peer_uid(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<libc::uid_t> {
     Ok(uid)
 }
 
+/// Whether a live listener currently accepts (or saturates) connections at
+/// `path`, probed with a single nonblocking Unix connect. Used by supervisor
+/// exit cleanup after the owner has closed its own listener: `ConnectionRefused`
+/// and `NotFound` report `false` (no listener serving), while `Ok`, `WouldBlock`,
+/// `PermissionDenied`, or any unknown error fails closed as `true`.
+#[cfg(unix)]
+#[must_use]
+pub fn unix_listener_is_live_nonblocking(path: &Path) -> bool {
+    let Ok(effective) = UnixSocketAddress::new(path) else {
+        return true;
+    };
+    let Ok(address) = socket2::SockAddr::unix(effective.effective()) else {
+        return true;
+    };
+    let Ok(socket) = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+    else {
+        return true;
+    };
+    if socket.set_nonblocking(true).is_err() {
+        return true;
+    }
+    !matches!(
+        socket.connect(&address),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
 /// Definitive nonblocking Unix listener refusal, used by the exit cleanup.
 /// A saturated backlog can yield `EAGAIN` on Linux rather than a completed
 /// connect. Only `ConnectionRefused` permits unlink; all unknown outcomes fail
