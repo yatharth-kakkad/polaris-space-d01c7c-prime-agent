@@ -361,6 +361,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "bash_stall_watchdog",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -1117,6 +1118,7 @@ mod tests {
             assert!(pa_types::daemon::is_session_plane_daemon_command(kind));
         }
         assert!(default_server_capabilities().contains(&"kernel_bash_activity".to_string()));
+        assert!(default_server_capabilities().contains(&"bash_stall_watchdog".to_string()));
     }
 
     #[test]

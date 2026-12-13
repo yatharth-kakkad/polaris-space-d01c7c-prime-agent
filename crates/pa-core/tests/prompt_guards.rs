@@ -193,6 +193,7 @@ const INTERNAL_HOST_REQUESTS: &[&str] = &[
     // The runtime's detached-bash notice pair (the kernel's bash module
     // fires them; the model never calls them).
     "bash.completed",
+    "bash.stalled",
     "bash.consumed",
     // The factory module reports run milestones; the model never calls it.
     "factory.progress",

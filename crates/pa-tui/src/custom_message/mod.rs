@@ -53,9 +53,9 @@ use crate::theme::ThemeColor;
 use pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE;
 pub use pa_types::inbox_notice::{
     AGENT_MESSAGE_CUSTOM_TYPE, ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
-    ASYNC_BASH_COMPLETION_CUSTOM_TYPE, FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
-    HEARTBEAT_PROMPT_CUSTOM_TYPE, RLM_CHILD_FAILURE_CUSTOM_TYPE,
-    RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+    ASYNC_BASH_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_STALL_CUSTOM_TYPE,
+    FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
+    RLM_CHILD_FAILURE_CUSTOM_TYPE, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
 use serde_json::Value;
 
@@ -233,6 +233,9 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         AGENT_MESSAGE_CUSTOM_TYPE | INBOX_NOTICE_CUSTOM_TYPE => Vec::new(),
         ASYNC_BASH_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             shell_completion_row(message, details),
+        ))],
+        ASYNC_BASH_STALL_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
+            shell_stall_row(message, details),
         ))],
         ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE => vec![ChatEntry::ShellCompletion(Box::new(
             cell_completion_row(message, details),
@@ -473,6 +476,24 @@ fn shell_completion_row(message: &Value, details: &Value) -> ShellCompletionRow 
     ShellCompletionRow {
         label,
         outcome,
+        content: custom_content_text(message),
+    }
+}
+
+/// One stalled background bash command notice: neutral summary naming the
+/// silence duration when present, with the full notice text expanded.
+fn shell_stall_row(message: &Value, details: &Value) -> ShellCompletionRow {
+    let label = match details
+        .get("idleSeconds")
+        .and_then(Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+    {
+        Some(idle_s) => format!("Background shell command stalled \u{b7} silent {idle_s:.1}s"),
+        None => "Background shell command stalled".to_string(),
+    };
+    ShellCompletionRow {
+        label,
+        outcome: ShellCompletionOutcome::Stopped,
         content: custom_content_text(message),
     }
 }
@@ -1150,5 +1171,30 @@ mod tests {
             assert_eq!(plain_rows(&expanded), text, "{expanded:?}");
             assert_eq!(expanded[header.len()][1], gutter, "{expanded:?}");
         }
+    }
+
+    #[test]
+    fn async_bash_stall_decodes_to_neutral_shell_row() {
+        let entries = custom_message_entries(&serde_json::json!({
+            "role": "custom",
+            "customType": ASYNC_BASH_STALL_CUSTOM_TYPE,
+            "content": "<harness_notice kind=\"bash_stalled\" pid=\"42\">stalled</harness_notice>",
+            "display": true,
+            "details": {
+                "pid": 42,
+                "command": "cargo build",
+                "idleSeconds": 120.5,
+                "durationSeconds": 180.0,
+            },
+        }));
+        assert_eq!(entries.len(), 1);
+        let ChatEntry::ShellCompletion(row) = &entries[0] else {
+            panic!("expected ShellCompletion, got {entries:?}");
+        };
+        assert_eq!(row.outcome, ShellCompletionOutcome::Stopped);
+        assert_eq!(
+            row.label,
+            "Background shell command stalled \u{b7} silent 120.5s"
+        );
     }
 }

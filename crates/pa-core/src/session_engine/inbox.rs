@@ -37,9 +37,9 @@ pub const INBOX_PERSISTENCE_ERROR_CLAUSE: &str =
     "(inbox persistence failed; messages are memory-only)";
 
 use pa_types::inbox_notice::{
-    inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE,
-    INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS,
-    INBOX_CLASS_HEARTBEAT,
+    inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_BASH_STALLED,
+    INBOX_CLASS_CELL_DONE, INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED,
+    INBOX_CLASS_FACTORY_PROGRESS, INBOX_CLASS_HEARTBEAT,
 };
 
 /// The coalescing batch state the daemon's notice sink owns: the
@@ -156,7 +156,9 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
         }
     }
     let sender = match class {
-        INBOX_CLASS_BASH_DONE => meta.get("command").and_then(Value::as_str),
+        INBOX_CLASS_BASH_DONE | INBOX_CLASS_BASH_STALLED => {
+            meta.get("command").and_then(Value::as_str)
+        }
         INBOX_CLASS_FACTORY_PROGRESS => meta.get("runId").and_then(Value::as_str),
         INBOX_CLASS_CELL_DONE => meta.get("cellId").and_then(Value::as_str),
         _ => None,
@@ -2447,5 +2449,44 @@ mod tests {
             byte_overflow.contains("Session inbox byte quota exceeded"),
             "{byte_overflow}"
         );
+    }
+
+    #[test]
+    fn bash_stalled_notice_routes_and_filters_through_session_inbox() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let notice = KernelNotice::bash_stalled(
+            4242,
+            "cargo test --workspace",
+            120.0,
+            180.0,
+            Some("running 12 tests"),
+            Some("act-4242"),
+        );
+        let fields = inbox_notice_fields(&notice).expect("bash-stalled routes to inbox");
+        assert_eq!(fields.class, INBOX_CLASS_BASH_STALLED);
+        assert_eq!(fields.sender.as_deref(), Some("cargo test --workspace"));
+        assert_eq!(fields.meta["pid"], 4242);
+        assert_eq!(fields.meta["idleSeconds"], 120.0);
+        assert_eq!(fields.meta["durationSeconds"], 180.0);
+        assert_eq!(fields.meta["outputTail"], "running 12 tests");
+
+        let inbox = SessionInbox::open(Some(dir.path()));
+        inbox.push(fields, 1_700_000_000_000);
+        let (count, _, classes) = inbox.count();
+        assert_eq!(count, 1);
+        assert_eq!(classes.get(INBOX_CLASS_BASH_STALLED), Some(&1));
+
+        // Reopen from journal to prove durability & round-trip serialization.
+        let reopened = SessionInbox::open(Some(dir.path()));
+        let drained = reopened.drain_matching(&InboxReadFilter {
+            class: Some(INBOX_CLASS_BASH_STALLED.to_string()),
+            ..Default::default()
+        });
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].class, INBOX_CLASS_BASH_STALLED);
+        assert_eq!(drained[0].sender.as_deref(), Some("cargo test --workspace"));
+        assert!(drained[0]
+            .text
+            .contains("kind=\"bash_stalled\" pid=\"4242\""));
     }
 }

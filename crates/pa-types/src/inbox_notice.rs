@@ -6,6 +6,8 @@
 
 /// The `bash.completed` notice class label.
 pub const INBOX_CLASS_BASH_DONE: &str = "bash-done";
+/// The `bash.stalled` notice class label.
+pub const INBOX_CLASS_BASH_STALLED: &str = "bash-stalled";
 /// The `factory.progress` notice class label.
 pub const INBOX_CLASS_FACTORY_PROGRESS: &str = "factory-progress";
 /// The agent-message class label: one delivered `agent_message.send`
@@ -25,6 +27,9 @@ pub const INBOX_CLASS_CELL_DONE: &str = "cell-done";
 /// The durable row a detached kernel bash completion admits as the woken
 /// turn's injected prompt.
 pub const ASYNC_BASH_COMPLETION_CUSTOM_TYPE: &str = "async_bash_completion";
+/// The durable row a stalled background kernel bash command admits as the
+/// woken turn's injected prompt.
+pub const ASYNC_BASH_STALL_CUSTOM_TYPE: &str = "async_bash_stall";
 /// The durable row a factory run milestone (`factory.progress`) admits on
 /// the owning session's steering lane.
 pub const FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE: &str = "factory_progress_notice";
@@ -43,8 +48,9 @@ pub const ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE: &str = "async_background
 /// Each inbox class with the custom type of the row its messages are
 /// routed from: the session engine classes rows by it, the TUI renders a
 /// read message as the row it replaced.
-pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 7] = [
+pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 8] = [
     (INBOX_CLASS_BASH_DONE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE),
+    (INBOX_CLASS_BASH_STALLED, ASYNC_BASH_STALL_CUSTOM_TYPE),
     (
         INBOX_CLASS_FACTORY_PROGRESS,
         FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
@@ -89,3 +95,22 @@ pub const INBOX_NOTICE_CLASS_REMINDER: &str = "reminder";
 /// The sender identity the notice rows carry: the inbox system, not a
 /// human counterpart.
 pub const INBOX_NOTICE_SENDER: &str = "Agent inbox";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_stalled_class_maps_both_directions() {
+        assert_eq!(INBOX_CLASS_BASH_STALLED, "bash-stalled");
+        assert_eq!(ASYNC_BASH_STALL_CUSTOM_TYPE, "async_bash_stall");
+        assert_eq!(
+            inbox_class_for_custom_type(ASYNC_BASH_STALL_CUSTOM_TYPE),
+            Some(INBOX_CLASS_BASH_STALLED)
+        );
+        assert_eq!(
+            custom_type_for_inbox_class(INBOX_CLASS_BASH_STALLED),
+            Some(ASYNC_BASH_STALL_CUSTOM_TYPE)
+        );
+    }
+}

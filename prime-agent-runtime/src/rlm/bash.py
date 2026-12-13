@@ -6,6 +6,7 @@ import asyncio
 import atexit
 import functools
 import json
+import math
 import os
 import secrets
 import selectors
@@ -89,6 +90,51 @@ _ASYNCIO_WRAPPER_CALLBACKS = {
 _completion_notices_wired = False
 _YIELD_AFTER_SECONDS = 30.0
 _BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
+_BASH_STALL_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_STALL_TIMEOUT_S"
+_DEFAULT_BASH_STALL_TIMEOUT_S = 120.0
+_STALL_NOTICE_TAIL_LINES = 20
+_STALL_NOTICE_TAIL_CAP = 2000
+
+
+def _resolve_stall_timeout_seconds(stall_timeout_s: float | None = None) -> float | None:
+    """Resolve the output-inactivity stall threshold in seconds, or None when disabled."""
+    if stall_timeout_s is not None:
+        if isinstance(stall_timeout_s, bool) or not isinstance(stall_timeout_s, (int, float)):
+            raise TypeError("stall_timeout_s must be a number or None")
+        value = float(stall_timeout_s)
+        if not math.isfinite(value):
+            raise ValueError("stall_timeout_s must be finite")
+        return None if value <= 0 else value
+    raw = os.environ.get(_BASH_STALL_TIMEOUT_S_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            return _DEFAULT_BASH_STALL_TIMEOUT_S
+        if not math.isfinite(value):
+            return _DEFAULT_BASH_STALL_TIMEOUT_S
+        return None if value <= 0 else value
+    return _DEFAULT_BASH_STALL_TIMEOUT_S
+
+
+def _validate_snooze_minutes(minutes: float) -> float:
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+        raise TypeError("minutes must be a positive number")
+    value = float(minutes)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("minutes must be a positive finite number")
+    return value
+
+
+def _cap_stall_tail(text: str) -> str:
+    """Return at most the last 20 lines and 2,000 characters of command output."""
+    if not text:
+        return ""
+    lines = text.rstrip("\n").splitlines()[-_STALL_NOTICE_TAIL_LINES:]
+    tail = "\n".join(lines)
+    if len(tail) > _STALL_NOTICE_TAIL_CAP:
+        tail = tail[-_STALL_NOTICE_TAIL_CAP:]
+    return tail
 
 
 def _set_completion_notices_wired(wired: bool) -> None:
@@ -465,6 +511,18 @@ class BashSnapshot:
         if self.handle is not None:
             self.handle.kill(sig, grace=grace)
 
+    def snooze(self, minutes: float = 10.0, *, reason: str = "") -> dict[str, Any]:
+        """Suppress stall alerts on the underlying handle for `minutes`."""
+        if self.handle is None:
+            raise RuntimeError("cannot snooze a BashSnapshot without a live handle")
+        return self.handle.snooze(minutes, reason=reason)
+
+    def resolve_stall(self, *, note: str = "") -> dict[str, Any]:
+        """Mark the underlying handle's stall alert handled until output resumes or exit."""
+        if self.handle is None:
+            raise RuntimeError("cannot resolve stall on a BashSnapshot without a live handle")
+        return self.handle.resolve_stall(note=note)
+
     def __await__(self) -> Generator[Any, None, "BashResult | BashSnapshot"]:
         """Awaiting the snapshot awaits its handle: a later await of a
         degraded handle only waits — bounded by the yield window while the
@@ -551,7 +609,7 @@ class BashHandle:
     handle; later awaits only wait and cancelling them leaves it running.
     """
 
-    def __init__(self, command: str) -> None:
+    def __init__(self, command: str, *, stall_timeout_s: float | None = None) -> None:
         self.command = command
         self._activity_id = secrets.token_hex(16)
         completion_context = _current_cell_completion_context()
@@ -581,6 +639,7 @@ class BashHandle:
         self._kill_lock = threading.Lock()
         self._started = time.monotonic()
         self._started_at = datetime.now(timezone.utc).isoformat()
+        self._init_stall_state(stall_timeout_s)
         # POSIX: own process group so kill() signals the whole pipeline; Windows
         # contains the tree in a kill-on-close job object.
         self._status_read = -1
@@ -685,11 +744,310 @@ class BashHandle:
         threading.Thread(target=self._report, daemon=True).start()
         threading.Thread(target=self._watch, daemon=True).start()
         self._schedule_background_completion_notice()
+        self._schedule_stall_watcher()
 
     @property
     def pid(self) -> int:
         self._released = True
         return self._pid
+
+    def _init_stall_state(self, stall_timeout_s: float | None) -> None:
+        self._stall_lock = threading.Lock()
+        self._stall_timeout_s: float | None = _resolve_stall_timeout_seconds(stall_timeout_s)
+        self._last_output_at: float = self._started
+        self._stalled: bool = False
+        self._stall_detected_at: float | None = None
+        self._stall_alerted: bool = False
+        self._snoozed_until: float | None = None
+        self._snooze_reason: str = ""
+        self._stall_resolved: bool = False
+        self._stall_resolve_note: str = ""
+        self._stall_loop: asyncio.AbstractEventLoop | None = None
+        self._stall_wakeup: asyncio.Event | None = None
+        self._stall_watcher_task: asyncio.Task[None] | None = None
+
+    @property
+    def started_at(self) -> float:
+        """Monotonic start timestamp for this command."""
+        return self._started
+
+    @property
+    def last_output_at(self) -> float:
+        """Monotonic timestamp of the most recent stdout/stderr bytes (or start time)."""
+        with self._stall_lock:
+            return self._last_output_at
+
+    @property
+    def stall_timeout_s(self) -> float | None:
+        """Configured output-inactivity stall threshold in seconds, or None if disabled."""
+        return self._stall_timeout_s
+
+    @property
+    def stalled(self) -> bool:
+        """Whether this running command is currently flagged as output-stalled."""
+        if self._done.is_set() or self._reaped:
+            return False
+        with self._stall_lock:
+            return self._stalled
+
+    @property
+    def snoozed_until(self) -> float | None:
+        """Monotonic timestamp until which stall alerts are snoozed, or None."""
+        if self._done.is_set() or self._reaped:
+            return None
+        now = time.monotonic()
+        with self._stall_lock:
+            if self._snoozed_until is not None and self._snoozed_until > now:
+                return self._snoozed_until
+            return None
+
+    @property
+    def stall_resolved(self) -> bool:
+        """Whether the current stall stretch has been marked resolved."""
+        if self._done.is_set() or self._reaped:
+            return False
+        with self._stall_lock:
+            return self._stall_resolved
+
+    def snooze(self, minutes: float = 10.0, *, reason: str = "") -> dict[str, Any]:
+        """Clear any active stall alert and suppress re-alerting for `minutes`."""
+        valid_minutes = _validate_snooze_minutes(minutes)
+        if not isinstance(reason, str):
+            raise TypeError("reason must be a str")
+        clean_reason = reason.strip()[:240]
+        if self._done.is_set() or self._reaped:
+            return {
+                "pid": self._pid,
+                "activity_id": self._activity_id,
+                "command": _capped(self.command),
+                "running": False,
+                "snoozed": False,
+                "minutes": valid_minutes,
+                "snoozed_until": None,
+                "reason": clean_reason,
+            }
+        until = time.monotonic() + valid_minutes * 60.0
+        with self._stall_lock:
+            self._stalled = False
+            self._stall_alerted = False
+            self._stall_detected_at = None
+            self._stall_resolved = False
+            self._stall_resolve_note = ""
+            self._snoozed_until = until
+            self._snooze_reason = clean_reason
+        self._wake_stall_watcher()
+        return {
+            "pid": self._pid,
+            "activity_id": self._activity_id,
+            "command": _capped(self.command),
+            "running": True,
+            "snoozed": True,
+            "minutes": valid_minutes,
+            "snoozed_until": until,
+            "reason": clean_reason,
+        }
+
+    def resolve_stall(self, *, note: str = "") -> dict[str, Any]:
+        """Mark the current stall handled until new output arrives or the process exits."""
+        if not isinstance(note, str):
+            raise TypeError("note must be a str")
+        clean_note = note.strip()[:240]
+        running = not (self._done.is_set() or self._reaped)
+        with self._stall_lock:
+            was_stalled = self._stalled
+            self._stalled = False
+            self._stall_alerted = False
+            self._stall_detected_at = None
+            self._snoozed_until = None
+            self._snooze_reason = ""
+            if running:
+                self._stall_resolved = True
+                self._stall_resolve_note = clean_note
+            else:
+                self._stall_resolved = False
+                self._stall_resolve_note = ""
+        self._wake_stall_watcher()
+        return {
+            "pid": self._pid,
+            "activity_id": self._activity_id,
+            "command": _capped(self.command),
+            "running": running,
+            "resolved": True,
+            "was_stalled": was_stalled,
+            "note": clean_note,
+        }
+
+    def _wake_stall_watcher(self) -> None:
+        with self._stall_lock:
+            loop = self._stall_loop
+            wakeup = self._stall_wakeup
+        if loop is not None and wakeup is not None:
+            try:
+                loop.call_soon_threadsafe(wakeup.set)
+            except RuntimeError:
+                pass
+
+    def _note_output_activity(self) -> None:
+        """Record real stdout/stderr bytes and clear stall/resolved state if set."""
+        now = time.monotonic()
+        should_wake = False
+        with self._stall_lock:
+            if now > self._last_output_at:
+                self._last_output_at = now
+            if self._stalled or self._stall_alerted or self._stall_resolved:
+                self._stalled = False
+                self._stall_alerted = False
+                self._stall_detected_at = None
+                self._stall_resolved = False
+                self._stall_resolve_note = ""
+                should_wake = True
+        if should_wake:
+            self._wake_stall_watcher()
+
+    def _clear_stall_on_exit(self) -> None:
+        with self._stall_lock:
+            self._stalled = False
+            self._stall_alerted = False
+            self._stall_detected_at = None
+            self._snoozed_until = None
+            self._snooze_reason = ""
+            self._stall_resolved = False
+            self._stall_resolve_note = ""
+        self._wake_stall_watcher()
+
+    def _refresh_persistent_output_activity(self, now: float) -> None:
+        del now
+
+    def _schedule_stall_watcher(self) -> None:
+        if self._stall_timeout_s is None or self._done.is_set() or self._reaped:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._watch_stall())
+        task.add_done_callback(_consume_notice_task)
+        self._stall_watcher_task = task
+
+    async def _watch_stall(self) -> None:
+        timeout_s = self._stall_timeout_s
+        if timeout_s is None:
+            return
+        loop = asyncio.get_running_loop()
+        wakeup = asyncio.Event()
+        with self._stall_lock:
+            self._stall_loop = loop
+            self._stall_wakeup = wakeup
+        try:
+            while not self._done.is_set() and not self._reaped:
+                wakeup.clear()
+                now = time.monotonic()
+                self._refresh_persistent_output_activity(now)
+                with self._stall_lock:
+                    if self._done.is_set() or self._reaped:
+                        return
+                    if self._stall_alerted or self._stall_resolved:
+                        sleep_s: float | None = None
+                    else:
+                        deadline = self._last_output_at + timeout_s
+                        if self._snoozed_until is not None:
+                            if self._snoozed_until > now:
+                                deadline = max(deadline, self._snoozed_until)
+                            else:
+                                self._snoozed_until = None
+                                self._snooze_reason = ""
+                        sleep_s = deadline - now
+                if sleep_s is None:
+                    await wakeup.wait()
+                    continue
+                if sleep_s > 0:
+                    try:
+                        await asyncio.wait_for(wakeup.wait(), timeout=sleep_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                now = time.monotonic()
+                self._refresh_persistent_output_activity(now)
+                with self._stall_lock:
+                    if self._done.is_set() or self._reaped:
+                        return
+                    if self._stall_alerted or self._stall_resolved:
+                        continue
+                    if self._snoozed_until is not None:
+                        if self._snoozed_until > now:
+                            continue
+                        self._snoozed_until = None
+                        self._snooze_reason = ""
+                    if now - self._last_output_at < timeout_s:
+                        continue
+                    self._stalled = True
+                    self._stall_alerted = True
+                    self._stall_detected_at = now
+                    idle_s = max(0.0, now - self._last_output_at)
+                    duration_s = max(0.0, now - self._started)
+                await self._emit_stall_notice(idle_s=idle_s, duration_s=duration_s)
+        except asyncio.CancelledError:
+            return
+        finally:
+            with self._stall_lock:
+                self._stall_loop = None
+                self._stall_wakeup = None
+
+    async def _emit_stall_notice(self, *, idle_s: float, duration_s: float) -> None:
+        from . import repl
+
+        if not repl.is_active():
+            return
+        tail_snippet = _cap_stall_tail(self._buffer.text())
+        payload: dict[str, Any] = {
+            "type": "bash.stalled",
+            "pid": self._pid,
+            "command": _capped(self.command),
+            "idleSeconds": round(idle_s, 3),
+            "durationSeconds": round(duration_s, 3),
+            "outputTail": tail_snippet,
+            "activityId": self._activity_id,
+        }
+        try:
+            await repl.host_request(payload)
+        except (OSError, RuntimeError):
+            # Standalone runtimes or older hosts without bash.stalled stay usable.
+            return
+
+    def _stall_status_row(self, now: float) -> dict[str, Any]:
+        self._refresh_persistent_output_activity(now)
+        with self._stall_lock:
+            last_output_at = self._last_output_at
+            stalled = self._stalled
+            snoozed_until = (
+                self._snoozed_until
+                if self._snoozed_until is not None and self._snoozed_until > now
+                else None
+            )
+            snooze_reason = self._snooze_reason if snoozed_until is not None else ""
+            stall_resolved = self._stall_resolved
+            resolve_note = self._stall_resolve_note if stall_resolved else ""
+        row: dict[str, Any] = {
+            "pid": self._pid,
+            "activity_id": self._activity_id,
+            "command": _capped(self.command),
+            "started_at": self._started,
+            "last_output_at": last_output_at,
+            "duration_s": round(max(0.0, now - self._started), 3),
+            "idle_s": round(max(0.0, now - last_output_at), 3),
+            "stall_timeout_s": self._stall_timeout_s,
+            "stalled": stalled,
+            "snoozed": snoozed_until is not None,
+            "snoozed_until": snoozed_until,
+            "snooze_remaining_s": round(max(0.0, snoozed_until - now), 3) if snoozed_until is not None else None,
+            "snooze_reason": snooze_reason,
+            "stall_resolved": stall_resolved,
+            "resolve_note": resolve_note,
+            "persistent": isinstance(self, PersistentBashHandle),
+        }
+        if stalled:
+            row["tail"] = _cap_stall_tail(self._buffer.text())
+        return row
 
     @property
     def running(self) -> bool:
@@ -803,6 +1161,7 @@ class BashHandle:
             try:
                 while chunk := stdout.read1(_READ_CHUNK):
                     self._buffer.write(chunk)
+                    self._note_output_activity()
             except (OSError, ValueError):
                 pass
             stdout.close()
@@ -834,26 +1193,40 @@ class BashHandle:
     def _consume_output(self, chunk: bytes) -> None:
         marker = self._completion_marker
         assert marker is not None
+        got_user_bytes = False
         with self._completion_lock:
             if self._completion_terminal.is_set():
-                self._buffer.write(chunk)
-                return
-            data = self._completion_pending + chunk
-            marker_at = data.find(marker)
-            if marker_at >= 0:
-                self._buffer.write(data[:marker_at])
-                self._completion_pending = b""
-                self._completion_output = self._buffer.text()
-                self._completion_terminal.set()
-                self._buffer.write(data[marker_at + len(marker) :])
-                return
-            retained = 0
-            for size in range(min(len(data), len(marker) - 1), 0, -1):
-                if data.endswith(marker[:size]):
-                    retained = size
-                    break
-            self._buffer.write(data[:-retained] if retained else data)
-            self._completion_pending = data[-retained:] if retained else b""
+                if chunk:
+                    self._buffer.write(chunk)
+                    got_user_bytes = True
+            else:
+                data = self._completion_pending + chunk
+                marker_at = data.find(marker)
+                if marker_at >= 0:
+                    pre = data[:marker_at]
+                    post = data[marker_at + len(marker) :]
+                    if pre:
+                        self._buffer.write(pre)
+                        got_user_bytes = True
+                    self._completion_pending = b""
+                    self._completion_output = self._buffer.text()
+                    self._completion_terminal.set()
+                    if post:
+                        self._buffer.write(post)
+                        got_user_bytes = True
+                else:
+                    retained = 0
+                    for size in range(min(len(data), len(marker) - 1), 0, -1):
+                        if data.endswith(marker[:size]):
+                            retained = size
+                            break
+                    emitted = data[:-retained] if retained else data
+                    if emitted:
+                        self._buffer.write(emitted)
+                        got_user_bytes = True
+                    self._completion_pending = data[-retained:] if retained else b""
+        if got_user_bytes:
+            self._note_output_activity()
 
     def _abandon_completion(self) -> None:
         with self._completion_lock:
@@ -925,6 +1298,7 @@ class BashHandle:
             if not _IS_POSIX:
                 # Reaped: pid fallbacks are gone, so the handle may finally close.
                 cast("_winjob.JobProcess", self._proc).close()
+        self._clear_stall_on_exit()
         with self._callback_lock:
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
@@ -1050,6 +1424,7 @@ class BashHandle:
             self._done.set()
             callbacks = self._callbacks
             self._callbacks = []
+        self._clear_stall_on_exit()
         return callbacks
 
     def _finalize(
@@ -1512,6 +1887,8 @@ class PersistentBashHandle(BashHandle):
         home: str,
         proc: subprocess.Popen[bytes] | None,
         running: bool = True,
+        *,
+        stall_timeout_s: float | None = None,
     ) -> None:
         self.command = command
         self._activity_id = shell_id
@@ -1540,6 +1917,11 @@ class PersistentBashHandle(BashHandle):
         self._started = time.monotonic() - max(
             0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds()
         )
+        self._init_stall_state(stall_timeout_s)
+        try:
+            self._persistent_out_size = os.stat(cast("_OutputFile", self._buffer)._path).st_size
+        except OSError:
+            self._persistent_out_size = 0
         self._pid = pid
         self._start_id = start_id
         self._proc = proc  # type: ignore[assignment]
@@ -1548,6 +1930,20 @@ class PersistentBashHandle(BashHandle):
             _activity_handles[shell_id] = self
         threading.Thread(target=self._watch, args=(running,), daemon=True).start()
         self._schedule_background_completion_notice()
+        if running:
+            self._schedule_stall_watcher()
+
+    def _refresh_persistent_output_activity(self, now: float) -> None:
+        del now
+        if self._done.is_set() or self._reaped:
+            return
+        try:
+            size = os.stat(cast("_OutputFile", self._buffer)._path).st_size
+        except OSError:
+            return
+        if size > self._persistent_out_size:
+            self._persistent_out_size = size
+            self._note_output_activity()
 
     def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
         # Even a fresh Popen may have been reaped by the watcher before it
@@ -1682,6 +2078,8 @@ class PersistentBashHandle(BashHandle):
 def bash(
     command: str,
     persistent: bool = False,
+    *,
+    stall_timeout_s: float | None = None,
     **unknown: Any,
 ) -> BashHandle:
     """Start a shell command immediately; await the handle for the result.
@@ -1736,18 +2134,24 @@ def bash(
             "notice, so an await waits until the command finishes."
         )
         raise TypeError(
-            "bash() takes command, persistent — not "
+            "bash() takes command, persistent, stall_timeout_s — not "
             + ", ".join(f"{name!r}" for name in sorted(unknown))
             + ". There is no wait or timeout parameter: "
             + route
         )
     if not isinstance(command, str) or not command:
         raise TypeError("command must be a non-empty str")
+    # Validate stall_timeout_s up front so invalid arguments never spawn a child.
+    resolved_stall_timeout = _resolve_stall_timeout_seconds(stall_timeout_s)
+    # Pass 0.0 when explicitly disabled so BashHandle does not re-read the env default.
+    effective_stall_arg: float | None = (
+        0.0 if (stall_timeout_s is not None and resolved_stall_timeout is None) else resolved_stall_timeout
+    )
     if persistent:
-        handle: BashHandle = _spawn_persistent(command)
+        handle: BashHandle = _spawn_persistent(command, stall_timeout_s=effective_stall_arg)
     else:
         _install_shutdown_hook()
-        handle = BashHandle(command)
+        handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
     from . import repl
 
     repl.emit(
@@ -1952,7 +2356,9 @@ def _shell_identity(pid: int, start_id: str) -> bool | None:
     return None if current is None else current == start_id
 
 
-def _spawn_persistent(command: str) -> PersistentBashHandle:
+def _spawn_persistent(
+    command: str, *, stall_timeout_s: float | None = None
+) -> PersistentBashHandle:
     if not _IS_POSIX:
         raise RuntimeError("bash(persistent=True) is only supported on POSIX")
     session_id = os.environ.get("RLM_SESSION_ID")
@@ -1998,7 +2404,16 @@ def _spawn_persistent(command: str) -> PersistentBashHandle:
         gate.write(b"\n")
     finally:
         gate.close()
-    return PersistentBashHandle(command, shell_id, proc.pid, start_id, started_at, home, proc)
+    return PersistentBashHandle(
+        command,
+        shell_id,
+        proc.pid,
+        start_id,
+        started_at,
+        home,
+        proc,
+        stall_timeout_s=stall_timeout_s,
+    )
 
 
 def persistent_shells() -> list[BashHandle]:
@@ -2281,6 +2696,11 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
                 "status": "finished" if handle._reaped else "running",
                 "exitCode": handle._result.exit_code if handle._result else None,
                 "persistent": isinstance(handle, PersistentBashHandle),
+                **(
+                    {"stalled": True}
+                    if (not handle._reaped and getattr(handle, "_stalled", False))
+                    else {}
+                ),
             }
             for key, handle in handles
         ]
@@ -2310,3 +2730,91 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
         handle.kill()
         return {"activityId": activity_id, "killed": True}
     raise ValueError("Unknown kernel bash action")
+
+
+def _resolve_watchdog_handle(target: int | str | BashHandle | BashSnapshot) -> BashHandle:
+    if isinstance(target, BashHandle):
+        return target
+    if isinstance(target, BashSnapshot):
+        if target.handle is None:
+            raise KeyError("BashSnapshot has no live handle")
+        return target.handle
+    with _live_lock:
+        handles = list(_activity_handles.values())
+        live = list(_live_handles)
+    # Prefer currently running handles when resolving by pid (pids can be reused).
+    if isinstance(target, int) and not isinstance(target, bool):
+        for candidate in live:
+            if candidate._pid == target and not candidate._done.is_set() and not candidate._reaped:
+                return candidate
+        for candidate in reversed(handles):
+            if candidate._pid == target and not candidate._done.is_set() and not candidate._reaped:
+                return candidate
+        for candidate in reversed(handles):
+            if candidate._pid == target:
+                return candidate
+        raise KeyError(f"No tracked bash handle for pid {target}")
+    if isinstance(target, str):
+        key = target.strip()
+        if not key:
+            raise ValueError("target must be a non-empty activity id, pid, or BashHandle")
+        with _live_lock:
+            by_id = _activity_handles.get(key)
+        if by_id is not None:
+            return by_id
+        if key.isdigit():
+            return _resolve_watchdog_handle(int(key))
+        raise KeyError(f"No tracked bash handle for {key!r}")
+    raise TypeError("target must be a pid (int), activity id (str), BashHandle, or BashSnapshot")
+
+
+class _BashWatchdogNamespace:
+    """Overview and snooze/resolve controls for running bash handles."""
+
+    def status(self) -> dict[str, Any]:
+        """Return live bash handles and any currently stalled handles."""
+        now = time.monotonic()
+        with _live_lock:
+            seen: dict[str, BashHandle] = {}
+            for handle in _live_handles:
+                seen[handle._activity_id] = handle
+            for aid, handle in _activity_handles.items():
+                if not handle._done.is_set() and not handle._reaped:
+                    seen.setdefault(aid, handle)
+            live_handles = [
+                handle
+                for handle in seen.values()
+                if not handle._done.is_set() and not handle._reaped
+            ]
+        rows = [handle._stall_status_row(now) for handle in live_handles]
+        rows.sort(key=lambda row: row["idle_s"], reverse=True)
+        stalled = [row for row in rows if row["stalled"]]
+        return {
+            "default_timeout_s": _resolve_stall_timeout_seconds(None),
+            "running_count": len(rows),
+            "stalled_count": len(stalled),
+            "stalled": stalled,
+            "handles": rows,
+        }
+
+    def snooze(
+        self,
+        target: int | str | BashHandle | BashSnapshot,
+        minutes: float = 10.0,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Suppress stall alerts for a live bash handle (by pid, activity id, or handle)."""
+        return _resolve_watchdog_handle(target).snooze(minutes, reason=reason)
+
+    def resolve(
+        self,
+        target: int | str | BashHandle | BashSnapshot,
+        *,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Mark a live bash handle's stall alert handled until output resumes or exit."""
+        return _resolve_watchdog_handle(target).resolve_stall(note=note)
+
+
+bash_watchdog = _BashWatchdogNamespace()

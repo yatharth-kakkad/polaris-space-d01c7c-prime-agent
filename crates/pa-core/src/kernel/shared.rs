@@ -91,6 +91,9 @@ pub const INBOX_MESSAGE_DISPLAY_MIME: &str = "application/vnd.prime-agent.inbox-
 /// (`bash_notices`), and the provisioner keys the bounded-await bootstrap
 /// default on its presence.
 pub const BASH_COMPLETED_REQUEST_TYPE: &str = "bash.completed";
+/// The kernel host request that reports a background bash command whose
+/// stdout/stderr has been silent past its stall threshold (`bash-stalled`).
+pub const BASH_STALLED_REQUEST_TYPE: &str = "bash.stalled";
 
 /// The kernel host request that ends the turn from inside a cell
 /// (`rlm.end_turn()`). The host-request dispatch answers it by marking
