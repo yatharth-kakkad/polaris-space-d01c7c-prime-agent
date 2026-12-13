@@ -2,12 +2,12 @@
 //! and background output buffers.
 
 use super::{
-    append_truncated, lock, parse_attachment_display, parse_diff_display, parse_sent_agent_message,
-    Arc, Event, ExecBuffers, ExecuteStatus, Guarded, Inner, KernelBashCommands, KernelError,
-    StreamName, Value, AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME,
-    BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME, DIFF_DISPLAY_MIME,
-    INBOX_MESSAGE_DISPLAY_MIME, MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS,
-    TRANSCRIPT_READ_DISPLAY_MIME,
+    append_truncated, lock, parse_attachment_display, parse_diff_display,
+    parse_file_activity_display, parse_sent_agent_message, Arc, Event, ExecBuffers, ExecuteStatus,
+    Guarded, Inner, KernelBashCommands, KernelError, StreamName, Value, AGENT_MESSAGE_DISPLAY_MIME,
+    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME,
+    DIFF_DISPLAY_MIME, FILE_ACTIVITY_DISPLAY_MIME, INBOX_MESSAGE_DISPLAY_MIME,
+    MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS, TRANSCRIPT_READ_DISPLAY_MIME,
 };
 
 impl Inner {
@@ -45,6 +45,12 @@ impl Inner {
                         if settled {
                             self.notify_background_work_settled();
                         }
+                    }
+                    return;
+                }
+                if let Some(payload) = data.get(FILE_ACTIVITY_DISPLAY_MIME) {
+                    if let Some(activity) = parse_file_activity_display(payload) {
+                        self.notify_file_activity(activity);
                     }
                     return;
                 }
@@ -475,5 +481,37 @@ mod tests {
         assert!(manager
             .kernel_stderr()
             .contains("background work settled callback failed"));
+    }
+
+    #[test]
+    fn file_activity_display_fires_callback_and_ignores_empty_or_malformed() {
+        let manager = ReplKernelManager::new(KernelManagerOptions::default());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        manager.set_file_activity_callback(Arc::new(move |activity| {
+            sink.lock().unwrap().push(activity);
+        }));
+
+        let deliver = |payload: Value| {
+            let mut data = serde_json::Map::new();
+            data.insert(FILE_ACTIVITY_DISPLAY_MIME.to_string(), payload);
+            manager.inner.handle_event(Event::Display {
+                id: None,
+                data: Value::Object(data),
+            });
+        };
+
+        deliver(json!({ "paths": [], "cwds": [] }));
+        deliver(json!("malformed"));
+        assert_eq!(*seen.lock().unwrap(), Vec::new());
+
+        deliver(json!({
+            "paths": ["/repo/a.rs", "/repo/a.rs", "/repo/b.rs"],
+            "cwds": ["/repo"]
+        }));
+        let recorded = seen.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].paths, vec!["/repo/a.rs", "/repo/b.rs"]);
+        assert_eq!(recorded[0].cwds, vec!["/repo"]);
     }
 }

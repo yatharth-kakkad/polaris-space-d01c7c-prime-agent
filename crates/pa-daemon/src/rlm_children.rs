@@ -373,6 +373,29 @@ pub type DeleteNotifier = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) type ChildUpdateSink = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
 
+/// Structured subagent lifecycle events emitted for passive daemon broadcast subscribers.
+#[derive(Debug, Clone)]
+pub enum SubagentLifecycleEvent {
+    Spawned {
+        parent_active_session_id: String,
+        parent_session_id: Option<String>,
+        child_id: String,
+        child_active_session_id: String,
+        child_name: String,
+        model: String,
+        thinking: Option<String>,
+        cwd: String,
+    },
+    Collected {
+        parent_active_session_id: String,
+        parent_session_id: Option<String>,
+        results: Vec<RlmChildResult>,
+    },
+}
+
+/// Callback notified on subagent spawn admission and settled `rlm.collect` observations.
+pub type SubagentLifecycleSink = std::sync::Arc<dyn Fn(SubagentLifecycleEvent) + Send + Sync>;
+
 /// How a refinement child's run ended, as its parent applies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RefineChildOutcome {
@@ -455,6 +478,7 @@ struct SupervisorChildSessionsInner {
     /// `/context` children immediately, not wait for the next refresh.
     delete_notifier: std::sync::Mutex<Option<DeleteNotifier>>,
     child_update_sink: std::sync::Mutex<Option<ChildUpdateSink>>,
+    subagent_lifecycle_sink: std::sync::Mutex<Option<SubagentLifecycleSink>>,
     /// The parent session's semantic-edge recorder (wired once the session
     /// engine is built; the settle watcher records a returned child's last
     /// committed request into it). `None` until the build or for sessions
@@ -673,6 +697,7 @@ impl SupervisorChildSessions {
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
+                subagent_lifecycle_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
             }),
         }
@@ -717,6 +742,16 @@ impl SupervisorChildSessions {
         *self
             .inner
             .child_update_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Install a callback notified when `rlm.spawn` admits a child or `rlm.collect` observes
+    /// settled child results.
+    pub fn set_subagent_lifecycle_sink(&self, sink: SubagentLifecycleSink) {
+        *self
+            .inner
+            .subagent_lifecycle_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
@@ -1524,6 +1559,17 @@ impl SupervisorChildSessionsInner {
         }
         publish_child_outcome_once_with(&self.link, &self.worker_token, &self.outcome_epoch, record)
             .await
+    }
+
+    pub(crate) fn emit_subagent_lifecycle(&self, event: SubagentLifecycleEvent) {
+        let sink = self
+            .subagent_lifecycle_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink(event);
+        }
     }
 
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {

@@ -295,6 +295,53 @@ pub enum DaemonOutbound {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Broadcast whenever a session's durable plan is written, updated, or cleared.
+    PlanChanged {
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default)]
+        plan: Option<crate::plan::SessionPlan>,
+        revision: u64,
+        updated_by: crate::plan::PlanUpdatedBy,
+        updated_at: u64,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Coalesced file-write paths and bash command working directories observed in a session kernel.
+    SessionFileActivity {
+        active_session_id: String,
+        session_id: String,
+        paths: Vec<String>,
+        cwds: Vec<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Broadcast when `rlm.spawn` admits a child subagent.
+    SubagentSpawned {
+        parent_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_durable_session_id: Option<String>,
+        child_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_active_session_id: Option<String>,
+        child_name: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        cwd: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Broadcast when `rlm.collect` observes settled child results.
+    SubagentCollected {
+        parent_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_durable_session_id: Option<String>,
+        results: Vec<Value>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     RosterUpdate {
         changed: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]

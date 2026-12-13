@@ -21,14 +21,15 @@ use crate::kernel::orphan_journal;
 use crate::kernel::protocol::{parse_event, Event, Request, REPL_PROTOCOL_VERSION};
 use crate::kernel::shared::FACTORY_ACTIVITY_ACTIONS;
 use crate::kernel::shared::{
-    parse_attachment_display, parse_diff_display, parse_sent_agent_message, ExecuteOptions,
-    ExecuteResult, ExecuteStatus, HostRequestPayload, KernelAttachment, KernelBashCommands,
-    KernelDiffDisplay, KernelError, KernelManagerOptions, KernelSentAgentMessage,
-    KernelShutdownOptions, LateSentAgentMessageCallback, StreamCallback, StreamName,
-    AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME,
-    BASH_COMMAND_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
-    DIFF_DISPLAY_MIME, END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS,
-    FACTIVITY_WATCH_TIMEOUT_MS_CAP, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, INBOX_MESSAGE_DISPLAY_MIME,
+    parse_attachment_display, parse_diff_display, parse_file_activity_display,
+    parse_sent_agent_message, ExecuteOptions, ExecuteResult, ExecuteStatus, FileActivityCallback,
+    HostRequestPayload, KernelAttachment, KernelBashCommands, KernelDiffDisplay, KernelError,
+    KernelFileActivity, KernelManagerOptions, KernelSentAgentMessage, KernelShutdownOptions,
+    LateSentAgentMessageCallback, StreamCallback, StreamName, AGENT_MESSAGE_DISPLAY_MIME,
+    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME,
+    DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS, DIFF_DISPLAY_MIME,
+    END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS, FACTIVITY_WATCH_TIMEOUT_MS_CAP,
+    FILE_ACTIVITY_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, INBOX_MESSAGE_DISPLAY_MIME,
     KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
     KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
     KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS, KERNEL_STDERR_LOG_BUDGET_MARKER,
@@ -496,6 +497,7 @@ pub(crate) struct Inner {
     /// interrupt: the provisioner turns the flag into the next foreground
     /// result's kernel-restart note when it revives a replacement.
     retired_for_ignored_interrupt: AtomicBool,
+    file_activity_callback: Mutex<Option<FileActivityCallback>>,
 }
 
 struct StderrLog {
@@ -563,6 +565,24 @@ impl Inner {
             self.append_diagnostic(&format!(
                 "background work settled callback failed: {reason}"
             ));
+        }
+    }
+
+    /// Fire the embedding's file-activity callback; panics never break the kernel event loop.
+    pub(crate) fn notify_file_activity(&self, activity: KernelFileActivity) {
+        let callback = lock(&self.file_activity_callback).clone();
+        let Some(callback) = callback else {
+            return;
+        };
+        if let Err(panic) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(activity)))
+        {
+            let reason = panic
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            self.append_diagnostic(&format!("file activity callback failed: {reason}"));
         }
     }
 }
@@ -650,8 +670,14 @@ impl ReplKernelManager {
             stderr_log: Mutex::new(None),
             pending_detached_completions,
             retired_for_ignored_interrupt: AtomicBool::new(false),
+            file_activity_callback: Mutex::new(None),
         });
         Self { inner }
+    }
+
+    /// Install a callback that receives coalesced kernel file-write / cwd activity notifications.
+    pub fn set_file_activity_callback(&self, callback: FileActivityCallback) {
+        *lock(&self.inner.file_activity_callback) = Some(callback);
     }
 
     #[must_use]

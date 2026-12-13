@@ -528,7 +528,7 @@ impl Worker {
         let mut interrupted_compaction_persisted = interrupted_compaction_requested;
         // The core lock stays inside this block: everything after it may await,
         // and a std MutexGuard must never ride an await point.
-        let (summary, rlm_depth) = {
+        let (summary, rlm_depth, persisted_plan) = {
             let (mut core, inputs) = self.summary_inputs();
             core.cwd = cwd;
             core.steering = steering;
@@ -600,8 +600,21 @@ impl Worker {
             core.parent_active_session_id = parent_active_session_id;
             core.parent_session_id = parent_session_id;
             core.child_script.clone_from(&child_script);
-            (self.summary_locked(&core, inputs), rlm_depth)
+            let persisted_plan = core
+                .store
+                .as_ref()
+                .and_then(SessionFile::persisted_plan_state);
+            (
+                self.summary_locked(&core, inputs),
+                rlm_depth,
+                persisted_plan,
+            )
         };
+        {
+            let mut plan_driver = self.plan_driver.lock().await;
+            plan_driver.set_coordinator(rlm_depth == 0);
+            plan_driver.adopt_persisted(persisted_plan);
+        }
         // The engine's agent-level queues drain per the same modes the
         // worker lane delivers by.
         self.engine
@@ -702,6 +715,10 @@ impl Worker {
                         &events,
                         json!({ "type": "rlm_child_update", "child": child }),
                     );
+                }));
+                let lifecycle_events = self.events.clone();
+                children.set_subagent_lifecycle_sink(std::sync::Arc::new(move |event| {
+                    super::broadcast_subagent_lifecycle(&lifecycle_events, event);
                 }));
             }
         }
@@ -806,6 +823,9 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     // mixed-version daemon must not route a scoped abort to a worker
     // that would read it as the full abort.
     capabilities.push("background_cell_abort".to_string());
+    capabilities.push("native_plan".to_string());
+    capabilities.push("file_activity_events".to_string());
+    capabilities.push("subagent_lifecycle_events".to_string());
     capabilities
 }
 

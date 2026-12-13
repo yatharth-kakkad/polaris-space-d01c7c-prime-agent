@@ -920,10 +920,15 @@ impl Supervisor {
                             .fetch_add(1, Ordering::Relaxed);
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
-                    } else if outbound_type == "model_catalog_changed" {
-                        // A worker's background catalog refresh changed the served snapshot:
-                        // every client re-fetches (the pickers fold the fresh catalog
-                        // without flicker).
+                    } else if matches!(
+                        outbound_type.as_str(),
+                        "model_catalog_changed"
+                            | "plan_changed"
+                            | "session_file_activity"
+                            | "subagent_spawned"
+                            | "subagent_collected"
+                    ) {
+                        // Broadcast daemon-wide to all connected clients.
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
                     }

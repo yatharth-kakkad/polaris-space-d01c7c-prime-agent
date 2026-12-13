@@ -25,6 +25,7 @@ from .factory import (
     watch_factory,
 )
 from .board import board
+from .plan import plan
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 
 _NOT_CALLABLE_MESSAGE = "'rlm' is not callable; spawn a child with: handle = await rlm.spawn('sub-task', name='worker')"
@@ -1280,6 +1281,7 @@ __all__ = [
     "inbox_read",
     "list_subagents",
     "persistent_shells",
+    "plan",
     "progress_note",
     "rename",
     "rlm",

@@ -69,6 +69,9 @@ impl Worker {
             "get_state" => self.handle_get_state(payload),
             "get_messages" => self.handle_get_messages(payload),
             "get_session_messages" => self.handle_get_session_messages(payload).await,
+            "plan_get" => self.handle_plan_get().await,
+            "plan_update" => self.handle_plan_update(payload).await,
+            "plan_clear" => self.handle_plan_clear(payload).await,
             "get_session_header" => self.handle_get_session_header(),
             "get_session_stats" => self.handle_get_session_stats(),
             "get_model_catalog" => self.handle_get_model_catalog(),
@@ -210,6 +213,7 @@ impl Worker {
                     "goal": goal,
                 }));
             }
+            self.rehydrate_plan_from_store_and_broadcast().await;
         }
         response
     }
@@ -540,6 +544,110 @@ impl Worker {
                 "historyLeafId": history_leaf,
             })),
         )
+    }
+
+    async fn handle_plan_get(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("plan_get") {
+            return response;
+        }
+        let driver = self.plan_driver.lock().await;
+        let current = driver.current();
+        let revision = driver.revision();
+        response_success(
+            None,
+            "plan_get",
+            Some(pa_core::plan::plan_rpc_response(current.as_ref(), revision)),
+        )
+    }
+
+    async fn handle_plan_update(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("plan_update") {
+            return response;
+        }
+        let updated_by = payload
+            .get("updatedBy")
+            .and_then(Value::as_str)
+            .and_then(pa_types::plan::PlanUpdatedBy::parse)
+            .unwrap_or(pa_types::plan::PlanUpdatedBy::User);
+        let persisted = {
+            let mut driver = self.plan_driver.lock().await;
+            match driver.apply(payload, updated_by, None) {
+                Ok(persisted) => persisted,
+                Err(error) => {
+                    return response_failure(None, "plan_update", &error.to_string(), None);
+                }
+            }
+        };
+        super::persist_and_broadcast_plan_changed(&self.core, &self.events, &persisted);
+        response_success(
+            None,
+            "plan_update",
+            Some(pa_core::plan::plan_rpc_response(
+                persisted.plan.as_ref(),
+                persisted.revision,
+            )),
+        )
+    }
+
+    async fn handle_plan_clear(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("plan_clear") {
+            return response;
+        }
+        let updated_by = payload
+            .get("updatedBy")
+            .and_then(Value::as_str)
+            .and_then(pa_types::plan::PlanUpdatedBy::parse)
+            .unwrap_or(pa_types::plan::PlanUpdatedBy::User);
+        let persisted = {
+            let mut driver = self.plan_driver.lock().await;
+            match driver.clear(updated_by, None) {
+                Ok(persisted) => persisted,
+                Err(error) => {
+                    return response_failure(None, "plan_clear", &error.to_string(), None);
+                }
+            }
+        };
+        super::persist_and_broadcast_plan_changed(&self.core, &self.events, &persisted);
+        response_success(
+            None,
+            "plan_clear",
+            Some(pa_core::plan::plan_rpc_response(
+                persisted.plan.as_ref(),
+                persisted.revision,
+            )),
+        )
+    }
+
+    async fn rehydrate_plan_from_store_and_broadcast(&self) {
+        let persisted = {
+            let core = self.core.lock().unwrap();
+            core.store
+                .as_ref()
+                .and_then(SessionFile::persisted_plan_state)
+        };
+        let changed = {
+            let mut driver = self.plan_driver.lock().await;
+            let before = driver.current();
+            driver.adopt_persisted(persisted.clone());
+            let after = driver.current();
+            if before == after {
+                None
+            } else {
+                Some(pa_types::plan::PersistedPlanState {
+                    plan: after,
+                    revision: driver.revision(),
+                    updated_at: persisted.as_ref().map_or(0, |state| state.updated_at),
+                    updated_by: persisted
+                        .as_ref()
+                        .map_or(pa_types::plan::PlanUpdatedBy::Agent, |state| {
+                            state.updated_by
+                        }),
+                })
+            }
+        };
+        if let Some(state) = changed {
+            super::broadcast_plan_changed(&self.core, &self.events, &state);
+        }
     }
 
     /// `get_session_messages`: one slice of the session's display transcript, filtered by

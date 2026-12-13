@@ -190,6 +190,9 @@ pub(crate) async fn build_faux_engine_with(
             // provider path wires (the scripted e2es drive the wake).
             bash_notice_wake: Some(std::sync::Arc::clone(&bash_wake)),
             on_background_work_settled: Some(bash_wake),
+            on_file_activity: None,
+            plan_driver: None,
+            plan_mutation_hook: None,
             queued_goal_context_purge: None,
             queued_steering_probe: None,
             should_stop_after_turn: None,

@@ -80,6 +80,9 @@ pub const ATTACHMENT_DISPLAY_MIME: &str = "application/vnd.prime-agent.attachmen
 pub const AGENT_MESSAGE_DISPLAY_MIME: &str = "application/vnd.prime-agent.agent-message+json";
 /// Internal lifetime notices, consumed before user display rendering.
 pub const BASH_ACTIVITY_DISPLAY_MIME: &str = "application/vnd.prime-agent.bash-activity+json";
+/// Coalesced file-write paths and bash command cwds emitted by `rlm.file_guard`, consumed
+/// before user display rendering.
+pub const FILE_ACTIVITY_DISPLAY_MIME: &str = "application/vnd.prime-agent.file-activity+json";
 /// One `bash()` call's command text (capped) and non-blank line count.
 pub const BASH_COMMAND_DISPLAY_MIME: &str = "application/vnd.prime-agent.bash-command+json";
 /// One `rlm.session.messages` read: `{returned, first, total, roles}`.
@@ -134,6 +137,16 @@ pub type StreamCallback = Arc<dyn Fn(&str, StreamName) + Send + Sync>;
 /// Fires when the kernel's last live background `bash()` handle settles, so owed continuations can
 /// resume.
 pub type BackgroundWorkSettledCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Coalesced file-write paths and bash command cwds observed inside the kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelFileActivity {
+    pub paths: Vec<String>,
+    pub cwds: Vec<String>,
+}
+
+/// Callback receiving coalesced kernel file-write / cwd activity batches.
+pub type FileActivityCallback = Arc<dyn Fn(KernelFileActivity) + Send + Sync>;
 
 /// Callback receiving an agent message sent late by the kernel.
 pub type LateSentAgentMessageCallback = Arc<dyn Fn(KernelSentAgentMessage) + Send + Sync>;
@@ -543,6 +556,38 @@ pub fn parse_attachment_display(
 /// Marker for an attachment exceeding the size ceiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachmentOversized;
+
+/// Maximum distinct paths or cwds accepted per [`FILE_ACTIVITY_DISPLAY_MIME`] notification.
+pub const MAX_FILE_ACTIVITY_ITEMS: usize = 64;
+
+/// Parse a [`FILE_ACTIVITY_DISPLAY_MIME`] payload, tolerating malformed input and capping list sizes.
+#[must_use]
+pub fn parse_file_activity_display(payload: &Value) -> Option<KernelFileActivity> {
+    let obj = payload.as_object()?;
+    let extract = |key: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(items) = obj.get(key).and_then(Value::as_array) else {
+            return out;
+        };
+        for item in items {
+            if out.len() >= MAX_FILE_ACTIVITY_ITEMS {
+                break;
+            }
+            if let Some(text) = item.as_str().filter(|s| !s.is_empty()) {
+                if !out.iter().any(|existing| existing == text) {
+                    out.push(text.to_string());
+                }
+            }
+        }
+        out
+    };
+    let paths = extract("paths");
+    let cwds = extract("cwds");
+    if paths.is_empty() && cwds.is_empty() {
+        return None;
+    }
+    Some(KernelFileActivity { paths, cwds })
+}
 
 /// Parse an [`AGENT_MESSAGE_DISPLAY_MIME`] payload, tolerating malformed input.
 pub fn parse_sent_agent_message(payload: &Value) -> Option<KernelSentAgentMessage> {

@@ -144,6 +144,8 @@ pub struct IpythonKernelProvisionerOptions {
     /// Fires when the kernel's last live background `bash()` handle
     /// settles, so owed continuations can resume.
     pub on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
+    /// Receives coalesced kernel file-write / cwd activity batches.
+    pub on_file_activity: Option<crate::kernel::shared::FileActivityCallback>,
     /// Fires once per kernel start when installed Python skills failed to import into the kernel,
     /// so the session can tell the model before it wastes turns calling them.
     pub on_unavailable_skills: Option<UnavailableSkillsCallback>,
@@ -626,6 +628,9 @@ async fn start_kernel_impl(
         bootstrap_code: Some(bootstrap_code.clone()),
         stderr_log_path,
     });
+    if let Some(callback) = options.on_file_activity.clone() {
+        manager.set_file_activity_callback(callback);
+    }
 
     boot.emit("Starting Python kernel...").await;
     // Only the process spawn + ready handshake contends for OS resources under

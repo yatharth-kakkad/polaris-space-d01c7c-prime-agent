@@ -24,9 +24,15 @@ use super::host_requests::{
 /// continuation queued while the goal was completing.
 pub type QueuedGoalContextPurge = Arc<dyn Fn() + Send + Sync>;
 
+/// Invoked after a kernel `plan_write` / `plan_clear` mutates the session plan;
+/// the daemon worker installs the hook that persists the durable JSONL row and
+/// broadcasts `plan_changed`.
+pub type PlanMutationHook = Arc<dyn Fn(pa_types::plan::PersistedPlanState) + Send + Sync>;
+
 /// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
+    plan_driver: Arc<Mutex<crate::plan::PlanDriver>>,
     cron_store: Option<Arc<AgentCronJobStore>>,
     active_session_id: String,
     binding: SessionBinding,
@@ -36,6 +42,8 @@ pub struct SessionRuntime {
     /// Invoked after a kernel `rlm_heartbeat.*` mutation; `None` when
     /// the embedding owns no scheduler to re-arm.
     cron_mutation_hook: Option<RlmHeartbeatMutationHook>,
+    /// Invoked after a kernel `plan_write` / `plan_clear` mutation.
+    plan_mutation_hook: Option<PlanMutationHook>,
 }
 
 impl SessionRuntime {
@@ -50,14 +58,31 @@ impl SessionRuntime {
         active_session_id: String,
         binding: SessionBinding,
     ) -> Self {
+        let is_coordinator = session.get_header().and_then(|h| h.rlm_depth).unwrap_or(0) == 0;
         Self {
             goal_driver: Arc::new(Mutex::new(GoalDriver::load_persisted(session))),
+            plan_driver: Arc::new(Mutex::new(crate::plan::PlanDriver::load_persisted(
+                session,
+                is_coordinator,
+            ))),
             cron_store,
             active_session_id,
             binding,
             goal_complete_purge: None,
             cron_mutation_hook: None,
+            plan_mutation_hook: None,
         }
+    }
+
+    /// Replace the plan driver with a caller-owned shared handle (used by the
+    /// daemon worker so RPCs and kernel requests share one synchronized plan).
+    pub fn set_plan_driver(&mut self, driver: Arc<Mutex<crate::plan::PlanDriver>>) {
+        self.plan_driver = driver;
+    }
+
+    /// Set the plan mutation hook (persist durable row + broadcast `plan_changed`).
+    pub fn set_plan_mutation_hook(&mut self, hook: PlanMutationHook) {
+        self.plan_mutation_hook = Some(hook);
     }
 
     /// Set the post-completion purge seam (the daemon worker's queue purge).
@@ -74,6 +99,11 @@ impl SessionRuntime {
     #[must_use]
     pub fn goal_driver(&self) -> &Arc<Mutex<GoalDriver>> {
         &self.goal_driver
+    }
+
+    #[must_use]
+    pub fn plan_driver(&self) -> &Arc<Mutex<crate::plan::PlanDriver>> {
+        &self.plan_driver
     }
 
     /// The embedding's cron store; `None` when no scheduler is wired.
@@ -124,6 +154,45 @@ impl SessionRuntime {
                             purge();
                         }
                         host_ok(&response)
+                    })
+                }),
+            );
+        }
+        let plan_driver = self.plan_driver.clone();
+        let plan_session = goal_session;
+        let plan_mutation_hook = self.plan_mutation_hook.clone();
+        for request_type in [
+            "plan_get",
+            "plan_write",
+            "plan_clear",
+            "plan.get",
+            "plan.write",
+            "plan.clear",
+        ] {
+            let driver = plan_driver.clone();
+            let session = plan_session.clone();
+            let hook = plan_mutation_hook.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let driver = driver.clone();
+                    let session = session.clone();
+                    let hook = hook.clone();
+                    Box::pin(async move {
+                        let outcome = {
+                            let mut driver = driver.lock().await;
+                            let mut session = session.lock().await;
+                            crate::plan::handle_plan_host_request(
+                                request_type,
+                                &payload.data,
+                                &mut driver,
+                                &mut session,
+                            )?
+                        };
+                        if let (Some(mutation), Some(hook)) = (outcome.mutation, hook) {
+                            hook(mutation);
+                        }
+                        Ok(outcome.response)
                     })
                 }),
             );
