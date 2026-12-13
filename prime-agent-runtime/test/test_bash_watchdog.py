@@ -238,5 +238,25 @@ class BashStallWatchdogTest(unittest.IsolatedAsyncioTestCase):
             bash_watchdog.resolve(999_999_999)
 
 
+    async def test_unhandled_stall_re_alerts_bounded_times_until_resolved(self) -> None:
+        stalls: list[dict] = []
+
+        async def fake_host_request(payload: dict) -> dict:
+            if payload.get("type") == "bash.stalled":
+                stalls.append(payload)
+            return {"status": "ok", "result": {}}
+
+        with (
+            mock.patch.object(repl, "is_active", return_value=True),
+            mock.patch.object(repl, "host_request", side_effect=fake_host_request),
+        ):
+            handle = self._track(bash("sleep 5", stall_timeout_s=0.12))
+            await _wait_until(lambda: len(stalls) >= 2, timeout=2.0)
+            self.assertLessEqual(len(stalls), 3)
+            handle.resolve_stall(note="handled")
+            count_after_resolve = len(stalls)
+            await asyncio.sleep(0.35)
+            self.assertEqual(len(stalls), count_after_resolve)
+
 if __name__ == "__main__":
     unittest.main()

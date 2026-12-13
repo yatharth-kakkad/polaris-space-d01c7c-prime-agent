@@ -92,6 +92,7 @@ _YIELD_AFTER_SECONDS = 30.0
 _BASH_AWAIT_TIMEOUT_MS_ENV = "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS"
 _BASH_STALL_TIMEOUT_S_ENV = "PRIME_AGENT_BASH_STALL_TIMEOUT_S"
 _DEFAULT_BASH_STALL_TIMEOUT_S = 120.0
+_MAX_STALL_ALERTS = 3
 _STALL_NOTICE_TAIL_LINES = 20
 _STALL_NOTICE_TAIL_CAP = 2000
 
@@ -762,6 +763,8 @@ class BashHandle:
         self._stalled: bool = False
         self._stall_detected_at: float | None = None
         self._stall_alerted: bool = False
+        self._stall_alert_count: int = 0
+        self._stall_last_alert_at: float | None = None
         self._snoozed_until: float | None = None
         self._snooze_reason: str = ""
         self._stall_resolved: bool = False
@@ -834,6 +837,8 @@ class BashHandle:
         with self._stall_lock:
             self._stalled = False
             self._stall_alerted = False
+            self._stall_alert_count = 0
+            self._stall_last_alert_at = None
             self._stall_detected_at = None
             self._stall_resolved = False
             self._stall_resolve_note = ""
@@ -901,6 +906,8 @@ class BashHandle:
             if self._stalled or self._stall_alerted or self._stall_resolved:
                 self._stalled = False
                 self._stall_alerted = False
+                self._stall_alert_count = 0
+                self._stall_last_alert_at = None
                 self._stall_detected_at = None
                 self._stall_resolved = False
                 self._stall_resolve_note = ""
@@ -912,6 +919,8 @@ class BashHandle:
         with self._stall_lock:
             self._stalled = False
             self._stall_alerted = False
+            self._stall_alert_count = 0
+            self._stall_last_alert_at = None
             self._stall_detected_at = None
             self._snoozed_until = None
             self._snooze_reason = ""
@@ -942,6 +951,7 @@ class BashHandle:
         with self._stall_lock:
             self._stall_loop = loop
             self._stall_wakeup = wakeup
+        repeat_s = max(timeout_s * 3.0, 300.0) if timeout_s >= 5.0 else timeout_s * 2.0
         try:
             while not self._done.is_set() and not self._reaped:
                 wakeup.clear()
@@ -950,10 +960,13 @@ class BashHandle:
                 with self._stall_lock:
                     if self._done.is_set() or self._reaped:
                         return
-                    if self._stall_alerted or self._stall_resolved:
+                    if self._stall_resolved or self._stall_alert_count >= _MAX_STALL_ALERTS:
                         sleep_s: float | None = None
                     else:
-                        deadline = self._last_output_at + timeout_s
+                        if self._stall_alerted and self._stall_last_alert_at is not None:
+                            deadline = self._stall_last_alert_at + repeat_s
+                        else:
+                            deadline = self._last_output_at + timeout_s
                         if self._snoozed_until is not None:
                             if self._snoozed_until > now:
                                 deadline = max(deadline, self._snoozed_until)
@@ -975,18 +988,24 @@ class BashHandle:
                 with self._stall_lock:
                     if self._done.is_set() or self._reaped:
                         return
-                    if self._stall_alerted or self._stall_resolved:
+                    if self._stall_resolved or self._stall_alert_count >= _MAX_STALL_ALERTS:
                         continue
                     if self._snoozed_until is not None:
                         if self._snoozed_until > now:
                             continue
                         self._snoozed_until = None
                         self._snooze_reason = ""
-                    if now - self._last_output_at < timeout_s:
+                    if self._stall_alerted and self._stall_last_alert_at is not None:
+                        if now - self._stall_last_alert_at < repeat_s:
+                            continue
+                    elif now - self._last_output_at < timeout_s:
                         continue
                     self._stalled = True
                     self._stall_alerted = True
-                    self._stall_detected_at = now
+                    self._stall_alert_count += 1
+                    self._stall_last_alert_at = now
+                    if self._stall_detected_at is None:
+                        self._stall_detected_at = now
                     idle_s = max(0.0, now - self._last_output_at)
                     duration_s = max(0.0, now - self._started)
                 await self._emit_stall_notice(idle_s=idle_s, duration_s=duration_s)
