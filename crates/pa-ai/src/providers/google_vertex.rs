@@ -25,8 +25,8 @@ use crate::utils_inner::json_parse::parse_json_with_repair;
 use crate::utils_inner::sanitize_unicode::sanitize_surrogates;
 use crate::utils_inner::sse::SseDecoder;
 use crate::utils_inner::stream_failure::{
-    format_stream_failure_message, record_stream_failure, stream_failure_from_stop_reason,
-    ProviderError,
+    format_stream_failure_message, record_stream_failure, stream_error_frame,
+    stream_failure_from_stop_reason, ProviderError,
 };
 
 pub const VERTEX_API_VERSION: &str = "v1";
@@ -355,14 +355,13 @@ async fn run_stream(
 
     if response.status >= 400 {
         let body = response.read_all_text().await.unwrap_or_default();
-        // The genai `ApiError` carries no `.error` object for the TS classifier (its `code` is
-        // numeric): the class name is the provider error type and the classified form carries no
-        // detail.
+        // The diagnostic records the genai `ApiError` class name. The body stays on the error, so
+        // the classification reads Google's `status` (`RESOURCE_EXHAUSTED`), message and
+        // `RetryInfo` delay (the TS classifier saw none of them: its `code` is numeric).
         let mut error =
             ProviderError::from_http_status_body(response.status, &body, response.headers.clone());
         if let ProviderError::Http(http) = &mut error {
             http.sdk_name = Some("ApiError".to_string());
-            http.body = None;
             http.request_id = None;
         }
         return Err(error);
@@ -385,6 +384,9 @@ async fn run_stream(
             let parsed = parse_json_with_repair(&sse.data).map_err(|error| {
                 ProviderError::Message(format!("Could not parse Vertex SSE chunk: {error}"))
             })?;
+            if let Some(failure) = stream_error_frame(&parsed, &sse.data) {
+                return Err(ProviderError::StreamFailure(failure));
+            }
             state
                 .handle_chunk(&parsed, model, output, writer)
                 .map_err(ProviderError::Message)?;
@@ -397,6 +399,9 @@ async fn run_stream(
         let parsed = parse_json_with_repair(&sse.data).map_err(|error| {
             ProviderError::Message(format!("Could not parse Vertex SSE chunk: {error}"))
         })?;
+        if let Some(failure) = stream_error_frame(&parsed, &sse.data) {
+            return Err(ProviderError::StreamFailure(failure));
+        }
         state
             .handle_chunk(&parsed, model, output, writer)
             .map_err(ProviderError::Message)?;

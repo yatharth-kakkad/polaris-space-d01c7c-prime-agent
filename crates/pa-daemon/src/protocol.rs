@@ -351,6 +351,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "prompt_admission_cancellation",
                 "owned_prompt_cancellation",
                 "queue_message_mutation",
+                "worker_recovery_review",
                 "authoritative_child_roster",
                 "owned_session_recovery_context",
                 "rlm_quiescence_barrier",
@@ -1171,6 +1172,7 @@ mod tests {
             }
         }
         assert!(default_server_capabilities().contains(&"factory_activity".to_string()));
+        assert!(default_server_capabilities().contains(&"worker_recovery_review".to_string()));
     }
 
     #[test]

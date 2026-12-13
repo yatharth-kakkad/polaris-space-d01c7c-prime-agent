@@ -422,9 +422,14 @@ pub fn map_codex_event(event: Value) -> Result<MappedCodexEvent, CodexStreamErro
 
     if event_type == "response.failed" {
         let response = event.get("response");
+        // The code, else the type, classifies the failure (a type-only quota error is not retried).
         let code = response
-            .and_then(|response| response.pointer("/error/code"))
-            .and_then(Value::as_str)
+            .and_then(|response| {
+                response
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .or_else(|| response.pointer("/error/type").and_then(Value::as_str))
+            })
             .map(str::to_string);
         let message = response
             .and_then(|response| response.pointer("/error/message"))

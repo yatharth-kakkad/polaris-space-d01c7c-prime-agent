@@ -30,9 +30,9 @@ use crate::utils_inner::json_parse::{
 };
 use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
-    classify_stream_failure, format_stream_failure_message, record_stream_failure,
-    stream_failure_from_stop_reason, stream_failure_message, truncate_raw_payload, ProviderError,
-    StreamFailureError, StreamFailureInfo, StreamFailureKind,
+    format_stream_failure_message, record_stream_failure, stream_failure_from_stop_reason,
+    truncate_raw_payload, ProviderError, ProviderErrorObject, StreamFailureError,
+    StreamFailureInfo, StreamFailureKind,
 };
 
 const ANTHROPIC_MESSAGE_EVENTS: [&str; 6] = [
@@ -44,41 +44,25 @@ const ANTHROPIC_MESSAGE_EVENTS: [&str; 6] = [
     "content_block_stop",
 ];
 
-/// Turn an in-stream `error` SSE event into a classified failure.
+/// Turn an in-stream `error` SSE event (`{"type":"error","error":{"type","message"}}`) into a
+/// classified failure through the shared error-object reader.
 fn anthropic_sse_error(data: &str, request_id: Option<&str>) -> StreamFailureError {
-    let mut error_type: Option<String> = None;
-    let mut detail: Option<String> = None;
-    let mut request_id = request_id.map(std::string::ToString::to_string);
+    let request_id = request_id.map(std::string::ToString::to_string);
     match parse_json_with_repair(data) {
         Ok(parsed) => {
-            if let Some(error) = parsed.get("error") {
-                error_type = error
-                    .get("type")
-                    .and_then(|value| value.as_str())
-                    .map(std::string::ToString::to_string);
-                detail = error
-                    .get("message")
-                    .and_then(|value| value.as_str())
-                    .map(std::string::ToString::to_string);
-            }
-            if let Some(id) = parsed.get("request_id").and_then(|value| value.as_str()) {
-                request_id = Some(id.to_string());
-            }
+            let request_id = parsed
+                .get("request_id")
+                .and_then(|value| value.as_str())
+                .map(std::string::ToString::to_string)
+                .or(request_id);
+            ProviderErrorObject::parse(&parsed).into_failure(data, request_id)
         }
-        Err(_) => {
-            detail = Some(data.to_string());
+        Err(_) => ProviderErrorObject {
+            message: Some(data.to_string()),
+            ..ProviderErrorObject::default()
         }
+        .into_failure(data, request_id),
     }
-    let info = StreamFailureInfo {
-        kind: classify_stream_failure(error_type.as_deref(), None),
-        provider_error_type: error_type,
-        status: None,
-        request_id,
-        retry_after_ms: None,
-        raw: Some(truncate_raw_payload(data)),
-    };
-    let message = stream_failure_message(&info, detail.as_deref());
-    StreamFailureError { message, info }
 }
 
 /// Marker error for an unhandled Anthropic stop reason.
@@ -720,7 +704,12 @@ fn handle_sse<E>(
 where
     E: FnMut(Value) -> Result<(), String>,
 {
-    if sse.event.as_deref() == Some("error") {
+    // An error frame without its `event: error` line (some Anthropic-compatible proxies) is still
+    // an error, not an ignored event.
+    let untagged_error = sse.event.is_none()
+        && serde_json::from_str::<Value>(&sse.data)
+            .is_ok_and(|data| data.get("type").and_then(Value::as_str) == Some("error"));
+    if sse.event.as_deref() == Some("error") || untagged_error {
         return Err(ProviderError::StreamFailure(anthropic_sse_error(
             &sse.data, request_id,
         )));

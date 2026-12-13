@@ -20,8 +20,8 @@ use crate::types::{
 };
 use crate::utils_inner::json_parse::{parse_streaming_json, StreamingJsonAccumulator};
 use crate::utils_inner::stream_failure::{
-    classify_stream_failure, ProviderError, StreamFailureError, StreamFailureInfo,
-    StreamFailureKind,
+    classify_stream_failure, ProviderError, ProviderErrorObject, StreamFailureError,
+    StreamFailureInfo, StreamFailureKind,
 };
 
 /// Streaming slot state for one output item.
@@ -798,42 +798,37 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 // A failed response can still bill tokens; keep its reported usage on the
                 // error message before the stream error discards the turn (#4501).
                 self.record_failed_response_usage(event);
-                let error = response.get("error");
-                let details = response.get("incomplete_details");
-                let provider_error_type = error
-                    .and_then(|error| error.get("code"))
-                    .and_then(|value| value.as_str())
-                    .or_else(|| {
-                        details
-                            .and_then(|details| details.get("reason"))
-                            .and_then(|value| value.as_str())
-                    });
-                let msg = if let Some(error) = error {
-                    format!(
+                if response.get("error").is_some_and(Value::is_object) {
+                    let error = ProviderErrorObject::parse(&response);
+                    let kind = error.kind(None);
+                    let code = error.code.or(error.error_type);
+                    let msg = format!(
                         "{}: {}",
-                        error
-                            .get("code")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("unknown"),
-                        error
-                            .get("message")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or("no message")
-                    )
-                } else if let Some(reason) = details
+                        code.as_deref().unwrap_or("unknown"),
+                        error.message.as_deref().unwrap_or("no message")
+                    );
+                    return Err(ProviderError::StreamFailure(StreamFailureError {
+                        message: msg,
+                        info: StreamFailureInfo {
+                            kind,
+                            provider_error_type: code,
+                            status: error.status,
+                            ..StreamFailureInfo::unknown()
+                        },
+                    }));
+                }
+                let reason = response
+                    .get("incomplete_details")
                     .and_then(|details| details.get("reason"))
-                    .and_then(|value| value.as_str())
-                {
-                    format!("incomplete: {reason}")
-                } else {
-                    "Unknown error (no error details in response)".to_string()
-                };
+                    .and_then(|value| value.as_str());
                 return Err(ProviderError::StreamFailure(StreamFailureError {
-                    message: msg,
+                    message: reason.map_or_else(
+                        || "Unknown error (no error details in response)".to_string(),
+                        |reason| format!("incomplete: {reason}"),
+                    ),
                     info: StreamFailureInfo {
-                        kind: classify_stream_failure(provider_error_type, None),
-                        provider_error_type: provider_error_type
-                            .map(std::string::ToString::to_string),
+                        kind: classify_stream_failure(reason, None),
+                        provider_error_type: reason.map(std::string::ToString::to_string),
                         ..StreamFailureInfo::unknown()
                     },
                 }));
@@ -1063,18 +1058,19 @@ fn responses_error_stream_failure(event: &Value) -> StreamFailureError {
         let _ = write!(message, " ({})", extras.join(", "));
     }
     // A numeric code is a gateway echoing an HTTP status: feed it to the status arms so
-    // rate-limit and server failures classify. The code classifies first and a nested error
-    // type is the fallback, so a gateway `type` is not ignored whenever a code is present.
+    // rate-limit and server failures classify. Classify code and error type together so a
+    // higher-priority non-retryable verdict (such as `insufficient_quota` or
+    // `credit_balance_exhausted`) wins even beside a 429 or generic `server_error`.
     let status = details
         .code
         .as_deref()
         .and_then(|code| code.parse::<u16>().ok());
-    let kind = match classify_stream_failure(details.code.as_deref(), status) {
-        StreamFailureKind::Unknown => {
-            classify_stream_failure(details.error_type.as_deref(), status)
-        }
-        kind => kind,
-    };
+    let key = [details.code.as_deref(), details.error_type.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let kind = classify_stream_failure(Some(key.as_str()).filter(|key| !key.is_empty()), status);
     StreamFailureError {
         message,
         info: StreamFailureInfo {
@@ -1176,6 +1172,39 @@ mod tests {
             failure.info.provider_error_type.as_deref(),
             Some("insufficient_quota")
         );
+        assert_eq!(failure.info.kind, StreamFailureKind::PaymentRequired);
+    }
+
+    #[test]
+    fn quota_failures_are_payment_failures_on_both_error_and_response_failed_events() {
+        let no_credits = "You have no credits remaining. Add credits to continue.";
+        let error = json!({
+            "message": no_credits,
+            "type": "insufficient_quota",
+            "code": "credit_balance_exhausted"
+        });
+        for event in [
+            json!({"type": "error", "error": error}),
+            json!({"type": "response.failed", "response": {"status": "failed", "error": error}}),
+            // A numeric 429 code beside insufficient_quota still classifies as payment_required.
+            json!({"type": "error", "error": {
+                "message": no_credits, "type": "insufficient_quota", "code": 429
+            }}),
+            // A type-only or unrecognized-code quota failure still classifies as payment_required.
+            json!({"type": "error", "error": {
+                "message": no_credits, "type": "insufficient_quota", "code": "some_new_code"
+            }}),
+            json!({"type": "response.failed", "response": {"status": "failed", "error": {
+                "message": no_credits, "type": "insufficient_quota", "code": "some_new_code"
+            }}}),
+        ] {
+            let failure = error_event_stream_failure(&event);
+            assert_eq!(failure.info.kind, StreamFailureKind::PaymentRequired);
+            assert_eq!(
+                serde_json::to_value(failure.info.kind).unwrap(),
+                json!("payment_required")
+            );
+        }
     }
 
     #[test]

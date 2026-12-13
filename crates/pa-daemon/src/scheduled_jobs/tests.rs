@@ -951,3 +951,42 @@ async fn corrupt_cron_store_surfaces_errors_on_worker_arms_without_clobbering() 
         "corrupt scheduled-jobs.json must stay untouched across all worker arms"
     );
 }
+
+#[tokio::test]
+async fn recovery_review_defers_cron_and_both_heartbeat_lanes_without_clearing_the_queue() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-review-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = write_active_session(&dir);
+    let mut state = crate::worker::SessionCore::test_core(None, "/w".to_string());
+    state.recovery_review_required = true;
+    state.queued_input_suspended = true;
+    let core = Arc::new(std::sync::Mutex::new(state));
+    let hooks = QueueHooks {
+        core: Arc::clone(&core),
+        work_notify: Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        user_bash: Arc::new(crate::user_bash::UserBash::new()),
+        store: Arc::new(AgentCronJobStore::for_session_artifacts()),
+        recovery: Arc::new(std::sync::Mutex::new(None)),
+        events: Arc::new(crate::worker::EventPump::new()),
+        inbox_seam: std::sync::Mutex::new(None),
+    };
+    for mode in [DeliveryMode::Steer, DeliveryMode::FollowUp] {
+        let heartbeat = heartbeat_job("review-hb", "must wait", mode, &session);
+        let cron = AgentCronJob {
+            source: Some("cron".to_string()),
+            ..heartbeat.clone()
+        };
+        for job in [heartbeat, cron] {
+            assert_eq!(
+                AgentCronSchedulerHooks::run_job(&hooks, &job)
+                    .await
+                    .unwrap(),
+                Some("skipped")
+            );
+        }
+    }
+    let state = core.lock().unwrap();
+    assert!(state.recovery_review_required && state.queued_input_suspended);
+    assert!(state.steering.is_empty() && state.follow_up.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

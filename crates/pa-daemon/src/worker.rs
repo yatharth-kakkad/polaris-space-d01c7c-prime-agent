@@ -348,6 +348,7 @@ impl Worker {
             retry_abort_requested: false,
             queued_input_suspended: false,
             abort_suspended_queue: false,
+            recovery_review_required: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
@@ -606,7 +607,8 @@ impl Worker {
                 let probe_core = Arc::clone(&core);
                 let probe: crate::engine::SessionInputProbe = Arc::new(move || {
                     let core = probe_core.lock().unwrap();
-                    core.queued_input_suspended
+                    core.recovery_review_required
+                        || core.queued_input_suspended
                         || !core.steering.is_empty()
                         || !core.follow_up.is_empty()
                 });

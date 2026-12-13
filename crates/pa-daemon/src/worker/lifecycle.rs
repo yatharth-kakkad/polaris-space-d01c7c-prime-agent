@@ -412,26 +412,43 @@ impl Worker {
 
     /// `resume_queue`: the queue's queued work resumes (the turn runner
     /// drains the lanes when idle); the failure string is TS-verbatim for the empty queue.
-    pub(crate) fn handle_resume_queue(&self) -> DaemonResponse {
+    pub(crate) fn handle_resume_queue(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("resume_queue") {
             return response;
         }
-        let (queued_at_transition, was_suspended) = {
+        let (queued_at_transition, was_suspended, reviewed_recovery) = {
             let mut recovery = self.recovery.lock().unwrap();
             let mut core = self.core.lock().unwrap();
+            let review = core.recovery_review_required;
+            if !self.recovery_review_matches(&core, payload) {
+                return response_failure(
+                    None,
+                    "resume_queue",
+                    "Recovery review is missing or stale; inspect get_queue before resuming.",
+                    None,
+                );
+            }
+            if review && recovery.is_none() {
+                return response_failure(
+                    None,
+                    "resume_queue",
+                    "Recovery journal unavailable",
+                    None,
+                );
+            }
             let has_queued_work = !core.steering.is_empty() || !core.follow_up.is_empty();
             // Persist only the idle parked transition. Active turns have already
             // picked their inputs out of these lanes; rewriting that snapshot
             // could erase their original recovery evidence. An idle compaction
             // picks nothing, so it checkpoints like any idle resume.
-            let checkpoint_idle_resume = core.queued_input_suspended && !core.busy;
+            let checkpoint_idle_resume = review || (core.queued_input_suspended && !core.busy);
             if let (true, Some(journal)) = (checkpoint_idle_resume, recovery.as_mut()) {
                 let lanes = crate::worker::queue_lanes(&core);
                 let store = core.store.as_ref();
                 let session_file = store.map(|store| store.path.to_string_lossy().to_string());
                 // Keep pickup and cancellation blocked until this transition
                 // is durable; failure leaves the live suspension unchanged.
-                if let Err(error) = journal.record_queue_checkpoint(
+                if let Err(error) = journal.record_queue_checkpoint_review(
                     &core.active_session_id,
                     store.map_or("", crate::session_store::SessionFile::session_id),
                     session_file.as_deref(),
@@ -440,6 +457,7 @@ impl Worker {
                     &lanes.steering,
                     &lanes.follow_up,
                     /*suspended*/ false,
+                    /*recovery_review_required*/ false,
                 ) {
                     eprintln!("pa-daemon: queue resume checkpoint failed: {error:#}");
                     return response_failure(
@@ -455,12 +473,13 @@ impl Worker {
             let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
             core.abort_suspended_queue = false;
+            core.recovery_review_required = false;
             if !core.busy {
                 core.abort_requested = false;
             }
-            (has_queued_work, was_suspended)
+            (has_queued_work, was_suspended, review)
         };
-        if was_suspended {
+        if was_suspended || reviewed_recovery {
             let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         }
         // Only effects run after unlock; a concurrent later abort must not have
@@ -470,7 +489,7 @@ impl Worker {
             let core = self.core.lock().unwrap();
             !core.steering.is_empty() || !core.follow_up.is_empty()
         };
-        if !has_queued_work {
+        if !has_queued_work && !reviewed_recovery {
             return response_failure(None, "resume_queue", "No queued work to resume", None);
         }
         response_success(None, "resume_queue", None)
@@ -481,6 +500,9 @@ impl Worker {
     pub(crate) fn resume_queued_input(&self) {
         let cleared = {
             let mut core = self.core.lock().unwrap();
+            if core.recovery_review_required {
+                return;
+            }
             let was = core.queued_input_suspended;
             if was {
                 core.queued_input_suspended = false;

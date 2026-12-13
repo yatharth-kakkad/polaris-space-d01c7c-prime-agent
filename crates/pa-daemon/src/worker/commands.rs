@@ -13,6 +13,33 @@ use crate::session_store::SessionMessagesQuery;
 
 impl Worker {
     pub(crate) async fn dispatch(&self, command_type: &str, payload: &Value) -> DaemonResponse {
+        // A recovered worker's old queue may already have reached the model or tools.
+        // New execution, implicit resume and session replacement cannot acknowledge
+        // that uncertainty. Read/edit/clear the queue, then explicitly resume_queue.
+        if matches!(
+            command_type,
+            "prompt"
+                | "prompt_and_wait"
+                | "steer"
+                | "follow_up"
+                | "abort_and_send_queued"
+                | "start_side_question"
+                | "compact"
+                | "refine"
+                | "new_session"
+                | "switch_session"
+                | "import_jsonl"
+                | "navigate_tree"
+                | "fork"
+        ) && self.core.lock().unwrap().recovery_review_required
+        {
+            return response_failure(
+                None,
+                command_type,
+                "Worker recovery requires queue review; use resume_queue explicitly.",
+                None,
+            );
+        }
         // Only operations that inspect or change historical branches need hydration.
         // Cancellation is deliberately excluded: it must reach the live turn immediately.
         let history_page = command_type == "get_messages"
@@ -123,7 +150,7 @@ impl Worker {
             "export_html" => self.exports.export_html(payload).await,
             "export_jsonl" => self.exports.export_jsonl(payload),
             "mutate_queued_message" => self.handle_mutate_queued_message(payload),
-            "resume_queue" => self.handle_resume_queue(),
+            "resume_queue" => self.handle_resume_queue(payload),
             "factory_activity" => self.handle_factory_activity(payload).await,
             "execute_bash" => self.handle_execute_bash(payload),
             "execute_bash_and_wait" => self.handle_execute_bash_and_wait(payload).await,
@@ -425,12 +452,17 @@ impl Worker {
         let outstanding = (payload.get("taskObservation").and_then(Value::as_str)
             == Some("factory"))
         .then(|| self.outstanding_background_jobs_locked(&core));
+        let recovery_review_required = core.recovery_review_required;
         drop(core);
         let mut data = serde_json::to_value(&summary).unwrap_or(Value::Null);
         // The owed background completions ride every state read: a child
         // with a detached cell (or a queued completion) is not idle, and the
         // parent's busy check reads the count.
         if let Some(object) = data.as_object_mut() {
+            object.insert(
+                "recoveryReviewRequired".to_string(),
+                json!(recovery_review_required),
+            );
             object.insert(
                 "pendingBackgroundCompletions".to_string(),
                 json!(self.pending_background_completions()),
@@ -625,14 +657,16 @@ impl Worker {
         let core = self.core.lock().unwrap();
         // The labeled preview when the delivery carries one, else the
         // message text.
-        response_success(
-            None,
-            "get_queue",
-            Some(json!({
-                "steering": core.steering.iter().map(|item| item.preview.clone().unwrap_or_else(|| item.message.clone())).collect::<Vec<_>>(),
-                "followUp": core.follow_up.iter().map(|item| item.preview.clone().unwrap_or_else(|| item.message.clone())).collect::<Vec<_>>(),
-            })),
-        )
+        let mut data = json!({
+            "steering": core.steering.iter().map(|item| item.preview.clone().unwrap_or_else(|| item.message.clone())).collect::<Vec<_>>(),
+            "followUp": core.follow_up.iter().map(|item| item.preview.clone().unwrap_or_else(|| item.message.clone())).collect::<Vec<_>>(),
+        });
+        data["recoveryReviewRequired"] = json!(core.recovery_review_required);
+        data["workerInstanceId"] = json!(self.config.worker_instance_id);
+        if core.recovery_review_required {
+            data["recoveryReviewToken"] = json!(self.recovery_review_token(&core));
+        }
+        response_success(None, "get_queue", Some(data))
     }
 
     fn handle_clear_queue(&self) -> DaemonResponse {

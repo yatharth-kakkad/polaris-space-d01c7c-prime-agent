@@ -106,6 +106,8 @@ pub(crate) struct SessionCore {
     /// a queued-message mutation, a cron/heartbeat fire, a compact with an active goal.
     pub(crate) queued_input_suspended: bool,
     pub(crate) abort_suspended_queue: bool,
+    /// Only explicit `resume_queue` clears an uncertain worker recovery.
+    pub(crate) recovery_review_required: bool,
     /// Restored next-turn rows (TS `_pendingNextTurnMessages`,
     /// `restore_next_turn`): delivered as prefix rows with the next turn.
     pub(crate) pending_next_turn: Vec<Value>,
@@ -144,7 +146,10 @@ impl SessionCore {
         &self,
         input_pauses: &crate::session_input_pause::InputPauseTable,
     ) -> bool {
-        input_pauses.paused() || self.queued_input_suspended || self.compacting
+        input_pauses.paused()
+            || self.queued_input_suspended
+            || self.recovery_review_required
+            || self.compacting
     }
 
     /// The instant the turn runner waits for instead of taking queued work:
@@ -217,6 +222,7 @@ impl SessionCore {
             retry_abort_requested: false,
             queued_input_suspended: false,
             abort_suspended_queue: false,
+            recovery_review_required: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,

@@ -535,6 +535,14 @@ pub fn classify_stream_failure(
     if status == Some(402) {
         return StreamFailureKind::PaymentRequired;
     }
+    // An exhausted quota or balance is a payment failure even as a 429 (OpenAI's
+    // `insufficient_quota`) or mid-stream (`credit_balance_exhausted`): it never succeeds on retry.
+    let payment =
+        regex::Regex::new(r"insufficient_(quota|credits|balance|funds)|credit_balance|billing")
+            .expect("static regex");
+    if payment.is_match(&type_lower) {
+        return StreamFailureKind::PaymentRequired;
+    }
     if type_lower == "refusal" {
         return StreamFailureKind::Refusal;
     }
@@ -548,17 +556,22 @@ pub fn classify_stream_failure(
     if type_lower.contains("overloaded") || status == Some(529) {
         return StreamFailureKind::Overloaded;
     }
-    // usage_not_included is Codex's plan-entitlement rejection, not bad credentials.
-    let rate_limit = regex::Regex::new(r"rate_limit|usage_limit|usage_not_included|throttl")
-        .expect("static regex");
+    // usage_not_included is Codex's plan-entitlement rejection, not bad credentials. Google's
+    // RESOURCE_EXHAUSTED and AWS's ThrottlingException/ServiceQuotaExceededException are rate or
+    // quota windows that reset (an exhausted balance matched the payment pattern above).
+    let rate_limit = regex::Regex::new(
+        r"rate_limit|usage_limit|usage_not_included|throttl|resource_exhausted|quota|too_many_requests",
+    )
+    .expect("static regex");
     if rate_limit.is_match(&type_lower) || status == Some(429) {
         return StreamFailureKind::RateLimit;
     }
     // Permission/403 shapes are entitlement or policy denials, not bad credentials: never auth-stale.
-    if type_lower.contains("authentication")
-        || type_lower.contains("unauthorized")
-        || status == Some(401)
-    {
+    let auth = regex::Regex::new(
+        r"authenticat|unauthorized|unrecognizedclient|expired_?token|invalid_api_key|api_key_invalid",
+    )
+    .expect("static regex");
+    if auth.is_match(&type_lower) || status == Some(401) {
         return StreamFailureKind::Auth;
     }
     let permission =
@@ -566,24 +579,174 @@ pub fn classify_stream_failure(
     if permission.is_match(&type_lower) || status == Some(403) {
         return StreamFailureKind::Permission;
     }
-    if type_lower.contains("invalid_request")
-        || type_lower.contains("not_found_error")
-        || status == Some(400)
-        || status == Some(404)
-    {
+    // Google INVALID_ARGUMENT/FAILED_PRECONDITION/NOT_FOUND, AWS ValidationException and
+    // ResourceNotFoundException.
+    let invalid = regex::Regex::new(
+        r"invalid_request|not_?found|validation|invalid_argument|failed_precondition",
+    )
+    .expect("static regex");
+    if invalid.is_match(&type_lower) || status == Some(400) || status == Some(404) {
         return StreamFailureKind::InvalidRequest;
     }
     if type_lower.contains("malformed") {
         return StreamFailureKind::MalformedResponse;
     }
-    if type_lower.contains("api_error")
-        || type_lower.contains("server_error")
-        || type_lower.contains("unavailable")
-        || status.is_some_and(|status| status >= 500)
-    {
+    // Google INTERNAL/UNAVAILABLE/DEADLINE_EXCEEDED, AWS InternalServerException,
+    // ModelStreamErrorException, ModelErrorException, ModelNotReadyException, ModelTimeoutException.
+    let server = regex::Regex::new(
+        r"api_error|server_error|unavailable|internal|deadline_exceeded|timeout|model_?(stream_?)?error|model_?not_?ready",
+    )
+    .expect("static regex");
+    if server.is_match(&type_lower) || status.is_some_and(|status| status >= 500) {
         return StreamFailureKind::ServerError;
     }
     StreamFailureKind::Unknown
+}
+
+/// A provider error object as providers actually send it, in a stream frame or an HTTP body:
+/// nested under `error` (`{"error":{"code","type","message"}}`: `OpenAI`, Anthropic, Google,
+/// OpenAI-compatible gateways), at the top level (`{"code","message"}`, Mistral's
+/// `{"object":"error","type","message"}`), a bare `{"error":"text"}` or `{"detail":"text"}`, or
+/// the first element of a JSON array (Gemini without SSE). A numeric `code` is an HTTP status
+/// (Google, `OpenRouter`); a string `status` is Google's canonical code (`RESOURCE_EXHAUSTED`).
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ProviderErrorObject {
+    pub code: Option<String>,
+    pub error_type: Option<String>,
+    pub message: Option<String>,
+    pub status: Option<u16>,
+    /// Google's `google.rpc.RetryInfo` `retryDelay` (e.g. `"37s"`).
+    pub retry_after_ms: Option<u64>,
+}
+
+impl ProviderErrorObject {
+    pub(crate) fn parse(value: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        fn text<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+            object
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        }
+        let top = match value {
+            Value::Array(items) => items.first().unwrap_or(&Value::Null),
+            other => other,
+        };
+        let mut node = top;
+        let mut bare = None;
+        match top.get("error") {
+            Some(nested @ Value::Object(_)) => {
+                node = nested
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .unwrap_or(nested);
+            }
+            Some(Value::String(error)) => {
+                bare = Some(error.trim()).filter(|error| !error.is_empty());
+            }
+            _ => {}
+        }
+        let message = match node.get("message") {
+            Some(Value::String(message)) => Some(message.trim().to_string()),
+            Some(Value::Null) | None => None,
+            // Mistral's validation errors carry `message: {"detail": [...]}`.
+            Some(other) => Some(other.to_string()),
+        }
+        .filter(|message| !message.is_empty())
+        .or_else(|| text(top, "message").map(str::to_string))
+        .or_else(|| bare.map(str::to_string))
+        .or_else(|| text(top, "detail").map(str::to_string));
+        let status = node
+            .get("code")
+            .or_else(|| top.get("code"))
+            .and_then(Value::as_u64)
+            .filter(|code| (100..600).contains(code))
+            .and_then(|code| u16::try_from(code).ok());
+        let retry_after_ms = node
+            .get("details")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|detail| {
+                text(detail, "@type").is_some_and(|kind| kind.ends_with("google.rpc.RetryInfo"))
+            })
+            .and_then(|detail| text(detail, "retryDelay"))
+            .and_then(|delay| delay.strip_suffix('s'))
+            .and_then(|seconds| seconds.parse::<f64>().ok())
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            // A non-negative finite second count; u64 ms is the wait's unit.
+            .map(|seconds| {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let ms = (seconds * 1000.0) as u64;
+                ms
+            });
+        Self {
+            code: text(node, "code")
+                .or_else(|| text(top, "code"))
+                .map(str::to_string),
+            // A top-level `type` of "error" names the event, not the error.
+            error_type: text(node, "type")
+                .filter(|kind| *kind != "error")
+                .or_else(|| text(node, "status"))
+                .map(str::to_string),
+            message,
+            status,
+            retry_after_ms,
+        }
+    }
+
+    /// The failure kind from the code and the type together, so the more specific of the two wins
+    /// (a `credit_balance_exhausted` code beside a `server_error` type is a payment failure), and
+    /// the status (`status`, else a numeric code).
+    pub(crate) fn kind(&self, status: Option<u16>) -> StreamFailureKind {
+        let key = [self.code.as_deref(), self.error_type.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        classify_stream_failure(
+            Some(key.as_str()).filter(|key| !key.is_empty()),
+            status.or(self.status),
+        )
+    }
+
+    /// A classified stream failure, e.g. "Provider requires payment (`insufficient_quota`, 429): You
+    /// exceeded your current quota". The raw frame stands in for a missing message.
+    pub(crate) fn into_failure(self, raw: &str, request_id: Option<String>) -> StreamFailureError {
+        let info = StreamFailureInfo {
+            kind: self.kind(None),
+            provider_error_type: self.code.or(self.error_type),
+            status: self.status,
+            request_id,
+            retry_after_ms: self.retry_after_ms,
+            raw: Some(truncate_raw_payload(raw)),
+        };
+        let detail = self.message.or_else(|| {
+            info.provider_error_type
+                .is_none()
+                .then(|| truncate_raw_payload(raw.trim()))
+        });
+        StreamFailureError {
+            message: stream_failure_message(&info, detail.as_deref()),
+            info,
+        }
+    }
+}
+
+/// The failure for an error frame inside a provider stream (`data: {"error":{...}}` from
+/// OpenAI-compatible servers, Gemini or Mistral, `{"type":"error",...}`, `{"object":"error",...}`),
+/// or `None` for an ordinary chunk.
+pub(crate) fn stream_error_frame(
+    chunk: &serde_json::Value,
+    raw: &str,
+) -> Option<StreamFailureError> {
+    let is_error = chunk
+        .get("error")
+        .is_some_and(|error| !error.is_null() && error != "")
+        || chunk.get("type").and_then(serde_json::Value::as_str) == Some("error")
+        || chunk.get("object").and_then(serde_json::Value::as_str) == Some("error");
+    is_error.then(|| ProviderErrorObject::parse(chunk).into_failure(raw, None))
 }
 
 /// Failure for a stream that terminated with a provider stop/finish reason that maps to "error"
@@ -687,33 +850,13 @@ struct ExtractedParts {
 }
 
 fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
-    let mut body_type: Option<String> = None;
-    let mut body_message: Option<String> = None;
-    if let Some(body) = &error.body {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
-            // Error bodies come nested differently per SDK: Anthropic/OpenAI expose `error.error =
-            // {type|code, message}` (sometimes doubly nested).
-            let mut node = &parsed;
-            if let Some(nested) = node.get("error") {
-                if nested.is_object() && nested.get("error").is_some() {
-                    node = nested.get("error").unwrap();
-                }
-                if nested.is_object() {
-                    node = nested;
-                }
-            }
-            if let Some(value) = node.get("type").or_else(|| node.get("code")) {
-                if let Some(text) = value.as_str() {
-                    body_type = Some(text.to_string());
-                }
-            }
-            if let Some(value) = node.get("message") {
-                if let Some(text) = value.as_str() {
-                    body_message = Some(text.to_string());
-                }
-            }
-        }
-    }
+    let body = error
+        .body
+        .as_deref()
+        .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .map(|parsed| ProviderErrorObject::parse(&parsed))
+        .unwrap_or_default();
+    let body_type = body.error_type.clone().or_else(|| body.code.clone());
 
     let header_request_id = header_value(&error.headers, "request-id")
         .or_else(|| header_value(&error.headers, "x-request-id"));
@@ -721,22 +864,34 @@ fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
     // An error-resolved wait (Retry-After vs resets_at maximum) overrides the raw header.
     let retry_after_ms = error
         .retry_after_ms
-        .or_else(|| parse_retry_after_ms(&error.headers));
+        .or_else(|| parse_retry_after_ms(&error.headers))
+        .or(body.retry_after_ms);
 
     // The SDK error's own `code` and then its class `name` stand in for the provider error type
     // when the body carries none (TS `extractStreamFailureParts`).
+    let typed_body = body_type.is_some();
     let provider_error_type = body_type
         .or_else(|| error.provider_error_type.clone())
         .or_else(|| error.sdk_name.clone());
-    let mut kind = classify_stream_failure(
-        provider_error_type
-            .as_deref()
-            .or(Some(error.message.as_str())),
-        error.status,
-    );
-    // Message text is too weak for these verdicts: without a structured type, only the status decides.
-    if (kind == StreamFailureKind::Auth || kind == StreamFailureKind::Permission)
-        && provider_error_type.is_none()
+    let mut kind = if typed_body {
+        body.kind(error.status)
+    } else {
+        classify_stream_failure(
+            provider_error_type
+                .as_deref()
+                .or(Some(error.message.as_str())),
+            error.status,
+        )
+    };
+    // Message text is too weak for these verdicts (they are never retried, or mark credentials
+    // stale): without a structured type, only the status decides.
+    if matches!(
+        kind,
+        StreamFailureKind::Auth
+            | StreamFailureKind::Permission
+            | StreamFailureKind::PaymentRequired
+            | StreamFailureKind::InvalidRequest
+    ) && provider_error_type.is_none()
     {
         kind = classify_stream_failure(None, error.status);
     }
@@ -750,7 +905,7 @@ fn extract_parts_from_http(error: &ProviderHttpError) -> ExtractedParts {
             retry_after_ms,
             raw: None,
         },
-        detail: body_message,
+        detail: body.message,
     }
 }
 

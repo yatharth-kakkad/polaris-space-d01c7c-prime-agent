@@ -34,6 +34,50 @@ impl Worker {
                 Some(serde_json::to_value(&summary).unwrap_or(Value::Null)),
             );
         }
+        // Restore the persisted queue snapshot (crash/respawn recovery) from
+        // the worker recovery journal.
+        let (steering, follow_up, restored_suspended, recovery_review_required) = {
+            let mut guard = self.recovery.lock().unwrap();
+            match guard.as_mut() {
+                Some(journal) => {
+                    let id = &self.config.active_session_id;
+                    // A fresh process cannot distinguish an admitted-but-unstarted row
+                    // from an interrupted turn. Preserve both lanes and pause ALL work.
+                    // A confirmed idle/shutdown verdict does not newly trigger review;
+                    // an existing review survives even that later clean shutdown.
+                    let (saved_steering, saved_follow_up, saved_suspended) =
+                        journal.latest_queue_snapshot(id).unwrap_or_default();
+                    let previous = journal
+                        .get_latest()
+                        .into_iter()
+                        .find(|record| record.active_session_id == *id);
+                    let review = journal.queue_review_required(id)
+                        || previous.map_or(
+                            !saved_steering.is_empty() || !saved_follow_up.is_empty(),
+                            |record| record.busy || record.operation == "worker_gave_up",
+                        );
+                    if review && !journal.queue_review_required(id) {
+                        if let Err(error) = journal.record_queue_review(
+                            id,
+                            &saved_steering,
+                            &saved_follow_up,
+                            saved_suspended,
+                            /*recovery_review_required*/ true,
+                        ) {
+                            return response_failure(None, "create", &error.to_string(), None);
+                        }
+                    }
+                    let (steering, follow_up, suspended) = restore_queue_snapshot(journal, id);
+                    (steering, follow_up, suspended, review)
+                }
+                None => (VecDeque::new(), VecDeque::new(), false, false),
+            }
+        };
+        {
+            let mut core = self.core.lock().unwrap();
+            core.recovery_review_required = recovery_review_required;
+            core.queued_input_suspended = restored_suspended || recovery_review_required;
+        }
         let session_path = match payload.get("sessionPath").and_then(Value::as_str) {
             Some(path) => match paths::expand_tilde(path) {
                 Ok(expanded) => Some(expanded),
@@ -486,15 +530,7 @@ impl Worker {
                 }
             }
         }
-        // Restore the persisted queue snapshot (crash/respawn recovery) from
-        // the worker recovery journal.
-        let (steering, follow_up, restored_suspended) = {
-            let guard = self.recovery.lock().unwrap();
-            match guard.as_ref() {
-                Some(journal) => restore_queue_snapshot(journal, &self.config.active_session_id),
-                None => (VecDeque::new(), VecDeque::new(), false),
-            }
-        };
+
         // The session's settings-seeded switches: a restarted session re-seeds
         // its auto-compaction flag from the persisted `compaction.enabled`.
         let (service_tier, steering_mode, follow_up_mode, auto_compaction_enabled) = {
@@ -535,7 +571,8 @@ impl Worker {
             core.follow_up = follow_up;
             // The restored lanes carry their suspension: a user-aborted queue
             // revives still parked, never auto-running its prompts.
-            core.queued_input_suspended = restored_suspended;
+            core.queued_input_suspended = restored_suspended || recovery_review_required;
+            core.recovery_review_required = recovery_review_required;
             // A resumed session's tool counter re-seeds from its file: a
             // revived worker keeps the count its roster rows carried.
             core.tool_use_count = store.tool_call_count();

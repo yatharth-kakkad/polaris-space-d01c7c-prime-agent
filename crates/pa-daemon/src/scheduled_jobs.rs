@@ -136,7 +136,7 @@ impl QueueHooks {
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !core.created || core.shutdown_requested {
+            if !core.created || core.shutdown_requested || core.recovery_review_required {
                 return Some(RoutedFire::Skipped);
             }
             // The LIVE job, read inside the admission's critical section
@@ -255,7 +255,11 @@ impl AgentCronSchedulerHooks for QueueHooks {
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !core.created || core.shutdown_requested || job.status != JobStatus::Active {
+            if !core.created
+                || core.shutdown_requested
+                || core.recovery_review_required
+                || job.status != JobStatus::Active
+            {
                 return Ok(Some("skipped"));
             }
             // TS cron fires resume the suspension before admission (`resumeIfIdle: true`): a

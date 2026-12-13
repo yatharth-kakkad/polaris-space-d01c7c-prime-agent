@@ -72,6 +72,14 @@ impl Worker {
         let index = index as usize;
         let (status, queue_changed): (&'static str, bool) = {
             let mut core = self.core.lock().unwrap();
+            if !self.recovery_review_matches(&core, payload) {
+                return response_failure(
+                    None,
+                    "mutate_queued_message",
+                    "Recovery review is missing or stale; inspect get_queue before editing.",
+                    None,
+                );
+            }
             let status = match lane {
                 Lane::Steering => mutate_lane(
                     &mut core.steering,
@@ -146,6 +154,63 @@ impl Worker {
             self.work_notify.notify_one();
         }
         response
+    }
+
+    /// Bind an explicit recovery review to this worker and all execution-affecting
+    /// queue data, not just its visible previews. Caller holds the core lock.
+    pub(crate) fn recovery_review_token(&self, core: &crate::worker::SessionCore) -> String {
+        let lane = |items: &std::collections::VecDeque<crate::worker::QueuedItem>| {
+            items
+                .iter()
+                .map(|item| {
+                    serde_json::json!({
+                        "message": item.message,
+                        "priority": item.priority,
+                        "preview": item.preview,
+                        "customMessage": item.custom_message,
+                        "agentMessage": item.agent_message,
+                        "queueKey": item.queue_key,
+                        "admissionId": item.admission_id,
+                        "images": item.images,
+                        "queueVisible": item.queue_visible,
+                        "policy": item.policy.journal_value(),
+                        "forcedBatch": item.forced_batch,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        // `done` is only the response receiver, not an execution input. Unlike the
+        // old journal representation, this review includes in-memory attachments.
+        let reviewed = serde_json::json!({
+            "domain": "prime-agent.worker-recovery-review.v1",
+            "workerInstanceId": self.config.worker_instance_id,
+            "generation": core.generation,
+            "activeSessionId": core.active_session_id,
+            "sessionId": core.store.as_ref().map(crate::session_store::SessionFile::session_id),
+            "steering": lane(&core.steering),
+            "followUp": lane(&core.follow_up),
+            "steeringMode": core.steering_mode,
+            "followUpMode": core.follow_up_mode,
+            "forcedAllSteering": core.forced_all_steering,
+            "pendingNextTurn": core.pending_next_turn,
+        });
+        format!("rr1-{}", crate::paths::hash_key(&reviewed.to_string(), 64))
+    }
+
+    pub(crate) fn recovery_review_matches(
+        &self,
+        core: &crate::worker::SessionCore,
+        payload: &Value,
+    ) -> bool {
+        let supplied = payload.get("recoveryReviewToken");
+        if !core.recovery_review_required {
+            // A delayed reviewed command cannot become ordinary work after another
+            // client acknowledged recovery. Tokenless ordinary calls are unchanged.
+            return supplied.is_none();
+        }
+        supplied
+            .and_then(Value::as_str)
+            .is_some_and(|token| token == self.recovery_review_token(core))
     }
 }
 

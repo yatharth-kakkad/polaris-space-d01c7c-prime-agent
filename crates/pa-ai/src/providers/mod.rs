@@ -18,3 +18,6 @@ pub mod openai_responses_stream;
 mod opencode_headers;
 pub mod simple_options;
 pub mod transform_messages;
+
+#[cfg(test)]
+mod error_shapes_tests;
