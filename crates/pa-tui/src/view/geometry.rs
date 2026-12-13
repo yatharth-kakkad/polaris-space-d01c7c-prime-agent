@@ -369,6 +369,9 @@ mod tests {
             any::<bool>().prop_map(|restored| InjectedPromptKind::KernelRestored { restored }),
             prop::collection::vec("[a-z 数据]{1,12}", 0..4)
                 .prop_map(|skills| InjectedPromptKind::PythonSkillsUnavailable { skills }),
+            (prop::option::of("[a-z0-9 ]{0,20}"), any::<bool>()).prop_map(|(title, dismissed)| {
+                InjectedPromptKind::UserQuestion { title, dismissed }
+            },),
         ]
     }
 

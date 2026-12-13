@@ -83,6 +83,9 @@ impl Worker {
                 }
                 self.side_questions.abort(payload)
             }
+            "user_question_list" => self.handle_user_question_list(),
+            "user_question_respond" => self.handle_user_question_respond(payload),
+            "user_question_dismiss" => self.handle_user_question_dismiss(payload),
             "compact" => self.handle_compaction(payload).await,
             "abort_compaction" => {
                 self.compaction.abort();
@@ -391,6 +394,9 @@ impl Worker {
             clear_withdrawn_progress_note(&core, self.engine.as_ref());
         }
         let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
+        // Unblock any kernel `ask_request` waiting for user input so the aborted
+        // turn settles cleanly instead of hanging on a dead prompt.
+        self.user_questions.cancel_all("aborted");
         // A withdrawn continuation's pending guard already released at ITS admission,
         // so the withdraw clears nothing (a mirror clear could drop an unrelated guard).
         self.compaction.abort();
@@ -415,6 +421,9 @@ impl Worker {
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
+                if stopped {
+                    self.user_questions.cancel_all("aborted");
+                }
                 // The report: the idle cancel says whether it stopped a
                 // parked cell, so the frontend can note the outcome
                 // instead of answering success either way.
@@ -842,6 +851,7 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.mark_session_closed();
         }
+        self.user_questions.close("killed");
         // TS `closeSession` aborts the side questions per attached client
         // before `closeSessionOnce`'s arms run.
         self.side_questions

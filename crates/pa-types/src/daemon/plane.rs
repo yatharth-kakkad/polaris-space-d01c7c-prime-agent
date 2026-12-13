@@ -33,6 +33,9 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "abort_and_send_queued"
         | "start_side_question"
         | "abort_side_question"
+        | "user_question_list"
+        | "user_question_respond"
+        | "user_question_dismiss"
         | "execute_bash"
         | "abort_bash"
         | "list_kernel_bash"
@@ -153,6 +156,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_system_prompt",
     "get_rlm_max_depth_status",
     "get_tool_definition",
+    "user_question_list",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.

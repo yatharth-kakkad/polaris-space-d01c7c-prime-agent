@@ -34,6 +34,7 @@ from .factory import (
 )
 from .board import board
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
+from .user_question import ask, ask_question
 
 _NOT_CALLABLE_MESSAGE = "'rlm' is not callable; spawn a child with: handle = await rlm.spawn('sub-task', name='worker')"
 _RENAMED_RUN_MESSAGE = "rlm.run was renamed; spawn a child with: handle = await rlm.spawn('sub-task', name='worker')"
@@ -1229,6 +1230,24 @@ class _RLMNamespace:
     async def end_turn(self) -> dict[str, Any]:
         return await end_turn()
 
+    async def ask(
+        self,
+        title: str,
+        questions: list[dict[str, Any]] | dict[str, Any] | str,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return await ask(title, questions, timeout_s=timeout_s)
+
+    async def ask_question(
+        self,
+        title: str,
+        questions: list[dict[str, Any]] | dict[str, Any] | str,
+        *,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        return await ask_question(title, questions, timeout_s=timeout_s)
+
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
@@ -1276,6 +1295,8 @@ __all__ = [
     "RLMSubagentActivity",
     "create_session",
     "RefinementEvent",
+    "ask",
+    "ask_question",
     "bash",
     "bash_watchdog",
     "board",

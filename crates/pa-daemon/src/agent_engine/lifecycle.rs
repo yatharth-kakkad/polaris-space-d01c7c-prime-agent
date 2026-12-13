@@ -215,6 +215,7 @@ impl AgentSessionEngine {
             auto_compaction_abort: std::sync::Mutex::new(None),
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
+            user_question_handler: std::sync::Mutex::new(None),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
         };
@@ -342,6 +343,21 @@ impl AgentSessionEngine {
             .progress_note_emit
             .lock()
             .expect("progress note emit lock") = Some(emit);
+    }
+
+    /// Installs the worker's `ask_request` handler for native `rlm.ask`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the handler slot's mutex is poisoned.
+    pub fn set_user_question_handler(
+        &self,
+        handler: pa_core::session_engine::user_question::UserQuestionHandler,
+    ) {
+        *self
+            .user_question_handler
+            .lock()
+            .expect("user question handler lock") = Some(handler);
     }
 
     /// The stale-row guard's deferred durable write: the terminal row
@@ -917,28 +933,40 @@ impl AgentSessionEngine {
         ))
     }
 
-    /// Kernel host-request handlers for messaging and observation,
-    /// routed through the supervisor link. `None` outside a daemon worker.
+    /// Kernel host-request handlers for messaging, observation, notices,
+    /// and native `rlm.ask`. `None` outside a daemon worker.
     fn extra_host_handlers(&self) -> Option<HostRequestHandlers> {
-        let config = self.config.supervisor_link.as_ref()?;
-        let sender = Arc::new(LinkAgentMessageController::new(
-            Arc::clone(&self.link),
-            config.active_session_id.clone(),
-            config.worker_token.clone(),
-            Arc::clone(&self.own_summary),
-            self.children.clone(),
-        ));
-        let observer = Arc::new(LinkAgentObserveController::new(
-            Arc::clone(&self.link),
-            config.active_session_id.clone(),
-            Arc::clone(&self.own_summary),
-            self.children.clone(),
-        ));
         let mut handlers = HostRequestHandlers::default();
-        register_agent_message_host_handlers(sender, &mut handlers);
-        register_agent_observe_host_handlers(observer, &mut handlers);
-        self.register_kernel_notice_host_handlers(&mut handlers);
-        Some(handlers)
+        if let Some(config) = self.config.supervisor_link.as_ref() {
+            let sender = Arc::new(LinkAgentMessageController::new(
+                Arc::clone(&self.link),
+                config.active_session_id.clone(),
+                config.worker_token.clone(),
+                Arc::clone(&self.own_summary),
+                self.children.clone(),
+            ));
+            let observer = Arc::new(LinkAgentObserveController::new(
+                Arc::clone(&self.link),
+                config.active_session_id.clone(),
+                Arc::clone(&self.own_summary),
+                self.children.clone(),
+            ));
+            register_agent_message_host_handlers(sender, &mut handlers);
+            register_agent_observe_host_handlers(observer, &mut handlers);
+            self.register_kernel_notice_host_handlers(&mut handlers);
+        }
+        if let Some(ask_handler) = self
+            .user_question_handler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            pa_core::session_engine::user_question::register_user_question_host_handler(
+                ask_handler,
+                &mut handlers,
+            );
+        }
+        (!handlers.is_empty()).then_some(handlers)
     }
 
     /// The configured kernel cron wiring (the worker's shared store).

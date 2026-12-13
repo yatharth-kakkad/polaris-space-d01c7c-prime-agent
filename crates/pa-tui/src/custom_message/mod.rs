@@ -56,6 +56,7 @@ pub use pa_types::inbox_notice::{
     ASYNC_BASH_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_STALL_CUSTOM_TYPE,
     FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
     RLM_CHILD_FAILURE_CUSTOM_TYPE, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+    USER_QUESTION_RESPONSE_CUSTOM_TYPE,
 };
 use serde_json::Value;
 
@@ -246,7 +247,8 @@ pub fn custom_message_entries(message: &Value) -> Vec<ChatEntry> {
         HEARTBEAT_PROMPT_CUSTOM_TYPE
         | GOAL_CONTEXT_CUSTOM_TYPE
         | IPYTHON_STATE_RESTORED_CUSTOM_TYPE
-        | PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE => {
+        | PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE
+        | USER_QUESTION_RESPONSE_CUSTOM_TYPE => {
             vec![ChatEntry::InjectedPrompt(Box::new(injected_prompt_row(
                 custom_type,
                 message,

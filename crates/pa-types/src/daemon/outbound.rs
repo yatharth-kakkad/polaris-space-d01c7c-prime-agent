@@ -318,6 +318,19 @@ pub enum DaemonOutbound {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    UserQuestionRequested {
+        active_session_id: String,
+        question: crate::user_question::PendingUserQuestion,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    UserQuestionResolved {
+        active_session_id: String,
+        question_id: String,
+        resolution: crate::user_question::UserQuestionResolution,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     SessionReplaced {
         active_session_id: String,
         state: Value,

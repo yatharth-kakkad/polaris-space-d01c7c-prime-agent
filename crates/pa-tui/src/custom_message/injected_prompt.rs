@@ -22,6 +22,7 @@ use super::render::{spacer, text_rows, truncate_text};
 use super::{
     custom_content_text, GOAL_CONTEXT_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
     IPYTHON_STATE_RESTORED_CUSTOM_TYPE, PYTHON_SKILLS_UNAVAILABLE_CUSTOM_TYPE,
+    USER_QUESTION_RESPONSE_CUSTOM_TYPE,
 };
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
@@ -53,6 +54,11 @@ pub enum InjectedPromptKind {
     /// `Python skills unavailable · <skill names>` (muted label, dim
     /// names, no marker glyph), expandable to the full report.
     PythonSkillsUnavailable { skills: Vec<String> },
+    /// `User question answered/dismissed · <title>`, expandable to the resolution JSON.
+    UserQuestion {
+        title: Option<String>,
+        dismissed: bool,
+    },
 }
 
 /// One injected-prompt row (TS `isInjectedPromptMessage` kinds).
@@ -95,11 +101,17 @@ pub(crate) fn injected_prompt_row(
                 })
                 .unwrap_or_default(),
         },
-        // The dispatch routes only this module's four kinds here; every
-        // other custom type (the RLM child status notices included — they
-        // render in the `agent_message` class now) owns its own dispatch
-        // arm, and an unknown type never reaches this function.
-        _ => unreachable!("injected_prompt_row sees only its four kinds"),
+        USER_QUESTION_RESPONSE_CUSTOM_TYPE => InjectedPromptKind::UserQuestion {
+            title: details
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            dismissed: details.get("dismissed").and_then(Value::as_bool) == Some(true),
+        },
+        // The dispatch routes only this module's five kinds here; every
+        // other custom type owns its own dispatch arm, and an unknown type
+        // never reaches this function.
+        _ => unreachable!("injected_prompt_row sees only its five kinds"),
     };
     let body = match &kind {
         // The kernel-state row stays header-only (TS keeps
@@ -181,6 +193,21 @@ fn prompt_header(row: &InjectedPromptRow, theme: &Theme) -> Line {
                 // max(20, 90 - "Python skills unavailable · ".length))` = 62.
                 spans.push(Span::styled(
                     format!(" \u{b7} {}", truncate_text(&skills.join(", "), 62, "...")),
+                    dim,
+                ));
+            }
+            spans
+        }
+        InjectedPromptKind::UserQuestion { title, dismissed } => {
+            let label = if *dismissed {
+                "User question dismissed"
+            } else {
+                "User question answered"
+            };
+            let mut spans = vec![Span::styled(label.to_string(), muted)];
+            if let Some(title) = title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                spans.push(Span::styled(
+                    format!(" \u{b7} {}", truncate_text(title, 62, "...")),
                     dim,
                 ));
             }
@@ -412,5 +439,40 @@ mod tests {
             assert_eq!(rows.len(), 2, "{rows:?}");
             assert_eq!(flat(&rows[1]).trim_end(), format!(" \u{25c6} {label}"));
         }
+    }
+
+    #[test]
+    fn user_question_header_and_expansion() {
+        let answered_details = serde_json::json!({ "title": "Confirm deploy", "dismissed": false });
+        let answered = injected_prompt_row(
+            USER_QUESTION_RESPONSE_CUSTOM_TYPE,
+            &serde_json::json!({
+                "customType": USER_QUESTION_RESPONSE_CUSTOM_TYPE,
+                "content": "<harness_notice kind=\"user_question_resolved\">{\"answers\":{\"q1\":\"staging\"}}</harness_notice>",
+                "details": answered_details,
+            }),
+            &answered_details,
+        );
+        let collapsed = render_injected_prompt(&answered, Detail::Overview, &theme(), 80, true);
+        assert_eq!(collapsed.len(), 2, "{collapsed:?}");
+        assert_eq!(
+            flat(&collapsed[1]).trim_end(),
+            " User question answered \u{b7} Confirm deploy"
+        );
+        let expanded = render_injected_prompt(&answered, Detail::All, &theme(), 80, true);
+        assert!(expanded.len() > 2, "body renders expanded: {expanded:?}");
+
+        let dismissed_details = serde_json::json!({ "title": "   ", "dismissed": true });
+        let dismissed = injected_prompt_row(
+            USER_QUESTION_RESPONSE_CUSTOM_TYPE,
+            &serde_json::json!({
+                "customType": USER_QUESTION_RESPONSE_CUSTOM_TYPE,
+                "content": "dismissed body",
+                "details": dismissed_details,
+            }),
+            &dismissed_details,
+        );
+        let rows = render_injected_prompt(&dismissed, Detail::Overview, &theme(), 80, true);
+        assert_eq!(flat(&rows[1]).trim_end(), " User question dismissed");
     }
 }

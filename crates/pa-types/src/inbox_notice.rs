@@ -23,6 +23,9 @@ pub const INBOX_CLASS_HEARTBEAT: &str = "heartbeat";
 /// The cell-done class label: one auto-backgrounded cell's completion
 /// (the `[cell-done ...]` row) routed into the inbox.
 pub const INBOX_CLASS_CELL_DONE: &str = "cell-done";
+/// The user-question class label: a user answered or dismissed a pending
+/// `rlm.ask` question while the session was idle or detached.
+pub const INBOX_CLASS_USER_QUESTION: &str = "user-question";
 
 /// The durable row a detached kernel bash completion admits as the woken
 /// turn's injected prompt.
@@ -44,11 +47,14 @@ pub const HEARTBEAT_PROMPT_CUSTOM_TYPE: &str = "heartbeat_prompt";
 /// The durable row an auto-backgrounded cell's completion admits as the
 /// woken turn's injected prompt (`[cell-done ...]`).
 pub const ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE: &str = "async_background_cell";
+/// The durable row a resolved `rlm.ask` question admits when waking an
+/// idle or detached session.
+pub const USER_QUESTION_RESPONSE_CUSTOM_TYPE: &str = "user_question_response";
 
 /// Each inbox class with the custom type of the row its messages are
 /// routed from: the session engine classes rows by it, the TUI renders a
 /// read message as the row it replaced.
-pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 8] = [
+pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 9] = [
     (INBOX_CLASS_BASH_DONE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE),
     (INBOX_CLASS_BASH_STALLED, ASYNC_BASH_STALL_CUSTOM_TYPE),
     (
@@ -65,6 +71,10 @@ pub const INBOX_CLASS_CUSTOM_TYPES: [(&str, &str); 8] = [
     (
         INBOX_CLASS_CELL_DONE,
         ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+    ),
+    (
+        INBOX_CLASS_USER_QUESTION,
+        USER_QUESTION_RESPONSE_CUSTOM_TYPE,
     ),
 ];
 
