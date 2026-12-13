@@ -593,6 +593,40 @@ mod tests {
     }
 
     #[test]
+    fn home_cwd_agent_dir_python_skills_reach_the_kernel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".prime/agent");
+        let skill = agent_dir.join("skills/prime-ui-library/plan");
+        fs::create_dir_all(skill.join("src/plan")).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: plan\ndescription: Python skill\n---\nBody",
+        )
+        .unwrap();
+        fs::write(
+            skill.join("pyproject.toml"),
+            "[project]\nname = \"plan\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(skill.join("src/plan/__init__.py"), "").unwrap();
+        let resources = load_resources(ResourceLoaderOptions::new(&home, &agent_dir)).unwrap();
+        let plan = resources
+            .skills
+            .iter()
+            .find(|skill| skill.name == "plan")
+            .unwrap();
+        assert_eq!(plan.source_info.scope, SourceScope::User);
+        assert_eq!(plan.kind, SkillKind::Python);
+        let imports =
+            crate::session_engine::runtime_wiring::kernel_python_skills(&resources.skills)
+                .into_iter()
+                .map(|skill| skill.import_name)
+                .collect::<Vec<_>>();
+        assert!(imports.contains(&"plan".to_string()));
+    }
+
+    #[test]
     fn project_auto_skills_win_name_collisions_over_user_auto() {
         let tmp = tempfile::tempdir().unwrap();
         let _home = IsolatedHome::enter(&tmp.path().join("home"));

@@ -394,6 +394,43 @@ fn home_agents_skills_stays_user_scoped_when_cwd_is_under_home() {
     }
 }
 
+#[test]
+fn home_cwd_agent_dir_skills_stay_user_scoped() {
+    let _guard = ENV_MUTEX.lock().unwrap();
+    let previous_home = std::env::var("HOME").ok();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let agent_dir = home.join(".prime").join("agent");
+    std::env::set_var("HOME", &home);
+
+    let plan = skill_md(
+        &agent_dir.join("skills").join("prime-ui-library"),
+        "plan",
+        "plan",
+    );
+    write(
+        &plan.parent().unwrap().join("pyproject.toml"),
+        "[project]\nname = \"plan\"\nversion = \"0.1.0\"\n",
+    );
+    write(&agent_dir.join("settings.json"), r#"{"skills":["-goal"]}"#);
+    let mut fixture = Fixture::with_cwd(root, home, agent_dir);
+    let result = fixture.manager.resolve().unwrap();
+    let matching: Vec<_> = result.skills.iter().filter(|r| r.path == plan).collect();
+    assert_eq!(matching.len(), 1);
+    assert!(matching[0].enabled());
+    assert_eq!(matching[0].metadata.scope, SourceScope::User);
+    assert_eq!(matching[0].metadata.source, MetadataSource::Auto);
+    assert!(result
+        .skills
+        .iter()
+        .all(|r| r.metadata.scope != SourceScope::Project));
+
+    match previous_home {
+        Some(home) => std::env::set_var("HOME", home),
+        None => std::env::remove_var("HOME"),
+    }
+}
+
 /// Unix symlink layout (see `resolves_symlinked_user_and_project_resources_once`).
 #[cfg(unix)]
 #[test]

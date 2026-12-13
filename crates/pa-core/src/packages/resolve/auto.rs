@@ -21,6 +21,14 @@ fn home_dir() -> PathBuf {
     pa_types::platform::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Whether `cwd/.prime/agent` is a separate project config dir or the user's
+/// own agent dir (for example when `cwd == $HOME`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectConfigDir {
+    Separate,
+    SameAsAgentDir,
+}
+
 impl PackageManager {
     /// Add settings-base convention directories (project first), the
     /// `.agents/skills` ancestor scan, and the bundled built-in skills.
@@ -31,6 +39,7 @@ impl PackageManager {
         project: &Settings,
         global_base_dir: &Path,
         project_base_dir: &Path,
+        project_config_dir: ProjectConfigDir,
     ) {
         let user_metadata = PathMetadata {
             source: MetadataSource::Auto,
@@ -48,14 +57,25 @@ impl PackageManager {
             RESOURCE_TYPES.map(|resource_type| settings_array(global, resource_type));
         let project_overrides =
             RESOURCE_TYPES.map(|resource_type| settings_array(project, resource_type));
-        let project_dirs = RESOURCE_TYPES
-            .map(|resource_type| project_base_dir.join(resource_type_dir_name(resource_type)));
+        // The agent dir is scanned below as user scope; scanning it here too
+        // would make its resources project-scoped (and its Python skills Markdown).
+        let project_dirs = RESOURCE_TYPES.map(|resource_type| match project_config_dir {
+            ProjectConfigDir::Separate => {
+                Some(project_base_dir.join(resource_type_dir_name(resource_type)))
+            }
+            ProjectConfigDir::SameAsAgentDir => None,
+        });
         let user_dirs = RESOURCE_TYPES
             .map(|resource_type| global_base_dir.join(resource_type_dir_name(resource_type)));
         let user_agents_skills_dir = home_dir().join(".agents").join("skills");
+        let user_agents_skills_canonical =
+            crate::skills::loader::canonicalize_path(&user_agents_skills_dir);
         let project_agents_skill_dirs = collect_ancestor_agents_skill_dirs(self.cwd())
             .into_iter()
-            .filter(|dir| *dir != user_agents_skills_dir)
+            .filter(|dir| {
+                *dir != user_agents_skills_dir
+                    && crate::skills::loader::canonicalize_path(dir) != user_agents_skills_canonical
+            })
             .collect::<Vec<PathBuf>>();
 
         let add_resources = |accumulator: &mut ResourceAccumulator,
@@ -77,7 +97,9 @@ impl PackageManager {
             accumulator,
             ResourceType::Skills,
             [
-                collect_skill_entries(&project_dirs[0], SkillDiscoveryMode::Pi),
+                project_dirs[0].as_ref().map_or_else(Vec::new, |dir| {
+                    collect_skill_entries(dir, SkillDiscoveryMode::Pi)
+                }),
                 project_agents_skill_dirs
                     .iter()
                     .flat_map(|dir| collect_skill_entries(dir, SkillDiscoveryMode::Agents))
@@ -91,7 +113,9 @@ impl PackageManager {
         add_resources(
             accumulator,
             ResourceType::Prompts,
-            collect_auto_prompt_entries(&project_dirs[1]),
+            project_dirs[1]
+                .as_ref()
+                .map_or_else(Vec::new, |dir| collect_auto_prompt_entries(dir)),
             &project_metadata,
             &project_overrides[1],
             project_base_dir,
@@ -99,7 +123,9 @@ impl PackageManager {
         add_resources(
             accumulator,
             ResourceType::Themes,
-            collect_auto_theme_entries(&project_dirs[2]),
+            project_dirs[2]
+                .as_ref()
+                .map_or_else(Vec::new, |dir| collect_auto_theme_entries(dir)),
             &project_metadata,
             &project_overrides[2],
             project_base_dir,

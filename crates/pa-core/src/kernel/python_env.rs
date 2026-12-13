@@ -80,17 +80,10 @@ fn safe_path_with_mode(path: &Path, project: Option<&Path>, allow_ancestor: bool
     })
 }
 
-/// The single global uv install is a trusted executable even when the launch
-/// boundary is the home directory itself, as long as `HOME` is the account's
-/// own home. No other HOME path receives this exception.
-pub(crate) fn safe_home_uv(path: &Path, project: Option<&Path>) -> bool {
-    safe_home_uv_with_home(
-        path,
-        project,
-        pa_types::platform::home_dir().as_deref(),
-        account_home().as_deref(),
-    )
-}
+/// Standard per-user directories where `uv` is installed (`~/.local/bin` and
+/// `~/.cargo/bin`). No other home subdirectory receives the `$HOME`-cwd trust
+/// exception.
+const HOME_UV_SUBDIRS: [&str; 2] = [".local/bin", ".cargo/bin"];
 
 /// The account's home from the user database, independent of `HOME`.
 #[cfg(unix)]
@@ -110,7 +103,10 @@ pub(crate) fn account_home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn safe_home_uv_with_home(
+/// Standard user `uv` installs (`~/.local/bin/uv`, `~/.cargo/bin/uv`) stay
+/// trusted even when the launch boundary is the account's own home directory.
+/// No other `HOME` path receives this exception.
+pub(crate) fn safe_home_uv_with_home(
     path: &Path,
     project: Option<&Path>,
     home: Option<&Path>,
@@ -122,19 +118,23 @@ fn safe_home_uv_with_home(
     let (Ok(project), Ok(canonical_home)) = (project.canonicalize(), home.canonicalize()) else {
         return false;
     };
-    let tools = home.join(".local/bin");
-    let Ok(canonical_tools) = tools.canonicalize() else {
+    if !path.is_absolute() {
         return false;
-    };
+    }
     let uv_name = if cfg!(windows) { "uv.exe" } else { "uv" };
     let Ok(canonical_uv) = path.canonicalize() else {
         return false;
     };
-    if !path.is_absolute()
-        || !paths_equal(path, &tools.join(uv_name))
-        || !paths_equal(&canonical_tools, &canonical_home.join(".local/bin"))
-        || !paths_equal(&canonical_uv, &canonical_tools.join(uv_name))
-    {
+    let matches_standard_home_uv = HOME_UV_SUBDIRS.iter().any(|subdir| {
+        let tools = home.join(subdir);
+        let Ok(canonical_tools) = tools.canonicalize() else {
+            return false;
+        };
+        paths_equal(path, &tools.join(uv_name))
+            && paths_equal(&canonical_tools, &canonical_home.join(subdir))
+            && paths_equal(&canonical_uv, &canonical_tools.join(uv_name))
+    });
+    if !matches_standard_home_uv {
         return false;
     }
     let nearest_checkout = project
@@ -516,8 +516,18 @@ mod tests {
         std::fs::write(&untrusted_uv, "uv").unwrap();
         // Launching from the account's home directory itself must not hide
         // the global install (regression: the boundary check used to reject it).
+        let cargo_dir = home.join(".cargo/bin");
+        let cargo_uv = cargo_dir.join(uv_name);
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(&cargo_uv, "uv").unwrap();
         assert!(safe_home_uv_with_home(
             &uv,
+            Some(&home),
+            Some(&home),
+            Some(&home)
+        ));
+        assert!(safe_home_uv_with_home(
+            &cargo_uv,
             Some(&home),
             Some(&home),
             Some(&home)

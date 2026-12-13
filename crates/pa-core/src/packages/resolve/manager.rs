@@ -12,6 +12,7 @@ use super::super::PackageManager;
 use super::super::{git, npm};
 use std::collections::HashMap;
 
+use super::auto::ProjectConfigDir;
 use super::discovery::collect_resource_files;
 use super::patterns::{apply_patterns, split_patterns};
 use super::{
@@ -142,7 +143,21 @@ impl PackageManager {
         on_missing: Option<&mut dyn FnMut(&str) -> MissingSourceAction>,
     ) -> Result<ResolvedPaths> {
         let global = self.settings().global_settings().clone();
-        let project = self.settings().project_settings().clone();
+        let global_base_dir = self.agent_dir().to_path_buf();
+        let project_base_dir = self.cwd().join(super::super::CONFIG_DIR_NAME);
+        // With cwd == $HOME, `cwd/.prime/agent` is the agent dir itself: its
+        // settings and resources are the user's, not a repository's.
+        let project_config_dir = if crate::skills::loader::canonicalize_path(&project_base_dir)
+            == crate::skills::loader::canonicalize_path(&global_base_dir)
+        {
+            ProjectConfigDir::SameAsAgentDir
+        } else {
+            ProjectConfigDir::Separate
+        };
+        let project = match project_config_dir {
+            ProjectConfigDir::SameAsAgentDir => crate::settings::Settings::default(),
+            ProjectConfigDir::Separate => self.settings().project_settings().clone(),
+        };
         let mut accumulator = ResourceAccumulator::default();
 
         let mut all_packages: Vec<(serde_json::Value, SourceScope)> = Vec::new();
@@ -154,9 +169,6 @@ impl PackageManager {
         }
         let package_sources = dedupe_configured_sources(self, all_packages);
         self.resolve_package_sources(package_sources, &mut accumulator, on_missing)?;
-
-        let global_base_dir = self.agent_dir().to_path_buf();
-        let project_base_dir = self.cwd().join(super::super::CONFIG_DIR_NAME);
 
         for resource_type in RESOURCE_TYPES {
             let project_entries = settings_array(&project, resource_type);
@@ -183,6 +195,7 @@ impl PackageManager {
             &project,
             &global_base_dir,
             &project_base_dir,
+            project_config_dir,
         );
 
         Ok(to_resolved_paths(accumulator))

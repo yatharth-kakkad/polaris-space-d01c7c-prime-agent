@@ -2,7 +2,7 @@
 //! the machine state behind [`super::ensure_kernel_python`]. The version
 //! file is a cross-session cache, not a per-session manifest.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -43,9 +43,12 @@ pub(crate) use runtime_source::bundled_machines_dir;
 use runtime_source::collect_python_files;
 pub(super) use runtime_source::{hash_runtime_source, require_runtime_source_dir};
 pub(super) use runtime_source::{package_dir, packaged_runtime_dir};
+use skills::{
+    editable_skill_links_current, normalize_project_name, read_python_skill_project_name,
+    SitePackagesEditableIndex,
+};
 #[cfg(test)]
 use skills::{file_content_hash, read_python_skill_dependency_names};
-use skills::{normalize_project_name, read_python_skill_project_name};
 pub(crate) use skills::{normalize_python_skills, BootstrapPythonSkill};
 pub(crate) use uv::ensure_uv;
 #[cfg(test)]
@@ -304,29 +307,45 @@ pub(crate) async fn sync_python_skills(
 ) -> anyhow::Result<()> {
     let version = read_bootstrap_version(venv);
     // Previously installed skills still present on disk: their records carry over so
-    // sessions with different skill sets share one venv cache.
-    let current_python_skills: HashMap<String, BootstrapPythonSkill> = version
-        .as_ref()
-        .and_then(|v| v.python_skills.clone())
-        .unwrap_or_default()
+    // sessions with different skill sets share one venv cache. Skills whose directory
+    // disappeared are split out so any stale editable `.pth` they left behind can be
+    // uninstalled cleanly.
+    let (live_recorded, removed_recorded): (Vec<BootstrapPythonSkill>, Vec<BootstrapPythonSkill>) =
+        version
+            .as_ref()
+            .and_then(|v| v.python_skills.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|recorded| Path::new(&recorded.package_path).is_dir());
+    let site_index = SitePackagesEditableIndex::scan(venv);
+    let python_str = python.to_string_lossy().to_string();
+    let mut installed: HashMap<String, BootstrapPythonSkill> = live_recorded
         .into_iter()
-        .filter(|recorded| Path::new(&recorded.package_path).is_dir())
         .map(|s| (bootstrap_skill_key(&s), s))
         .collect();
-    let python_str = python.to_string_lossy().to_string();
-    let mut installed: HashMap<String, BootstrapPythonSkill> = current_python_skills;
     let mut missing: Vec<&BootstrapPythonSkill> = Vec::new();
     for skill in python_skills {
         let key = bootstrap_skill_key(skill);
-        if installed.get(&key).is_some_and(|existing| {
+        let record_matches = installed.get(&key).is_some_and(|existing| {
             existing.pyproject_path == skill.pyproject_path
                 && existing.pyproject_hash == skill.pyproject_hash
-        }) {
+        });
+        let link_current = site_index
+            .as_ref()
+            .is_none_or(|index| index.skill_link_current(skill));
+        if record_matches && link_current {
             continue;
         }
         missing.push(skill);
     }
-    if !missing.is_empty() {
+    let installing_projects: HashSet<String> = missing
+        .iter()
+        .map(|skill| normalize_project_name(&read_python_skill_project_name(skill)))
+        .collect();
+    let stale_removed_dists = site_index.as_ref().map_or_else(Vec::new, |index| {
+        index.stale_dists_for_removed_paths(&removed_recorded, &installing_projects)
+    });
+    if !missing.is_empty() || !stale_removed_dists.is_empty() {
         // Installing a skill can displace another source's install (see
         // [`displaces_install`]). Drop the displaced records before
         // installing: uv swaps distributions by project name, so a displaced
@@ -354,6 +373,11 @@ pub(crate) async fn sync_python_skills(
                 false
             });
         }
+        for stale_dist in stale_removed_dists {
+            if !shadowing.contains(&stale_dist) {
+                shadowing.push(stale_dist);
+            }
+        }
         let mut uninstall_failed = false;
         if !shadowing.is_empty() {
             let mut uninstall_args = vec![
@@ -370,54 +394,56 @@ pub(crate) async fn sync_python_skills(
                 uninstall_failed = true;
             }
         }
-        // One uv invocation installs the whole batch of missing skills: a fresh bootstrap otherwise
-        // pays one process plus build-backend startup per install. A batch failure falls back to
-        // the per-skill loop.
-        let mut install_args = vec![
-            "pip".to_string(),
-            "install".to_string(),
-            "--python".to_string(),
-            python_str.clone(),
-            // Skills may depend on the runtime too. Keep their resolver
-            // pinned to the same local source, including per-skill retries.
-            source_dir.to_string_lossy().to_string(),
-        ];
-        for skill in &missing {
-            install_args.push("--editable".to_string());
-            install_args.push(skill.package_path.clone());
-        }
-        if run_async(uv.executable, &install_args, uv.project)
-            .await
-            .is_ok()
-        {
-            // A changed pyproject (hash moved) replaces the stale record.
+        if !missing.is_empty() {
+            // One uv invocation installs the whole batch of missing skills: a fresh bootstrap otherwise
+            // pays one process plus build-backend startup per install. A batch failure falls back to
+            // the per-skill loop.
+            let mut install_args = vec![
+                "pip".to_string(),
+                "install".to_string(),
+                "--python".to_string(),
+                python_str.clone(),
+                // Skills may depend on the runtime too. Keep their resolver
+                // pinned to the same local source, including per-skill retries.
+                source_dir.to_string_lossy().to_string(),
+            ];
             for skill in &missing {
-                installed.insert(bootstrap_skill_key(skill), (*skill).clone());
+                install_args.push("--editable".to_string());
+                install_args.push(skill.package_path.clone());
             }
-        } else {
-            for skill in &missing {
-                let result = run_async(
-                    uv.executable,
-                    &[
-                        "pip".to_string(),
-                        "install".to_string(),
-                        "--python".to_string(),
-                        python_str.clone(),
-                        source_dir.to_string_lossy().to_string(),
-                        "--editable".to_string(),
-                        skill.package_path.clone(),
-                    ],
-                    uv.project,
-                )
-                .await;
-                match result {
-                    Ok(()) => {
-                        installed.insert(bootstrap_skill_key(skill), (*skill).clone());
+            if run_async(uv.executable, &install_args, uv.project)
+                .await
+                .is_ok()
+            {
+                // A changed pyproject (hash moved) replaces the stale record.
+                for skill in &missing {
+                    installed.insert(bootstrap_skill_key(skill), (*skill).clone());
+                }
+            } else {
+                for skill in &missing {
+                    let result = run_async(
+                        uv.executable,
+                        &[
+                            "pip".to_string(),
+                            "install".to_string(),
+                            "--python".to_string(),
+                            python_str.clone(),
+                            source_dir.to_string_lossy().to_string(),
+                            "--editable".to_string(),
+                            skill.package_path.clone(),
+                        ],
+                        uv.project,
+                    )
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            installed.insert(bootstrap_skill_key(skill), (*skill).clone());
+                        }
+                        Err(error) => options.report(&format!(
+                            "Warning: Python skill {} failed to install and will be unavailable: {error}",
+                            skill.import_name
+                        )),
                     }
-                    Err(error) => options.report(&format!(
-                        "Warning: Python skill {} failed to install and will be unavailable: {error}",
-                        skill.import_name
-                    )),
                 }
             }
         }
@@ -461,6 +487,7 @@ pub(crate) fn kernel_ready(
 ) -> bool {
     let (version, raw) = read_bootstrap_version_raw(venv);
     bootstrap_version_current(version.as_ref(), runtime_identity, python_skills)
+        && editable_skill_links_current(venv, python_skills)
         && has_prime_agent_runtime_memoized(
             python,
             runtime_identity,
