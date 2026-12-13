@@ -476,7 +476,24 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let _ = turn_boundary
         .refinement_settings
         .set(refinement_settings.reopen());
+    turn_boundary.set_full_model(config.model_info.clone());
     turn_boundary.register_model_info_handler(&mut handlers, model_info.clone());
+    let initial_subagent_model = refinement_settings.get_subagent_default_model();
+    let initial_subagent_depth = refinement_settings
+        .get_rlm_max_depth()
+        .unwrap_or(u64::from(super::rlm_host::DEFAULT_RLM_MAX_DEPTH));
+    let initial_service_tier = refinement_settings.get_default_service_tier();
+    turn_boundary.register_session_model_handlers(
+        &mut handlers,
+        super::turn_boundary::SessionModelConfig {
+            rlm_depth: config.rlm_depth.unwrap_or(0),
+            cwd: config.cwd.clone(),
+            agent_dir: config.agent_dir.clone(),
+            initial_subagent_model,
+            initial_subagent_depth,
+            initial_service_tier,
+        },
+    );
     let keep_recent_tokens = compaction_settings
         .keep_recent_tokens
         .unwrap_or(super::compaction::DEFAULT_KEEP_RECENT_TOKENS);
@@ -1131,6 +1148,7 @@ impl SessionEngine {
         };
         let (system_prompt, _) = self.system_prompt_inputs.build(&model_info);
         self.session.agent().set_system_prompt(system_prompt).await;
+        self.turn_boundary.set_full_model(Some(model.clone()));
         super::turn_boundary::TurnBoundaryRequests::rebind_model_facts(
             &self.turn_boundary,
             model_info,

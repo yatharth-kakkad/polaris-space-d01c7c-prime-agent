@@ -677,6 +677,8 @@ async fn handle_session_event_frame(
                     | "thinking_level_changed"
                     | "thinking_level_change"
                     | "model_change"
+                    | "model_changed"
+                    | "session_state"
             )
         ) {
             refresh = Some((

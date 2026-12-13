@@ -372,6 +372,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "native_plan",
                 "file_activity_events",
                 "subagent_lifecycle_events",
+                "session_model_control",
             ]
             .iter()
             .map(std::string::ToString::to_string),

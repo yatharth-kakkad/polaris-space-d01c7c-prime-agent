@@ -57,6 +57,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "prompt_admission_cancellation",
             "owned_prompt_cancellation",
             "queue_message_mutation",
+            "worker_recovery_review",
             "authoritative_child_roster",
             "owned_session_recovery_context",
             "rlm_quiescence_barrier",
@@ -67,6 +68,11 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "agent_roster",
             "direct_peer_transport",
             "bash_stall_watchdog",
+            "user_questions",
+            "native_plan",
+            "file_activity_events",
+            "subagent_lifecycle_events",
+            "session_model_control",
         ])
     );
 

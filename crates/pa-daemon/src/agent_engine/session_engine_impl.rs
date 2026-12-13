@@ -7,7 +7,7 @@ use super::{
     BranchSummaryRequest, BranchSummaryRun, CompactionOutcome, CompactionRequest, CompactionRun,
     EngineEvent, EngineModelSelection, GoalWakeKind, ParentIdentity, PromptContextBoundary,
     PromptRequest, ProviderTarget, SessionEngine, SideQuestionOutcome, SideQuestionRequest,
-    TurnPrompt, Value, DEFAULT_RLM_MAX_DEPTH,
+    TurnPrompt, Value,
 };
 
 impl SessionEngine for AgentSessionEngine {
@@ -976,6 +976,8 @@ impl SessionEngine for AgentSessionEngine {
             &self.config.agent_dir,
         );
         *self.rlm_max_depth_source.lock().expect("depth source lock") = source;
+        *self.rlm_max_depth_value.lock().expect("depth value lock") =
+            max_depth.min(u64::from(u32::MAX)) as u32;
         // The semantic-edge identity (TS `semanticEdgeLedgerPath` +
         // provenance): a spawned child's ledger lives in its rlm session
         // dir (the session file's parent), a top-level session's in its
@@ -1428,7 +1430,7 @@ impl SessionEngine for AgentSessionEngine {
         let source = *self.rlm_max_depth_source.lock().expect("depth source lock");
         let max_depth = match &self.children {
             Some(children) => children.rlm_max_depth(),
-            None => DEFAULT_RLM_MAX_DEPTH,
+            None => *self.rlm_max_depth_value.lock().expect("depth value lock"),
         };
         json!({ "maxDepth": max_depth, "source": source })
     }
@@ -1460,9 +1462,11 @@ impl SessionEngine for AgentSessionEngine {
     }
 
     fn set_rlm_max_depth(&self, max_depth: u64, global: bool) -> anyhow::Result<Value> {
+        let clamped = max_depth.min(u64::from(u32::MAX)) as u32;
         if let Some(children) = &self.children {
-            children.set_rlm_max_depth(max_depth.min(u64::from(u32::MAX)) as u32);
+            children.set_rlm_max_depth(clamped);
         }
+        *self.rlm_max_depth_value.lock().expect("depth value lock") = clamped;
         *self.rlm_max_depth_source.lock().expect("depth source lock") = "chat";
         // The durable `rlm_max_depth_state` entry: a resumed session
         // re-seeds from it; an unbuilt session parks it (the

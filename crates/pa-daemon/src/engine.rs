@@ -35,8 +35,9 @@ pub use wire::{
     CompactionOutcome, CompactionRequest, CompactionRun, EngineEvent, EngineModelSelection,
     GoalAdmissionSink, GoalContinuation, GoalTurnEndWork, KernelNotice, KernelNoticeSink,
     PromptBatchRow, PromptRequest, RlmSessionIdentity, SavedSessionContext, SemanticSpawnOrigin,
-    SessionInputProbe, SideQuestionOutcome, SideQuestionRequest, SIDE_QUESTION_STATUS_CANCELLED,
-    SIDE_QUESTION_STATUS_COMPLETE, SIDE_QUESTION_STATUS_ERROR, SIDE_QUESTION_STATUS_RUNNING,
+    SessionInputProbe, SessionModelAppliedEvent, SideQuestionOutcome, SideQuestionRequest,
+    SIDE_QUESTION_STATUS_CANCELLED, SIDE_QUESTION_STATUS_COMPLETE, SIDE_QUESTION_STATUS_ERROR,
+    SIDE_QUESTION_STATUS_RUNNING,
 };
 
 mod scripted;

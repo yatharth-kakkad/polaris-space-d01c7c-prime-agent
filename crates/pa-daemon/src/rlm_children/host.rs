@@ -7,7 +7,7 @@ use pa_core::session_engine::rlm_host::RlmSpawnKind;
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
 use super::run_state::{RunEvent, RunState};
 use super::{
-    assert_thinking_supported, bail, create_default_rlm_subagent_session_name, json, now_ms,
+    bail, clamp_child_thinking, create_default_rlm_subagent_session_name, json, now_ms,
     resolve_child_cwd, resolve_child_model, rlm_child_label, rlm_depth_limit_error,
     spawn_name_unavailable_error, Arc, ChildCloseReason, ChildObservationSource, ChildRecord,
     Context, DaemonCommand, Duration, Instant, Mutex, Path, Result, RlmChildResult,
@@ -226,17 +226,33 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             .await?
                     }
                     RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
+                        let subagent_override = (request.kind == RlmSpawnKind::Subagent)
+                            .then(|| {
+                                this.subagent_model
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone()
+                            })
+                            .flatten();
+                        let requested_ref = request
+                            .model
+                            .as_deref()
+                            .or(subagent_override.as_deref());
                         resolve_child_model_allowlisted(
                             &this,
-                            request.model.as_deref(),
+                            requested_ref,
                             "spawn",
                             "subagent",
                         )
                         .await?
                     }
                 };
-                assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
-                let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+                let clamped_thinking = clamp_child_thinking(
+                    &this.agent_dir,
+                    request.thinking.as_deref().or(identity.thinking.as_deref()),
+                    &model,
+                );
+                let thinking = clamped_thinking.as_deref();
                 // The child's effort: the spawn override, else the parent's
                 // resolved effort stepped down one rung. Subagent spawns
                 // only — a refine child never spawns (its engine refuses),
@@ -526,7 +542,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 "top-level session",
             )
             .await?;
-            assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
             // A depth-0 resident session is created exactly like a client
             // `create`: the shared sessions dir and the requested cwd.
             let cwd = resolve_child_cwd(
@@ -537,7 +552,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let sessions_dir = crate::paths::sessions_dir(&this.agent_dir)?;
             std::fs::create_dir_all(&sessions_dir)
                 .with_context(|| format!("create sessions dir {}", sessions_dir.display()))?;
-            let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+            let clamped_thinking = clamp_child_thinking(
+                &this.agent_dir,
+                request.thinking.as_deref().or(identity.thinking.as_deref()),
+                &model,
+            );
+            let thinking = clamped_thinking.as_deref();
             let created = this
                 .launch_child(
                     "root",

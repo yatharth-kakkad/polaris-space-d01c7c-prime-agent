@@ -169,6 +169,26 @@ pub enum EngineEvent {
         error: String,
         source: pa_core::session_engine::refine::RefinementSource,
     },
+    /// A turn-boundary `rlm.session.set_model` change applied: the worker
+    /// persists durable rows, updates `SessionCore` tier state, broadcasts
+    /// standard daemon events (`model_changed`, `thinking_level_changed`,
+    /// `service_tier_changed`, `session_state`), and pushes a roster delta.
+    SessionModelApplied(SessionModelAppliedEvent),
+}
+
+/// Outcome payload carried by [`EngineEvent::SessionModelApplied`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionModelAppliedEvent {
+    /// Present when the session model switched: `(provider, model_id)`.
+    pub model_changed: Option<(String, String)>,
+    /// Present when the effective thinking level changed (wire name).
+    pub thinking_changed: Option<String>,
+    /// Present when a service tier was requested (durable row stores requested).
+    pub service_tier_requested: Option<pa_types::ai::ServiceTier>,
+    /// Effective active service tier after model clamping (when tier changed or model switched).
+    pub service_tier_effective: pa_types::ai::ServiceTier,
+    /// Full `session_state` event body for attached UI clients.
+    pub session_state: Value,
 }
 
 /// A streamed assistant message: already in wire form, or the loop's typed

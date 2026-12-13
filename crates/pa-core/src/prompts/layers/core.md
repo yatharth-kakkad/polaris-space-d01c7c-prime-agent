@@ -168,6 +168,8 @@ prime-agent compacts automatically when there is only a given number of tokens l
   - `text: str`: the message's plain text
   - `timestamp: int | None`: milliseconds since the epoch
   - `raw: dict`: the stored message, including tool calls and thinking
+- `rlm.session.get_model() -> dict`: inspect this session's current `{model, provider, model_id, model_name, thinking, available_thinking_levels, subagent_model, subagent_depth, service_tier, busy, pending}` (read-only; works in both coordinator and child sessions)
+- `rlm.session.set_model(*, model: str | None = None, thinking: str | None = None, subagent_model: str | None = ..., subagent_depth: int | None = None, service_tier: str | None = None) -> dict`: coordinator-only (depth 0); validates targets against the live model catalog, dynamically clamps unsupported thinking levels to the highest supported level with a `note`, applies immediately when idle, or merges onto the turn-boundary queue when busy (pass `subagent_model=None` or `"inherit"` to clear the subagent override)
 
 ## Goal
 
