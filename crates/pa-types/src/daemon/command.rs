@@ -1309,6 +1309,38 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// List pending `rlm.ask` user questions for a live session.
+    UserQuestionList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Submit structured answers to a pending `rlm.ask` user question.
+    UserQuestionRespond {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        question_id: String,
+        #[serde(default)]
+        answers: std::collections::BTreeMap<String, crate::user_question::UserQuestionAnswerValue>,
+        #[serde(default)]
+        custom: std::collections::BTreeMap<String, String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Dismiss a pending `rlm.ask` user question without answering.
+    UserQuestionDismiss {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        question_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     AckResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

@@ -926,6 +926,14 @@ impl Supervisor {
                         // without flicker).
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
+                    } else if outbound_type == "user_question_requested"
+                        || outbound_type == "user_question_resolved"
+                    {
+                        // Broadcast to every connected client so UI surfaces (Polaris
+                        // background tabs, TUI, CLI, mobile) can render and answer
+                        // pending questions for any session.
+                        let _ =
+                            events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
                     }
                 }
                 // The connection is gone: no reply can arrive on it any

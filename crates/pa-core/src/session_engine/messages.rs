@@ -19,6 +19,7 @@ pub const HARNESS_DIGEST_SUFFIX: &str = "\n</harness_state>";
 pub use pa_types::inbox_notice::{
     ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
     FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE, HEARTBEAT_PROMPT_CUSTOM_TYPE,
+    USER_QUESTION_RESPONSE_CUSTOM_TYPE,
 };
 pub use pa_types::slash_commands::{
     SESSION_SLASH_COMMAND_CUSTOM_TYPE, SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE,
@@ -49,6 +50,8 @@ pub const FACTORY_PROGRESS_PREVIEW_LABEL: &str = "Factory progress";
 pub const HEARTBEAT_PROMPT_PREVIEW_LABEL: &str = "Heartbeat prompt";
 /// The queue-strip label the completion notice's queued row carries.
 pub const BACKGROUND_CELL_PREVIEW_LABEL: &str = "Background cell finished";
+/// The queue-strip label a resolved user-question wake row carries.
+pub const USER_QUESTION_RESPONSE_PREVIEW_LABEL: &str = "User question answered";
 
 /// Why an unsuccessful compaction ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,6 +415,47 @@ pub fn create_factory_progress_message(
         content: UserContent::Text(format!(
             "[factory-progress run:{header_run}] {header_kind}: {detail}"
         )),
+        display: true,
+        details: Some(details),
+        timestamp,
+        rest: serde_json::Map::default(),
+    }
+}
+
+/// The durable wake row emitted when a pending `rlm.ask` user question is
+/// answered or dismissed while the session is idle or detached.
+#[must_use]
+pub fn create_user_question_response_message(
+    question_id: &str,
+    title: &str,
+    resolution: &pa_types::user_question::UserQuestionResolution,
+    timestamp: u64,
+) -> pa_types::session::CustomMessage {
+    let header_id = sanitize_message_header_value(question_id);
+    let header_title = sanitize_message_header_value(title);
+    let status = if resolution.dismissed {
+        "dismissed"
+    } else {
+        "answered"
+    };
+    let payload_json = serde_json::to_string(resolution).unwrap_or_else(|_| "{}".to_string());
+    let escaped_payload = escape_harness_notice_body(&payload_json);
+    let text = format!(
+        "<harness_notice kind=\"user_question_resolved\" id=\"{header_id}\" status=\"{status}\" title=\"{header_title}\">\n{escaped_payload}\n</harness_notice>"
+    );
+    let mut details = serde_json::json!({
+        "questionId": question_id,
+        "title": title,
+        "answers": resolution.answers,
+        "custom": resolution.custom,
+        "dismissed": resolution.dismissed,
+    });
+    if let Some(reason) = &resolution.reason {
+        details["reason"] = serde_json::json!(reason);
+    }
+    pa_types::session::CustomMessage {
+        custom_type: USER_QUESTION_RESPONSE_CUSTOM_TYPE.to_string(),
+        content: UserContent::Text(text),
         display: true,
         details: Some(details),
         timestamp,

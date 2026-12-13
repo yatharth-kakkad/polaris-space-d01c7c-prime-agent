@@ -17,6 +17,7 @@ use pa_types::session::CustomMessage;
 use super::messages::{
     self, ASYNC_BASH_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_PREVIEW_LABEL,
     BACKGROUND_CELL_PREVIEW_LABEL, FACTORY_PROGRESS_PREVIEW_LABEL,
+    USER_QUESTION_RESPONSE_PREVIEW_LABEL,
 };
 use super::{session_message_to_loop, SessionAgentMessage};
 
@@ -102,6 +103,25 @@ impl KernelNotice {
                 crate::autonomous::now_millis(),
             ),
             preview_label: BACKGROUND_CELL_PREVIEW_LABEL,
+        }
+    }
+
+    /// The inbox/steering wake notice for a resolved `rlm.ask` user question
+    /// when the session was idle or the waiting call had detached.
+    #[must_use]
+    pub fn user_question_response(
+        question_id: &str,
+        title: &str,
+        resolution: &pa_types::user_question::UserQuestionResolution,
+    ) -> Self {
+        Self {
+            row: messages::create_user_question_response_message(
+                question_id,
+                title,
+                resolution,
+                crate::autonomous::now_millis(),
+            ),
+            preview_label: USER_QUESTION_RESPONSE_PREVIEW_LABEL,
         }
     }
 }

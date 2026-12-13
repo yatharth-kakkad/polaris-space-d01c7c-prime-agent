@@ -74,6 +74,7 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.mark_session_closed();
         }
+        self.user_questions.close("shutdown");
         // Abort the side questions before anything else closes: otherwise the
         // reattached client's pane wedges on a turn no event will ever settle.
         self.side_questions

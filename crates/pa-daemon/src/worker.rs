@@ -172,8 +172,9 @@ pub struct Worker {
     /// The `/model` catalog background-refresh coalescing gate: at most
     /// one refresh plus one queued re-arm per burst.
     pub(crate) model_catalog_refresh_gate: std::sync::Arc<crate::model_catalog::RefreshGate>,
-    recovery: Arc<Mutex<Option<WorkerRecoveryJournal>>>,
+    pub(crate) recovery: Arc<Mutex<Option<WorkerRecoveryJournal>>>,
     side_questions: crate::side_question::SideQuestionManager,
+    pub(crate) user_questions: Arc<crate::user_questions::UserQuestionManager>,
     /// Single-use peer-transport grants (worker memory only).
     pub(crate) peer_grants: PeerGrantStore,
     pub(crate) compaction: crate::compaction::CompactionManager,
@@ -914,6 +915,16 @@ impl Worker {
             events.clone(),
             config.active_session_id.clone(),
         );
+        let user_questions = Arc::new(crate::user_questions::UserQuestionManager::new(
+            config.active_session_id.clone(),
+            events.clone(),
+        ));
+        if let Some(concrete) = agent_engine.as_ref() {
+            let questions_for_host = Arc::clone(&user_questions);
+            concrete.set_user_question_handler(Arc::new(move |request| {
+                questions_for_host.ask(request)
+            }));
+        }
         let compaction = crate::compaction::CompactionManager::new(
             std::sync::Arc::clone(&engine),
             events.clone(),
@@ -1012,6 +1023,7 @@ impl Worker {
             ),
             recovery,
             side_questions,
+            user_questions,
             peer_grants: PeerGrantStore::new(),
             compaction,
             tree_navigation,

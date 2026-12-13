@@ -289,6 +289,9 @@ pub struct AgentSessionEngine {
     /// build; `None` without a worker pump.
     progress_note_emit:
         std::sync::Mutex<Option<pa_core::session_engine::rlm_host::RlmProgressNoteEmit>>,
+    /// The worker's `ask_request` handler for native `rlm.ask`; `None` outside a daemon worker.
+    pub(crate) user_question_handler:
+        std::sync::Mutex<Option<pa_core::session_engine::user_question::UserQuestionHandler>>,
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,

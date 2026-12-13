@@ -43,6 +43,22 @@ impl OutboundFrame {
         }
     }
 
+    pub(crate) fn user_question_requested(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "user_question_requested",
+            seq: 0,
+        }
+    }
+
+    pub(crate) fn user_question_resolved(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "user_question_resolved",
+            seq: 0,
+        }
+    }
+
     /// Re-broadcast daemon-wide by the supervisor.
     pub(crate) fn heartbeats_changed() -> Self {
         OutboundFrame {

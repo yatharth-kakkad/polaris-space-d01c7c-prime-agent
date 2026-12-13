@@ -39,7 +39,7 @@ pub const INBOX_PERSISTENCE_ERROR_CLAUSE: &str =
 use pa_types::inbox_notice::{
     inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_CELL_DONE,
     INBOX_CLASS_CHILD_EXITED, INBOX_CLASS_CHILD_FAILED, INBOX_CLASS_FACTORY_PROGRESS,
-    INBOX_CLASS_HEARTBEAT,
+    INBOX_CLASS_HEARTBEAT, INBOX_CLASS_USER_QUESTION,
 };
 
 /// The coalescing batch state the daemon's notice sink owns: the
@@ -159,6 +159,7 @@ pub fn inbox_notice_fields(notice: &KernelNotice) -> Option<InboxNotice> {
         INBOX_CLASS_BASH_DONE => meta.get("command").and_then(Value::as_str),
         INBOX_CLASS_FACTORY_PROGRESS => meta.get("runId").and_then(Value::as_str),
         INBOX_CLASS_CELL_DONE => meta.get("cellId").and_then(Value::as_str),
+        INBOX_CLASS_USER_QUESTION => meta.get("questionId").and_then(Value::as_str),
         _ => None,
     };
     Some(InboxNotice {

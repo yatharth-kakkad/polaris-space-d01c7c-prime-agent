@@ -55,6 +55,7 @@ pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
 pub mod usage_store;
+pub mod user_question;
 
 mod admission;
 mod compaction_arms;

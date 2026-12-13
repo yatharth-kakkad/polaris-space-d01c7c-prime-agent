@@ -80,6 +80,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_and_send_queued",
     "start_side_question",
     "abort_side_question",
+    "user_question_list",
+    "user_question_respond",
+    "user_question_dismiss",
     "execute_bash",
     "execute_bash_and_wait",
     "abort_bash",
@@ -360,6 +363,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "background_cell_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "user_questions",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -669,6 +673,15 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::AbortSideQuestion {
+            active_session_id, ..
+        }
+        | DaemonCommand::UserQuestionList {
+            active_session_id, ..
+        }
+        | DaemonCommand::UserQuestionRespond {
+            active_session_id, ..
+        }
+        | DaemonCommand::UserQuestionDismiss {
             active_session_id, ..
         }
         | DaemonCommand::ExecuteBash {
@@ -994,6 +1007,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AbortAndSendQueued { .. } => "abort_and_send_queued",
         DaemonCommand::StartSideQuestion { .. } => "start_side_question",
         DaemonCommand::AbortSideQuestion { .. } => "abort_side_question",
+        DaemonCommand::UserQuestionList { .. } => "user_question_list",
+        DaemonCommand::UserQuestionRespond { .. } => "user_question_respond",
+        DaemonCommand::UserQuestionDismiss { .. } => "user_question_dismiss",
         DaemonCommand::ExecuteBash { .. } => "execute_bash",
         DaemonCommand::AbortBash { .. } => "abort_bash",
         DaemonCommand::ListKernelBash { .. } => "list_kernel_bash",
@@ -1116,6 +1132,40 @@ mod tests {
             assert!(pa_types::daemon::is_session_plane_daemon_command(kind));
         }
         assert!(default_server_capabilities().contains(&"kernel_bash_activity".to_string()));
+    }
+
+    #[test]
+    fn user_question_commands_are_session_scoped_and_advertised() {
+        for (command, kind) in [
+            (
+                json!({"type":"user_question_list","activeSessionId":"session"}),
+                "user_question_list",
+            ),
+            (
+                json!({"type":"user_question_respond","activeSessionId":"session","questionId":"uq_1","answers":{"q1":"a"},"custom":{}}),
+                "user_question_respond",
+            ),
+            (
+                json!({"type":"user_question_dismiss","activeSessionId":"session","questionId":"uq_1","reason":"cancelled"}),
+                "user_question_dismiss",
+            ),
+        ] {
+            let line = json!({"type":"command","id":"c1","protocol":current_protocol_info(),"command":command}).to_string();
+            let parsed = parse_daemon_command_line(&line).unwrap();
+            assert_eq!(command_type_name(&parsed.command), kind);
+            assert_eq!(command_active_session_id(&parsed.command), Some("session"));
+            assert!(pa_types::daemon::is_session_plane_daemon_command(kind));
+        }
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "user_question_list"
+        ));
+        assert!(pa_types::daemon::is_daemon_mutating_command(
+            "user_question_respond"
+        ));
+        assert!(pa_types::daemon::is_daemon_mutating_command(
+            "user_question_dismiss"
+        ));
+        assert!(default_server_capabilities().contains(&"user_questions".to_string()));
     }
 
     #[test]
