@@ -554,39 +554,44 @@ async fn recovery_review_includes_give_up_and_pending_rows_without_a_verdict() {
 
 #[tokio::test]
 async fn recovery_review_rejects_missing_changed_queue_and_replaced_worker_tokens() {
-    let worker = recovery_review_worker(/*busy*/ true).await;
-    let reviewed = recovery_resume_payload(&worker).await;
-    assert!(!worker.dispatch("resume_queue", &json!({})).await.success);
+    Box::pin(async {
+        let worker = Box::pin(recovery_review_worker(/*busy*/ true)).await;
+        let reviewed = Box::pin(recovery_resume_payload(&worker)).await;
+        assert!(
+            !Box::pin(worker.dispatch("resume_queue", &json!({})))
+                .await
+                .success
+        );
 
-    // Same visible queue and active ID, but a different worker cannot accept the old review.
-    let replacement = recovery_review_worker(/*busy*/ true).await;
-    assert_ne!(
-        worker.config.worker_instance_id,
-        replacement.config.worker_instance_id
-    );
-    assert!(
-        !replacement
-            .dispatch("resume_queue", &reviewed)
-            .await
-            .success
-    );
-    assert!(replacement.core.lock().unwrap().recovery_review_required);
-    let stale_delete = json!({
-        "lane": "steering", "index": 0, "expectedText": "possibly interrupted",
-        "recoveryReviewToken": reviewed["recoveryReviewToken"],
-        "mutation": { "type": "delete" }
-    });
-    assert!(
-        !replacement
-            .dispatch("mutate_queued_message", &stale_delete)
-            .await
-            .success
-    );
-    assert_eq!(replacement.core.lock().unwrap().steering.len(), 2);
+        // Same visible queue and active ID, but a different worker cannot accept the old review.
+        let replacement = Box::pin(recovery_review_worker(/*busy*/ true)).await;
+        assert_ne!(
+            worker.config.worker_instance_id,
+            replacement.config.worker_instance_id
+        );
+        assert!(
+            !replacement
+                .dispatch("resume_queue", &reviewed)
+                .await
+                .success
+        );
+        assert!(replacement.core.lock().unwrap().recovery_review_required);
+        let stale_delete = json!({
+            "lane": "steering", "index": 0, "expectedText": "possibly interrupted",
+            "recoveryReviewToken": reviewed["recoveryReviewToken"],
+            "mutation": { "type": "delete" }
+        });
+        assert!(
+            !replacement
+                .dispatch("mutate_queued_message", &stale_delete)
+                .await
+                .success
+        );
+        assert_eq!(replacement.core.lock().unwrap().steering.len(), 2);
 
-    // Even unchanged text with new attachments invalidates review; journal lanes alone
-    // cannot detect this change when attachments are modified in memory.
-    let edited = worker
+        // Even unchanged text with new attachments invalidates review; journal lanes alone
+        // cannot detect this change when attachments are modified in memory.
+        let edited = worker
         .dispatch(
             "mutate_queued_message",
             &json!({
@@ -597,34 +602,36 @@ async fn recovery_review_rejects_missing_changed_queue_and_replaced_worker_token
             }),
         )
         .await;
-    assert_eq!(edited.data.unwrap()["status"], "applied");
-    assert!(!worker.dispatch("resume_queue", &reviewed).await.success);
-    assert!(worker.core.lock().unwrap().recovery_review_required);
-    let updated = recovery_resume_payload(&worker).await;
-    assert_ne!(reviewed, updated);
-    assert!(
-        !worker
-            .dispatch("mutate_queued_message", &stale_delete)
-            .await
-            .success
-    );
-    assert_eq!(worker.core.lock().unwrap().steering.len(), 2);
-    // Clearing the queue also invalidates a token. The reviewed empty queue still can
-    // be explicitly acknowledged without invoking the scripted model with fake images.
-    assert!(worker.dispatch("clear_queue", &json!({})).await.success);
-    assert!(!worker.dispatch("resume_queue", &updated).await.success);
-    let empty = recovery_resume_payload(&worker).await;
-    assert!(worker.dispatch("resume_queue", &empty).await.success);
-    assert!(!worker.dispatch("resume_queue", &empty).await.success);
-    assert!(
-        !worker
-            .dispatch("mutate_queued_message", &stale_delete)
-            .await
-            .success
-    );
-    for fixture in [worker, replacement] {
-        fixture.core.lock().unwrap().shutdown_requested = true;
-        fixture.work_notify.notify_one();
-        let _ = std::fs::remove_dir_all(fixture.config.socket_path.parent().unwrap());
-    }
+        assert_eq!(edited.data.unwrap()["status"], "applied");
+        assert!(!worker.dispatch("resume_queue", &reviewed).await.success);
+        assert!(worker.core.lock().unwrap().recovery_review_required);
+        let updated = recovery_resume_payload(&worker).await;
+        assert_ne!(reviewed, updated);
+        assert!(
+            !worker
+                .dispatch("mutate_queued_message", &stale_delete)
+                .await
+                .success
+        );
+        assert_eq!(worker.core.lock().unwrap().steering.len(), 2);
+        // Clearing the queue also invalidates a token. The reviewed empty queue still can
+        // be explicitly acknowledged without invoking the scripted model with fake images.
+        assert!(worker.dispatch("clear_queue", &json!({})).await.success);
+        assert!(!worker.dispatch("resume_queue", &updated).await.success);
+        let empty = recovery_resume_payload(&worker).await;
+        assert!(worker.dispatch("resume_queue", &empty).await.success);
+        assert!(!worker.dispatch("resume_queue", &empty).await.success);
+        assert!(
+            !worker
+                .dispatch("mutate_queued_message", &stale_delete)
+                .await
+                .success
+        );
+        for fixture in [worker, replacement] {
+            fixture.core.lock().unwrap().shutdown_requested = true;
+            fixture.work_notify.notify_one();
+            let _ = std::fs::remove_dir_all(fixture.config.socket_path.parent().unwrap());
+        }
+    })
+    .await;
 }

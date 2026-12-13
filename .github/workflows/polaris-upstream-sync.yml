@@ -558,6 +558,8 @@ jobs:
     needs: [sync-upstream]
     if: needs.sync-upstream.outputs.needs_verify == 'true'
     runs-on: ubuntu-24.04
+    env:
+      RUST_MIN_STACK: "8388608"
     timeout-minutes: 45
     permissions:
       contents: read
