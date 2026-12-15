@@ -35,6 +35,7 @@ from .factory import (
 from .board import board
 from .experiments import experiments
 from .plan import plan
+from .skills import skills
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 from .user_question import ask, ask_question
 
@@ -1328,6 +1329,7 @@ class _RLMNamespace:
     plan = plan
     experiments = experiments
     bash_watchdog = bash_watchdog
+    skills = skills
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError(_NOT_CALLABLE_MESSAGE)
@@ -1392,6 +1394,7 @@ __all__ = [
     "progress_note",
     "rename",
     "rlm",
+    "skills",
     "spawn",
     "spawn_many",
 ]

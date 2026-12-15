@@ -72,6 +72,8 @@ async fn a_skill_command_prompt_expands_into_the_skill_block() {
     session.set_skills(vec![crate::skills::Skill {
         name: "web-search".to_string(),
         description: "search the web".to_string(),
+        prompt_summary: None,
+        coordinator_only: false,
         file_path: file_path.clone(),
         base_dir: dir.path().to_path_buf(),
         source_info: crate::skills::create_synthetic_source_info(

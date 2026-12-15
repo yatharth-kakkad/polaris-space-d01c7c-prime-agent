@@ -2,7 +2,9 @@
 //! restore: binds the `rlm`, `bash`, and MCP surfaces and pre-imports every
 //! Python skill.
 
-use super::KernelPythonSkill;
+use std::fmt::Write as _;
+
+use super::{KernelPythonSkill, KernelSkillMetadata};
 
 /// Line the runtime bootstrap prints when one or more pre-imported Python skills failed to import.
 /// The host scans the bootstrap cell's stdout for this marker.
@@ -91,10 +93,28 @@ pub fn build_rlm_bootstrap_code(
     python_skills: &[KernelPythonSkill],
     bash_notices_wired: bool,
 ) -> String {
+    build_rlm_bootstrap_code_with_skills(python_skills, &[], bash_notices_wired)
+}
+
+/// Same as [`build_rlm_bootstrap_code`], plus synchronous registration of
+/// `skill_catalog` into `rlm.skills._register(...)` for on-demand skill lookup.
+#[must_use]
+pub(crate) fn build_rlm_bootstrap_code_with_skills(
+    python_skills: &[KernelPythonSkill],
+    skill_catalog: &[KernelSkillMetadata],
+    bash_notices_wired: bool,
+) -> String {
     let mut runtime_code = String::from(RLM_BOOTSTRAP_RUNTIME_HEAD_CODE);
     if bash_notices_wired {
         runtime_code.push_str(RLM_BOOTSTRAP_BASH_NOTICES_LINE_CODE);
     }
+    let skills_json = serde_json::to_string(skill_catalog).unwrap_or_else(|_| "[]".to_string());
+    let skills_json_literal =
+        serde_json::to_string(&skills_json).unwrap_or_else(|_| "\"[]\"".to_string());
+    let _ = writeln!(
+        runtime_code,
+        "    import json as _prime_agent_skills_json\n    if hasattr(rlm, \"skills\"):\n        rlm.skills._register(_prime_agent_skills_json.loads({skills_json_literal}))"
+    );
     runtime_code.push_str(RLM_BOOTSTRAP_RUNTIME_TAIL_CODE);
     let base_code = format!("{RLM_BOOTSTRAP_HEADER_CODE}\n\n{runtime_code}");
     // TS: `[...new Set(pythonSkills.map(...))]` — first-seen order, so the pre-import loop follows
@@ -265,6 +285,81 @@ mod tests {
             !daemonless.contains("_set_completion_notices_wired"),
             "the daemonless bootstrap must not emit the toggle: {daemonless}"
         );
+    }
+
+    #[test]
+    fn bootstrap_code_registers_skill_catalog_synchronously() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_md,
+            "---\nname: demo-skill\ndescription: Demo \"quoted\" skill.\n---\n# Demo\nBody text.",
+        )
+        .unwrap();
+        let catalog = vec![KernelSkillMetadata {
+            name: "demo-skill".into(),
+            kind: "markdown".into(),
+            description: "Demo \"quoted\" skill.".into(),
+            file_path: skill_md.display().to_string(),
+            base_dir: skill_dir.display().to_string(),
+            python_import: None,
+        }];
+        let code = build_rlm_bootstrap_code_with_skills(&[], &catalog, false);
+        assert!(code.contains("rlm.skills._register("), "{code}");
+        assert!(code.contains("demo-skill"), "{code}");
+
+        let runtime_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("workspace root")
+            .join("prime-agent-runtime/src");
+        let python = [
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{h}/.prime/agent/kernel-venv/bin/python")),
+            Some("python3.11".into()),
+            Some("python3.12".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|bin| {
+            std::process::Command::new(bin)
+                .args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; assert sys.version_info >= (3, 11)",
+                ])
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        let Some(python) = python else {
+            return;
+        };
+        let script = format!(
+            "import sys\nsys.path.insert(0, {runtime:?})\n{code}\n\
+             assert [s['name'] for s in rlm.skills.list()] == ['demo-skill']\n\
+             assert [s['name'] for s in rlm.skills.search('quoted')] == ['demo-skill']\n\
+             assert rlm.skills.info('demo-skill')['base_dir'] == {base_dir:?}\n\
+             body = rlm.skills.read('demo-skill')\n\
+             assert 'References are relative to ' in body and '# Demo\\nBody text.' in body\n\
+             print('OK_SKILLS_BOOTSTRAP')\n",
+            runtime = runtime_src.to_string_lossy(),
+            base_dir = skill_dir.display().to_string(),
+        );
+        let output = std::process::Command::new(python)
+            .args(["-I", "-B", "-c", &script])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("OK_SKILLS_BOOTSTRAP"));
     }
 
     #[test]

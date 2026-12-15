@@ -55,8 +55,8 @@ impl PromptSegment {
 
 /// The assembled prompt plus its per-layer breakdown. `cached_prefix_len` is
 /// the byte length of the static prefix: `assembled[..cached_prefix_len]` is
-/// byte-identical across every session that shares the same custom-prompt
-/// and model-selection inputs.
+/// byte-identical across every session that shares the same custom-prompt,
+/// model-selection, and coordinator-vs-child (`rlm_depth > 0`) inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemPromptBreakdown {
     pub segments: Vec<PromptSegment>,
@@ -134,6 +134,8 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
+    let is_child = options.rlm_depth > 0;
+
     // The static prefix: the user's replacement prompt, or the layered files.
     match options.resources.system_prompt.as_deref() {
         Some(custom) if !custom.is_empty() => {
@@ -147,12 +149,12 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
             segments.push(PromptSegment::static_segment(
                 "core",
                 layers::layer_source("core").unwrap_or_default(),
-                layers::CORE_LAYER.trim().to_string(),
+                layers::core_layer(is_child).to_string(),
             ));
             segments.push(PromptSegment::static_segment(
                 "usage",
                 layers::layer_source("usage").unwrap_or_default(),
-                layers::USAGE_LAYER.trim().to_string(),
+                layers::usage_layer(is_child).to_string(),
             ));
             segments.push(PromptSegment::static_segment(
                 "opinionated",
@@ -196,13 +198,16 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    let visible_skills: Vec<&Skill> = options
+    let prompt_skills: Vec<Skill> = options
         .skills
         .iter()
-        .filter(|skill| !skill.disable_model_invocation)
+        .filter(|skill| {
+            !skill.disable_model_invocation && (!is_child || !skill.is_coordinator_only())
+        })
+        .cloned()
         .collect();
-    if has_file_access && !visible_skills.is_empty() {
-        let inventory = format_skills_for_prompt(options.skills).trim().to_string();
+    if has_file_access && !prompt_skills.is_empty() {
+        let inventory = format_skills_for_prompt(&prompt_skills).trim().to_string();
         segments.push(PromptSegment::dynamic_segment(
             "skills-inventory",
             "skill discovery",
@@ -498,6 +503,8 @@ mod tests {
         Skill {
             name: name.to_string(),
             description: format!("Skill {name}"),
+            prompt_summary: None,
+            coordinator_only: false,
             file_path: PathBuf::from("/skills/SKILL.md"),
             base_dir: PathBuf::from("/skills"),
             source_info: create_synthetic_source_info("/skills", "user", SourceScope::User, None),
@@ -585,8 +592,8 @@ mod tests {
             &prompt[..breakdown.cached_prefix_len],
             format!(
                 "{}\n\n{}\n\n{}",
-                layers::CORE_LAYER.trim(),
-                layers::USAGE_LAYER.trim(),
+                layers::core_layer(false),
+                layers::usage_layer(false),
                 layers::OPINIONATED_LAYER.trim()
             )
         );
@@ -603,13 +610,12 @@ mod tests {
         let base = Fixture::new();
         let mut with_context = Fixture::new();
         with_context.resources.agents_files = vec![agents_file("Rule one.")];
-        let mut other = with_context.options();
-        other.cwd = "/somewhere/else".to_string();
-        other.messages_path = None;
-        other.rlm_depth = 2;
-        other.generic_mcp_servers = vec!["slack".to_string()];
+        let mut other_root = with_context.options();
+        other_root.cwd = "/somewhere/else".to_string();
+        other_root.messages_path = None;
+        other_root.generic_mcp_servers = vec!["slack".to_string()];
         let left = system_prompt_breakdown(&base.options());
-        let right = system_prompt_breakdown(&other);
+        let right = system_prompt_breakdown(&other_root);
         assert_eq!(
             left.assembled[..left.cached_prefix_len],
             right.assembled[..right.cached_prefix_len]
@@ -617,8 +623,59 @@ mod tests {
         assert_eq!(left.cached_prefix_len, right.cached_prefix_len);
         assert!(right.assembled[right.cached_prefix_len..]
             .contains("Enabled generic MCP servers: `slack`"));
-        assert!(right.assembled[right.cached_prefix_len..]
+
+        let mut child_d1 = base.options();
+        child_d1.rlm_depth = 1;
+        let mut child_d2 = with_context.options();
+        child_d2.rlm_depth = 2;
+        child_d2.cwd = "/child/two".to_string();
+        child_d2.generic_mcp_servers = vec!["slack".to_string()];
+        let d1 = system_prompt_breakdown(&child_d1);
+        let d2 = system_prompt_breakdown(&child_d2);
+        assert_eq!(
+            d1.assembled[..d1.cached_prefix_len],
+            d2.assembled[..d2.cached_prefix_len],
+            "sibling children across depths share a byte-identical static prefix"
+        );
+        assert!(
+            d1.cached_prefix_len < left.cached_prefix_len,
+            "child static prefix is slimmer than coordinator static prefix"
+        );
+        assert!(d2.assembled[d2.cached_prefix_len..]
             .contains("You are a child agent spawned by your parent agent."));
+    }
+
+    #[test]
+    fn child_prompt_omits_coordinator_only_and_ui_skills() {
+        let mut fixture = Fixture::new();
+        let mut custom_coord = skill("custom-coord", None);
+        custom_coord.coordinator_only = true;
+        fixture.skills.extend([
+            skill("goal", Some("goal")),
+            skill("ponytail", None),
+            skill("browser", Some("browser")),
+            custom_coord,
+        ]);
+
+        let root_prompt = build_system_prompt(&fixture.options());
+        assert!(root_prompt.contains("<name>refine</name>"));
+        assert!(root_prompt.contains("<name>goal</name>"));
+        assert!(root_prompt.contains("<name>ponytail</name>"));
+        assert!(root_prompt.contains("<name>browser</name>"));
+        assert!(root_prompt.contains("<name>custom-coord</name>"));
+        assert!(root_prompt.contains("<name>web-search</name>"));
+        assert!(root_prompt.contains("<name>agent-message</name>"));
+
+        let mut child_opts = fixture.options();
+        child_opts.rlm_depth = 1;
+        let child_prompt = build_system_prompt(&child_opts);
+        assert!(!child_prompt.contains("<name>refine</name>"));
+        assert!(!child_prompt.contains("<name>goal</name>"));
+        assert!(!child_prompt.contains("<name>ponytail</name>"));
+        assert!(!child_prompt.contains("<name>browser</name>"));
+        assert!(!child_prompt.contains("<name>custom-coord</name>"));
+        assert!(child_prompt.contains("<name>web-search</name>"));
+        assert!(child_prompt.contains("<name>agent-message</name>"));
     }
 
     #[test]

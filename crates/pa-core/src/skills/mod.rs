@@ -6,6 +6,7 @@ pub mod frontmatter;
 pub mod loader;
 pub mod prompt_templates;
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -90,6 +91,10 @@ pub struct SkillPythonMetadata {
 pub struct Skill {
     pub name: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_summary: Option<String>,
+    #[serde(default)]
+    pub coordinator_only: bool,
     pub file_path: PathBuf,
     pub base_dir: PathBuf,
     pub source_info: SourceInfo,
@@ -121,6 +126,108 @@ impl Skill {
             "markdown"
         }
     }
+
+    /// Whether this skill is omitted from child (`rlm_depth > 0`) prompt
+    /// inventories while remaining accessible in the kernel via `rlm.skills.read`
+    /// and pre-imported Python modules.
+    #[must_use]
+    pub fn is_coordinator_only(&self) -> bool {
+        self.coordinator_only || BUILTIN_COORDINATOR_ONLY_SKILLS.contains(&self.name.as_str())
+    }
+}
+
+/// Skills already documented in `core.md`; their `<description>` is omitted from
+/// `<available_skills>` to avoid repeating core tool documentation.
+const CORE_DOCUMENTED_SKILLS: &[&str] = &[
+    "agent-message",
+    "agent-observe",
+    "artifact",
+    "attach-image",
+    "attach-video",
+    "compact",
+    "edit",
+    "goal",
+    "mcp",
+    "refine",
+    "rlm-heartbeat",
+];
+
+/// Built-in coordinator-only and desktop-UI skills omitted from child (`rlm_depth > 0`)
+/// `<available_skills>` prompt inventories.
+const BUILTIN_COORDINATOR_ONLY_SKILLS: &[&str] = &[
+    "goal",
+    "rlm-heartbeat",
+    "refine",
+    "artifact",
+    "factory",
+    "skill-creator",
+    "skill-installer",
+    "artifacts",
+    "browser",
+    "write",
+    "walle",
+    "design-taste-frontend",
+    "ponytail",
+    "ponytail-audit",
+];
+
+const MAX_PROMPT_DESCRIPTION_CHARS: usize = 140;
+
+fn first_sentence(text: &str) -> &str {
+    let mut iter = text.char_indices().peekable();
+    while let Some((_, ch)) = iter.next() {
+        if matches!(ch, '.' | '!' | '?') {
+            while let Some(&(_, close)) = iter.peek() {
+                if matches!(close, '"' | '\'' | ')' | ']') {
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            match iter.peek() {
+                None => return text,
+                Some(&(next_idx, next_ch)) if next_ch.is_whitespace() => {
+                    return &text[..next_idx];
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    text
+}
+
+fn concise_skill_description(skill: &Skill) -> String {
+    let custom = skill
+        .prompt_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty());
+    let raw = custom.unwrap_or(&skill.description);
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    let text = if custom.is_some() {
+        collapsed.as_str()
+    } else {
+        first_sentence(&collapsed)
+    };
+    if text.chars().count() <= MAX_PROMPT_DESCRIPTION_CHARS {
+        return text.to_string();
+    }
+    let limit = MAX_PROMPT_DESCRIPTION_CHARS - 3;
+    let byte_end = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(idx, _)| idx);
+    let mut cut = &text[..byte_end];
+    if let Some(space_idx) = cut.rfind(' ') {
+        if cut[..space_idx].chars().count() >= 60 {
+            cut = &cut[..space_idx];
+        }
+    }
+    let cut = cut.trim_end_matches([' ', ',', ';', ':', '-', '(']);
+    format!("{cut}...")
 }
 
 /// Runtime info for kernel-side Python skill preparation.
@@ -203,8 +310,9 @@ pub(crate) fn validate_description(description: &str) -> Vec<String> {
 pub(crate) use validate_description as validate_skill_description;
 pub(crate) use validate_name as validate_skill_name;
 
-/// Format skills for a system prompt (Agent Skills XML standard); skills
-/// with `disable-model-invocation` are excluded.
+/// Format skills for a system prompt as compact 1-line XML entries; skills
+/// with `disable-model-invocation` are excluded. Full SKILL.md contents load on
+/// demand via `rlm.skills.read(name)`.
 #[must_use]
 pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
     let visible: Vec<&Skill> = skills
@@ -215,32 +323,36 @@ pub fn format_skills_for_prompt(skills: &[Skill]) -> String {
         return String::new();
     }
     let mut lines = vec![
-        "\n\nThe following skills provide specialized instructions for specific tasks.".to_string(),
-        "Use python_repl to inspect a skill's file when the task matches its description.".to_string(),
-        "Skills with a python_import are prepared in the persistent Python kernel when available and can be called directly by that import name.".to_string(),
-        "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.".to_string(),
+        "\n\nSkills provide specialized instructions; call `rlm.skills.read(name)` to load a skill's full SKILL.md (with its base directory for relative paths) or `rlm.skills.search(query)` to search.".to_string(),
+        "Skills with a `python_import` are pre-imported in the Python kernel and callable by that name.".to_string(),
         String::new(),
         "<available_skills>".to_string(),
     ];
     for skill in visible {
-        lines.push("  <skill>".to_string());
-        lines.push(format!("    <name>{}</name>", escape_xml(&skill.name)));
-        lines.push(format!("    <type>{}</type>", skill.kind_label()));
+        let mut entry = format!(
+            "  <skill><name>{}</name><type>{}</type>",
+            escape_xml(&skill.name),
+            skill.kind_label(),
+        );
         if let Some(python) = &skill.python {
-            lines.push(format!(
-                "    <python_import>{}</python_import>",
+            let _ = write!(
+                entry,
+                "<python_import>{}</python_import>",
                 escape_xml(&python.import_name)
-            ));
+            );
         }
-        lines.push(format!(
-            "    <description>{}</description>",
-            escape_xml(&skill.description)
-        ));
-        lines.push(format!(
-            "    <location>{}</location>",
-            escape_xml(&skill.file_path.display().to_string())
-        ));
-        lines.push("  </skill>".to_string());
+        if !CORE_DOCUMENTED_SKILLS.contains(&skill.name.as_str()) {
+            let description = concise_skill_description(skill);
+            if !description.is_empty() {
+                let _ = write!(
+                    entry,
+                    "<description>{}</description>",
+                    escape_xml(&description)
+                );
+            }
+        }
+        entry.push_str("</skill>");
+        lines.push(entry);
     }
     lines.push("</available_skills>".to_string());
     lines.join("\n")
@@ -350,6 +462,8 @@ mod tests {
         Skill {
             name: name.to_string(),
             description: "test skill".to_string(),
+            prompt_summary: None,
+            coordinator_only: false,
             file_path: file_path.clone(),
             base_dir: dir.to_path_buf(),
             source_info: create_synthetic_source_info(
@@ -519,10 +633,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_formatting_excludes_hidden() {
-        let skill = |name: &str, disable: bool| Skill {
+    fn prompt_formatting_excludes_hidden_and_uses_compact_xml() {
+        let skill = |name: &str, desc: &str, disable: bool| Skill {
             name: name.to_string(),
-            description: format!("Does {name}"),
+            description: desc.to_string(),
+            prompt_summary: None,
+            coordinator_only: false,
             file_path: PathBuf::from("/s/SKILL.md"),
             base_dir: PathBuf::from("/s"),
             source_info: create_synthetic_source_info("/s", "user", SourceScope::User, None),
@@ -530,11 +646,78 @@ mod tests {
             kind: SkillKind::Markdown,
             python: None,
         };
-        let hidden = format_skills_for_prompt(&[skill("hidden", true)]);
+        let hidden = format_skills_for_prompt(&[skill("hidden", "Does hidden", true)]);
         assert_eq!(hidden, "");
-        let formatted = format_skills_for_prompt(&[skill("web-search", false)]);
-        assert!(formatted.contains("<name>web-search</name>"));
-        assert!(formatted.contains("<type>markdown</type>"));
-        assert!(formatted.contains("<description>Does web-search</description>"));
+
+        let ponytail_desc = "Lazy senior dev mode: the smallest change that fully solves the task, and a reply a busy human understands in one read. Use on any coding task (writing, fixing, refactoring) and when the user says ponytail.";
+        let formatted = format_skills_for_prompt(&[
+            skill(
+                "web-search",
+                "Search You.com and Serper. Configure API keys via /mcp.",
+                false,
+            ),
+            skill("ponytail", ponytail_desc, false),
+            skill("mcp", "Use external MCP services.", false),
+            skill("edit", "Replace an exact string.", false),
+        ]);
+        assert!(!formatted.contains("<location>"));
+        assert!(formatted.contains("rlm.skills.read(name)"));
+        assert!(formatted.contains(
+            "  <skill><name>web-search</name><type>markdown</type><description>Search You.com and Serper.</description></skill>"
+        ));
+        assert!(formatted.contains(
+            "  <skill><name>ponytail</name><type>markdown</type><description>Lazy senior dev mode: the smallest change that fully solves the task, and a reply a busy human understands in one read.</description></skill>"
+        ));
+        assert!(!formatted.contains("Use on any coding task"));
+        assert!(formatted.contains("  <skill><name>mcp</name><type>markdown</type></skill>"));
+        assert!(formatted.contains("  <skill><name>edit</name><type>markdown</type></skill>"));
+    }
+
+    #[test]
+    fn frontmatter_parses_prompt_summary_and_coordinator_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("custom-ui");
+        std::fs::create_dir_all(&skill_dir).expect("mkdir");
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: custom-ui\ndescription: Long default description. Second sentence.\nprompt-summary: Concise custom summary.\ncoordinator-only: true\n---\nbody",
+        )
+        .expect("write");
+        let loaded = crate::skills::load_skills_from_dir(dir.path(), "user");
+        assert_eq!(loaded.skills.len(), 1);
+        let skill = &loaded.skills[0];
+        assert_eq!(
+            skill.prompt_summary.as_deref(),
+            Some("Concise custom summary.")
+        );
+        assert!(skill.coordinator_only);
+        assert!(skill.is_coordinator_only());
+        let formatted = format_skills_for_prompt(&loaded.skills);
+        assert!(formatted.contains("<description>Concise custom summary.</description>"));
+        assert!(!formatted.contains("Long default description"));
+    }
+
+    #[test]
+    fn long_first_sentence_caps_at_140_chars() {
+        let long_desc = "Audit a repository and fix verified findings: bugs, fragile workflows, data loss, security, concurrency, slow paths, resource waste, missing meaningful tests, and stale or unnecessary code and docs. Preserve appearance.";
+        let skill = Skill {
+            name: "audit-long".to_string(),
+            description: long_desc.to_string(),
+            prompt_summary: None,
+            coordinator_only: false,
+            file_path: PathBuf::from("/s/SKILL.md"),
+            base_dir: PathBuf::from("/s"),
+            source_info: create_synthetic_source_info("/s", "user", SourceScope::User, None),
+            disable_model_invocation: false,
+            kind: SkillKind::Markdown,
+            python: None,
+        };
+        let summary = concise_skill_description(&skill);
+        assert!(
+            summary.chars().count() <= MAX_PROMPT_DESCRIPTION_CHARS,
+            "{summary}"
+        );
+        assert!(summary.ends_with("..."), "{summary}");
+        assert!(!summary.contains("Preserve appearance"));
     }
 }

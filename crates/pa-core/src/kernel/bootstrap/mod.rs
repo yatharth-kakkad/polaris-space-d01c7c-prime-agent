@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::anyhow;
 
 use dir_lock::acquire_bootstrap_lock;
+pub(crate) use runtime_code::build_rlm_bootstrap_code_with_skills;
 pub use runtime_code::{
     build_rlm_bootstrap_code, parse_unavailable_python_skills, UnavailablePythonSkills,
     PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER,
@@ -34,6 +35,19 @@ pub struct KernelPythonSkill {
     pub import_name: String,
     pub package_path: PathBuf,
     pub pyproject_path: PathBuf,
+}
+
+/// Compact metadata for one model-visible skill registered into `rlm.skills` at bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct KernelSkillMetadata {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub description: String,
+    pub file_path: String,
+    pub base_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_import: Option<String>,
 }
 
 /// The default extra packages pre-installed in the kernel venv and promised to

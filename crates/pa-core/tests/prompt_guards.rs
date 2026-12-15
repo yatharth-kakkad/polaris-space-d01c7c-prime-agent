@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use pa_core::prompts::layers::{CORE_LAYER, OPINIONATED_LAYER, USAGE_LAYER};
+use pa_core::prompts::layers::{core_layer, usage_layer, OPINIONATED_LAYER};
 use pa_core::prompts::model_prompts::MODEL_PROMPTS_TOML;
 use pa_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, FactoryChild, SegmentKind,
@@ -93,8 +93,10 @@ const DYNAMIC_ONLY_MARKERS: &[&str] = &[
 #[test]
 fn static_layers_contain_no_dynamic_content() {
     for (name, text) in [
-        ("core", CORE_LAYER),
-        ("usage", USAGE_LAYER),
+        ("core(coordinator)", core_layer(false)),
+        ("core(child)", core_layer(true)),
+        ("usage(coordinator)", usage_layer(false)),
+        ("usage(child)", usage_layer(true)),
         ("opinionated", OPINIONATED_LAYER),
         ("model-prompts", MODEL_PROMPTS_TOML),
     ] {
@@ -105,6 +107,10 @@ fn static_layers_contain_no_dynamic_content() {
                  dynamic content must stay in the tail, not the cacheable prefix"
             );
         }
+        assert!(
+            !text.contains("<!--") && !text.contains("-->"),
+            "static layer {name} leaked an HTML comment marker"
+        );
     }
 }
 
@@ -117,7 +123,7 @@ fn cached_prefix_is_stable_across_sessions() {
     options.cwd = "/first/cwd".to_string();
     options.messages_path = Some("/first/session.jsonl".to_string());
     options.model_prompt_extras = Some("model guidance.");
-    let first = system_prompt_breakdown(&options);
+    let first_root = system_prompt_breakdown(&options);
 
     let other_settings = SettingsManager::in_memory(
         &serde_json::from_value(serde_json::json!({ "agentInbox": { "enabled": false } })).unwrap(),
@@ -130,54 +136,98 @@ fn cached_prefix_is_stable_across_sessions() {
         append_system_prompt: vec!["And one more thing.".into()],
         ..Default::default()
     };
-    let mut options = session_options(&other_settings, &other_resources, &skills);
-    options.cwd = "/completely/different".into();
-    options.messages_path = None;
-    options.model_prompt_extras = Some("model guidance.");
-    options.rlm_depth = 3;
-    options.generic_mcp_servers = vec!["slack".into(), "github".into()];
-    let second = system_prompt_breakdown(&options);
+    let mut second_root_opts = session_options(&other_settings, &other_resources, &skills);
+    second_root_opts.cwd = "/completely/different".into();
+    second_root_opts.messages_path = None;
+    second_root_opts.model_prompt_extras = Some("model guidance.");
+    second_root_opts.generic_mcp_servers = vec!["slack".into(), "github".into()];
+    let second_root = system_prompt_breakdown(&second_root_opts);
 
-    assert_eq!(first.cached_prefix_len, second.cached_prefix_len);
+    // Depth-0 root sessions share a byte-identical static prefix.
+    assert_eq!(first_root.cached_prefix_len, second_root.cached_prefix_len);
     assert_eq!(
-        &first.assembled[..first.cached_prefix_len],
-        &second.assembled[..second.cached_prefix_len]
+        &first_root.assembled[..first_root.cached_prefix_len],
+        &second_root.assembled[..second_root.cached_prefix_len]
     );
     assert_eq!(
-        &first.assembled[..first.cached_prefix_len],
+        &first_root.assembled[..first_root.cached_prefix_len],
         &format!(
             "{}\n\n{}\n\n{}\n\nmodel guidance.",
-            CORE_LAYER.trim(),
-            USAGE_LAYER.trim(),
+            core_layer(false),
+            usage_layer(false),
             OPINIONATED_LAYER.trim()
         )
     );
 
-    let first_tail = &first.assembled[first.cached_prefix_len..];
+    let first_tail = &first_root.assembled[first_root.cached_prefix_len..];
     assert!(first_tail.contains("Current date: "));
     assert!(first_tail.contains("Working directory: /first/cwd"));
     assert!(first_tail.contains("Recursive agent depth: 0 (root)"));
     assert!(first_tail.contains("<available_skills>"));
     assert!(first_tail.contains("Pre-installed Python packages:"));
-    let second_tail = &second.assembled[second.cached_prefix_len..];
+    let second_tail = &second_root.assembled[second_root.cached_prefix_len..];
     assert!(second_tail.contains("/completely/different"));
     assert!(second_tail.contains("Enabled generic MCP servers: `github`, `slack`."));
-    assert!(second_tail.contains("Recursive agent depth: 3 (not root)"));
-    assert!(second_tail.contains("You are a child agent spawned by your parent agent."));
     assert!(second_tail.contains("# Project Context"));
     assert!(second_tail.ends_with("And one more thing."));
 
-    for segment in &first.segments {
-        let inside = first
-            .assembled
-            .find(&segment.text)
-            .is_some_and(|at| at < first.cached_prefix_len);
-        assert_eq!(
-            inside,
-            segment.kind == SegmentKind::Static,
-            "segment {} on the wrong side of the cache boundary",
-            segment.name
-        );
+    // Depth >= 1 sibling children share a byte-identical slimmed static prefix.
+    let mut child_one_opts = session_options(&settings, &resources, &skills);
+    child_one_opts.cwd = "/child/one".into();
+    child_one_opts.model_prompt_extras = Some("model guidance.");
+    child_one_opts.rlm_depth = 1;
+    let child_one = system_prompt_breakdown(&child_one_opts);
+
+    let mut child_two_opts = session_options(&other_settings, &other_resources, &skills);
+    child_two_opts.cwd = "/child/two".into();
+    child_two_opts.messages_path = None;
+    child_two_opts.model_prompt_extras = Some("model guidance.");
+    child_two_opts.rlm_depth = 3;
+    child_two_opts.generic_mcp_servers = vec!["slack".into(), "github".into()];
+    let child_two = system_prompt_breakdown(&child_two_opts);
+
+    assert_eq!(child_one.cached_prefix_len, child_two.cached_prefix_len);
+    assert_eq!(
+        &child_one.assembled[..child_one.cached_prefix_len],
+        &child_two.assembled[..child_two.cached_prefix_len]
+    );
+    assert_eq!(
+        &child_one.assembled[..child_one.cached_prefix_len],
+        &format!(
+            "{}\n\n{}\n\n{}\n\nmodel guidance.",
+            core_layer(true),
+            usage_layer(true),
+            OPINIONATED_LAYER.trim()
+        )
+    );
+    assert!(child_two.assembled[child_two.cached_prefix_len..]
+        .contains("Recursive agent depth: 3 (not root)"));
+    assert!(child_two.assembled[child_two.cached_prefix_len..]
+        .contains("You are a child agent spawned by your parent agent."));
+
+    // Child prompt achieves >= 25% char reduction vs coordinator prompt.
+    let root_chars = first_root.assembled.chars().count();
+    let child_chars = child_one.assembled.chars().count();
+    let reduction_pct = (root_chars - child_chars) as f64 * 100.0 / root_chars as f64;
+    assert!(
+        reduction_pct >= 25.0,
+        "expected >=25% child prompt char reduction, got {reduction_pct:.1}% \
+         (root={root_chars}, child={child_chars})"
+    );
+
+    for breakdown in [&first_root, &child_one] {
+        for segment in &breakdown.segments {
+            let inside = breakdown
+                .assembled
+                .find(&segment.text)
+                .is_some_and(|at| at < breakdown.cached_prefix_len);
+            assert_eq!(
+                inside,
+                segment.kind == SegmentKind::Static,
+                "segment {} on the wrong side of the cache boundary",
+                segment.name
+            );
+        }
     }
 }
 
@@ -238,6 +288,7 @@ const KERNEL_LOCAL_TOKENS: &[&str] = &[
     "mcp.describe_tool",
     "rlm.ask",
     "rlm.bash_watchdog",
+    "rlm.skills",
 ];
 
 /// The vendored runtime's harness-state API (`rlm.harness` CRUD and
@@ -515,7 +566,7 @@ fn documented_surface_tokens() -> BTreeSet<String> {
     let breakdown = system_prompt_breakdown(&emit_child);
     let dynamic_tail = &breakdown.assembled[breakdown.cached_prefix_len..];
     let mut documented = BTreeSet::new();
-    for line in CORE_LAYER.lines().chain(dynamic_tail.lines()) {
+    for line in core_layer(false).lines().chain(dynamic_tail.lines()) {
         let Some(rest) = line.trim_start().strip_prefix("- `") else {
             continue;
         };
@@ -692,10 +743,12 @@ fn generic_mcp_skill_renders_in_the_prompt_inventory() {
 /// the pre-#3580 rule to await commands before ending the turn.
 #[test]
 fn usage_layer_has_no_await_before_turn_end_rule() {
-    assert!(
-        !USAGE_LAYER.contains("await commands before ending the turn"),
-        "every session kind has completion notifications: the await-before-turn-end rule is stale"
-    );
+    for layer in [usage_layer(false), usage_layer(true)] {
+        assert!(
+            !layer.contains("await commands before ending the turn"),
+            "every session kind has completion notifications: the await-before-turn-end rule is stale"
+        );
+    }
 }
 
 #[test]

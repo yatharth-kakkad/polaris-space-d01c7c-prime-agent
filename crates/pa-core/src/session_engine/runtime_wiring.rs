@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::runtime::QueuedGoalContextPurge;
-use crate::kernel::bootstrap::KernelPythonSkill;
+use crate::kernel::bootstrap::{KernelPythonSkill, KernelSkillMetadata};
 use crate::kernel::provisioner::{
     IpythonKernelProvisioner as KernelProvisioner, IpythonKernelProvisionerOptions,
 };
@@ -293,6 +293,28 @@ pub fn kernel_python_skills(skills: &[Skill]) -> Vec<KernelPythonSkill> {
         .collect()
 }
 
+/// Kernel-side skill catalog registered into `rlm.skills` at bootstrap.
+/// Excludes `disable-model-invocation` skills while keeping all other
+/// model-visible skills so children retain full `rlm.skills.read` access.
+#[must_use]
+pub fn kernel_skill_catalog(skills: &[Skill]) -> Vec<KernelSkillMetadata> {
+    skills
+        .iter()
+        .filter(|skill| !skill.disable_model_invocation)
+        .map(|skill| KernelSkillMetadata {
+            name: skill.name.clone(),
+            kind: skill.kind_label().to_string(),
+            description: skill.description.clone(),
+            file_path: skill.file_path.display().to_string(),
+            base_dir: skill.base_dir.display().to_string(),
+            python_import: skill
+                .python
+                .as_ref()
+                .map(|python| python.import_name.clone()),
+        })
+        .collect()
+}
+
 /// Build the kernel provisioner for a session: host handlers for the goal/heartbeat bridge
 /// plus the pre-imported skills. The session's agent dir is propagated into the kernel env
 /// (`PRIME_AGENT_CODING_AGENT_DIR`): an embedding host whose ambient env differs must not
@@ -311,6 +333,7 @@ pub fn kernel_provisioner(
     session_id: String,
     handlers: HostRequestHandlers,
     python_skills: Vec<KernelPythonSkill>,
+    skill_catalog: Vec<KernelSkillMetadata>,
     cwd: std::path::PathBuf,
     agent_dir: &std::path::Path,
     shell_path: Option<std::path::PathBuf>,
@@ -381,6 +404,7 @@ pub fn kernel_provisioner(
             session_id: Some(session_id),
             host_handlers: handlers,
             python_skills,
+            skill_catalog,
             // Only persistent sessions (which have an artifact dir) get
             // a revivable snapshot (TS `snapshotDir`).
             snapshot_dir: session_artifact_dir,
@@ -677,6 +701,8 @@ mod tests {
         crate::skills::Skill {
             name: name.to_string(),
             description: "a skill".to_string(),
+            prompt_summary: None,
+            coordinator_only: false,
             file_path: std::path::PathBuf::from("/skills/SKILL.md"),
             base_dir: std::path::PathBuf::from("/skills"),
             source_info: create_synthetic_source_info("/skills", "user", SourceScope::User, None),

@@ -11,8 +11,9 @@ use anyhow::anyhow;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::kernel::bootstrap::{
-    build_rlm_bootstrap_code, parse_unavailable_python_skills, KernelBootstrapProgressHandler,
-    KernelPythonSkill, UnavailablePythonSkills,
+    build_rlm_bootstrap_code_with_skills, parse_unavailable_python_skills,
+    KernelBootstrapProgressHandler, KernelPythonSkill, KernelSkillMetadata,
+    UnavailablePythonSkills,
 };
 use crate::kernel::cancellation::AbortSignal;
 use crate::kernel::manager::{KernelStartOptions, ReplKernelManager};
@@ -134,6 +135,7 @@ pub struct IpythonKernelProvisionerOptions {
     pub session_id: Option<String>,
     pub host_handlers: HostRequestHandlers,
     pub python_skills: Vec<KernelPythonSkill>,
+    pub skill_catalog: Vec<KernelSkillMetadata>,
     /// Artifact directory of a persistent session; the revivable snapshot and
     /// the stderr log live there. `None` for ephemeral sessions.
     pub snapshot_dir: Option<PathBuf>,
@@ -585,8 +587,9 @@ async fn start_kernel_impl(
     let snapshot_dir = options.snapshot_dir.clone();
     // The bounded-await default keys on the bash.completed host handler:
     // one source of truth (the registry the daemon registers the notice in).
-    let bootstrap_code = build_rlm_bootstrap_code(
+    let bootstrap_code = build_rlm_bootstrap_code_with_skills(
         &options.python_skills,
+        &options.skill_catalog,
         options
             .host_handlers
             .get(BASH_COMPLETED_REQUEST_TYPE)

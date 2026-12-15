@@ -132,9 +132,21 @@ pub(crate) fn load_skill_from_file(
     } else {
         None
     };
+    let prompt_summary = frontmatter
+        .get("prompt-summary")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let coordinator_only = frontmatter
+        .get("coordinator-only")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let skill = Skill {
         name,
         description,
+        prompt_summary,
+        coordinator_only,
         file_path: file_path.to_path_buf(),
         base_dir: skill_dir.to_path_buf(),
         source_info: create_synthetic_source_info(

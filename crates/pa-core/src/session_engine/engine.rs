@@ -604,6 +604,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let model_visible_skills =
         super::runtime_wiring::model_visible_skills(resources.skills.clone(), &handlers);
     let python_skills = super::runtime_wiring::kernel_python_skills(&model_visible_skills);
+    let skill_catalog = super::runtime_wiring::kernel_skill_catalog(&model_visible_skills);
     // TS resolves the web-search credential on the host: `!command` key refs
     // cannot run in-kernel (the websearch skill's auth.json fallback reads
     // literals and env-var names, not commands). The selected provider's
@@ -649,6 +650,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         session_id.clone(),
         handlers,
         python_skills.clone(),
+        skill_catalog,
         cwd.clone(),
         &config.agent_dir,
         kernel_shell_path,

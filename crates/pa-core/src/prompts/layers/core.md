@@ -16,8 +16,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
     - `.output() -> str`
     - `.poll() -> BashResult | None`
     - `.kill(sig: int = SIGTERM, grace: float = 5.0) -> None`: SIGTERM, escalating to SIGKILL; on Windows kill() uses taskkill /T and detached or reparented descendants may survive
-    - `.snooze(minutes: float = 10.0, *, reason: str = "") -> dict`: synchronous; suppress output-inactivity stall alerts for `minutes` (also works on a live `BashSnapshot`)
-    - `.resolve_stall(*, note: str = "") -> dict`: synchronous; mark the current stall alert handled until output resumes or the command exits (also works on a live `BashSnapshot`)
+    - `.snooze(minutes: float = 10.0, *, reason: str = "") -> dict` / `.resolve_stall(*, note: str = "") -> dict`: synchronous (also on a live `BashSnapshot`); suppress stall alerts for `minutes`, or mark the stall handled until output resumes or exit
     - `await handle`: waits according to this session's bash completion contract; the handle remains awaitable after command completion
   - `BashResult`
     - `.exit_code: int`
@@ -40,10 +39,13 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `count: int`
   - `oldest_arrived_at_ms: int | None`
   - `classes: dict[str, int]`
-- `rlm.bash_watchdog.status() -> dict` / `rlm.bash_watchdog.snooze(target: int | str | BashHandle | BashSnapshot, minutes: float = 10.0, *, reason: str = "") -> dict` / `rlm.bash_watchdog.resolve(target: int | str | BashHandle | BashSnapshot, *, note: str = "") -> dict`: synchronous; inspect live/stalled background bash commands, suppress stall alerts for `minutes` (e.g. during quiet compiles or tests), or mark a stall handled until output resumes or exit (target by `pid`, `activity_id`, or handle; equivalents on a handle are `handle.snooze(minutes=10.0, *, reason="")` and `handle.resolve_stall(*, note="")`)
-- `rlm.ask(title: str, questions: list[dict] | dict | str, *, timeout_s: float | None = None) -> dict`: ask the user 1-10 structured questions/choices and return `{"answers", "custom", "dismissed"}` (plus `"reason"` on dismiss/timeout); call this whenever blocking user input, choice, or confirmation is needed instead of asking in plain text
-- `rlm.plan.write(steps: list) -> dict` / `rlm.plan.done(*steps: int, start_next: bool = False) -> dict` / `rlm.plan.start(*steps: int, complete_previous: bool = False) -> dict` / `rlm.plan.advance(step: int | None = None) -> dict` / `rlm.plan.skip(*steps: int, reason: str | None = None) -> dict` / `rlm.plan.show() -> dict | None` / `rlm.plan.clear() -> None`: durable live session roadmap for multi-step work (3+ distinct steps, up to 24 steps; coordinator-only writes, read-only `show()` in children; reconcile every step before the final answer)
-- `rlm.experiments.write(objective: str | dict, *, entries: list | None = None, baseline: str | None = None, primary_metric: str | dict | None = None, source: dict | None = None, decisions: list | None = None) -> dict` / `rlm.experiments.get() -> dict | None` / `rlm.experiments.clear() -> None`: durable live declarative experiment board for comparing >=2 competing approaches, ablations, models, or benchmark runs with measurable outcomes (point `source` at real JSON/JSONL/CSV files for live updates; keep each entry's `note` to a crisp 1-line takeaway; coordinator-only writes, read-only `get()` in children; never log routine coding or audit waves)
+- `rlm.bash_watchdog.status() -> dict` / `rlm.bash_watchdog.snooze(target: int | str | BashHandle | BashSnapshot, minutes: float = 10.0, *, reason: str = "") -> dict` / `rlm.bash_watchdog.resolve(target: int | str | BashHandle | BashSnapshot, *, note: str = "") -> dict`: synchronous; inspect or manage live/stalled background bash commands by `pid`, `activity_id`, or handle (see `BashHandle.snooze`/`.resolve_stall`)
+<!-- coordinator-only:start -->
+- `rlm.ask(title: str, questions: list[dict] | dict | str, *, timeout_s: float | None = None) -> dict`: ask 1-10 structured questions -> `{"answers", "custom", "dismissed"}` (plus `"reason"` on dismiss/timeout); use instead of plain text for blocking user input, choices, or confirmation
+- `rlm.plan.write(steps: list) -> dict` / `rlm.plan.done(*steps: int, start_next: bool = False) -> dict` / `rlm.plan.start(*steps: int, complete_previous: bool = False) -> dict` / `rlm.plan.advance(step: int | None = None) -> dict` / `rlm.plan.skip(*steps: int, reason: str | None = None) -> dict` / `rlm.plan.show() -> dict | None` / `rlm.plan.clear() -> None`: durable session roadmap (3-24 steps; coordinator-only writes, read-only `show()` in children; reconcile all steps before final answer)
+- `rlm.experiments.write(objective: str | dict, *, entries: list | None = None, baseline: str | None = None, primary_metric: str | dict | None = None, source: dict | None = None, decisions: list | None = None) -> dict` / `rlm.experiments.get() -> dict | None` / `rlm.experiments.clear() -> None`: durable experiment board for >=2 comparable runs/ablations/models with metrics (`source` reads JSON/JSONL/CSV; 1-line `note` per entry; coordinator-only writes, read-only `get()` in children; skip routine coding/audits)
+<!-- coordinator-only:end -->
+<!-- child-only: - `rlm.plan.show() -> dict | None` / `rlm.experiments.get() -> dict | None`: read-only access to the coordinator's live session plan and experiment board -->
 
 ## Subagents
 
@@ -53,7 +55,9 @@ The following programmatic tools are available in the REPL for subagent manageme
 
 - `rlm.spawn(prompt: str, *, name: str, model: str | None = None, thinking: str | None = None, cwd: str | None = None, kind: str | None = None) -> RLMSpawnHandle`: spawns a new subagent one level deeper than the caller; returns immediately; errors when the caller cannot create subagents; if not given, `model` and `thinking` are inherited from the parent; `cwd` starts the child in that directory (relative paths resolve against the session cwd; it must exist) and loads its project context; results never arrive as `rlm.spawn()` return values, they arrive only via agent_message; `name` must be unique among the spawned agent's siblings, and be meaningful and descriptive but short; `kind="decision"` spawns the Decision API child (the model comes from the `decisionModel` setting): send it a JSON decision request `{"seq": <int>, "state": ..., "questions": {...}}` and its answer comes back as a tagged agent_message reply `{"type": "decision_api.decision", "seq": <the request's seq>, ...}` that lands in the caller's inbox like every agent message: read it with `rlm.inbox.read(sender=<the child's name>)`, where each message's text carries the reply JSON after its `[agent-message from ...]` header; the spawn prompt's ready answer comes back the same way with a null `seq` ("Decision child ready."), and a request without a `seq` still answers with `seq: null`; a message that is not a valid decision request answers with an `"error"` reply instead of a decision. A reply wakes an idle caller with a short inbox notice; replies that arrive while the caller is busy coalesce into one notice and one extra turn after its current turn, and a running cell can read waiting replies with `rlm.inbox.read` without waiting for its turn to end. A request may carry at most 4 data-URL images, and the whole request rides one agent message capped at 16,384 chars (~12 KB of image base64)
 - `rlm.spawn_many(specs, *, max_concurrency: int = 8) -> list[RLMSpawnHandle]`: spawn a fan-out of children from a list of `{prompt, name, ...}` mappings (the same kwargs `rlm.spawn` takes), bounded by the concurrency semaphore and preserving input order; raises when any spec is invalid or any spawn fails
+<!-- coordinator-only:start -->
 - `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another depth-0 session; only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent
+<!-- coordinator-only:end -->
 - `rlm.find_models(query: str = '', limit: int = 8) -> list[RLMModel]`
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
@@ -65,12 +69,14 @@ The following programmatic tools are available in the REPL for subagent manageme
   - `name: str`
   - `session_dir: Path`
   - `model: str`: provider/model, full resolved model name
+<!-- coordinator-only:start -->
 - `RLMCreateSessionHandle`
   - `active_session_id: str`: live daemon-instance id
   - `session_id: str`: durable on-disk session identity
   - `name: str`
   - `session_file: Path`: path to persisted session log
   - `model: str`: provider/model, full resolved model name
+<!-- coordinator-only:end -->
 - `RLMSubagent`
   - `rlm_child_id: str`
   - `active_session_id: str | None`
@@ -96,6 +102,7 @@ The following programmatic tools are available in the REPL for a2a communication
   - `rlm.board.claim(key: str, *, ttl_s: float = 300.0, note: str = "") -> dict` / `rlm.board.release(key: str) -> dict`: atomic cross-process claims — acquire when free or expired, renew your own, and only the owning session releases; the reply carries `acquired` and the current claim
   - `rlm.board.vote(proposal_id: str, choice: str, *, rationale: str = "") -> dict` / `rlm.board.tally(proposal_id: str, *, quorum: int | None = None) -> dict`: one vote per session per proposal (a re-vote updates in place) with the live tally — `counts`, `quorum_met`, `leader`, and `tied`; the vote store is bounded (a per-proposal voter cap and a capped retained-proposal count)
 
+<!-- coordinator-only:start -->
 ## Continual Harness
 
 prime-agent is a continual harness. During a session, persistent memories can be written and read. These stay available even after multiple compactions.
@@ -159,6 +166,9 @@ Memories are created by two mechanisms:
     - `evidence: str`
     - `outcome: str`
     - `created_at: str`
+<!-- coordinator-only:end -->
+<!-- child-only: ## Continual Harness -->
+<!-- child-only: Read-only access via `rlm.harness.overview()`, `rlm.harness.search(query)`, and `rlm.get_harness_state()`; leave persistent harness writes and refinement to the coordinator unless explicitly asked. -->
 
 ## Compaction
 
@@ -174,8 +184,9 @@ prime-agent compacts automatically when there is only a given number of tokens l
   - `text: str`: the message's plain text
   - `timestamp: int | None`: milliseconds since the epoch
   - `raw: dict`: the stored message, including tool calls and thinking
-- `rlm.session.get_model() -> dict`: inspect this session's current `{model, provider, model_id, model_name, thinking, available_thinking_levels, subagent_model, subagent_depth, service_tier, busy, pending}` (read-only; works in both coordinator and child sessions)
-- `rlm.session.set_model(*, model: str | None = None, thinking: str | None = None, subagent_model: str | None = ..., subagent_depth: int | None = None, service_tier: str | None = None) -> dict`: coordinator-only (depth 0); validates targets against the live model catalog, dynamically clamps unsupported thinking levels to the highest supported level with a `note`, applies immediately when idle, or merges onto the turn-boundary queue when busy (pass `subagent_model=None` or `"inherit"` to clear the subagent override)
+- `rlm.session.get_model() -> dict`: read-only (coordinator & children) -> `{model, provider, model_id, model_name, thinking, available_thinking_levels, subagent_model, subagent_depth, service_tier, busy, pending}`
+<!-- coordinator-only:start -->
+- `rlm.session.set_model(*, model: str | None = None, thinking: str | None = None, subagent_model: str | None = ..., subagent_depth: int | None = None, service_tier: str | None = None) -> dict`: coordinator-only (depth 0); validates against live catalog, clamps unsupported `thinking` with a `note`, applies when idle or merges at turn boundary when busy (`subagent_model=None` or `"inherit"` clears override)
 
 ## Goal
 
@@ -202,6 +213,8 @@ prime-agent can publish a local file or directory as a private static Hugging Fa
 - `artifact.list(*, namespace: str | None = None, limit: int = 20) -> dict`: list static artifact Spaces under the namespace
 - `artifact.delete(repo_id: str) -> dict`: delete an artifact Space by `namespace/slug`
 - `artifact.whoami() -> dict`: inspect the signed-in Hugging Face user, organizations, and default artifact namespace
+<!-- coordinator-only:end -->
+
 ## MCP
 
 prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.
@@ -215,6 +228,8 @@ prime-agent has support for programmatic tools that are defined in the MCP forma
 - `mcp.describe_tool(connection_id: str, tool: str) -> dict`: one live tool's name, description, and inputSchema
 
 ## Skills
+
+- `rlm.skills.list() -> list[dict]` / `rlm.skills.search(query: str) -> list[dict]` / `rlm.skills.info(name: str) -> dict` / `rlm.skills.read(name: str) -> str`: synchronous; inspect registered skills or load a skill's frontmatter-stripped `SKILL.md` with its `base_dir` note on demand
 
 prime-agent provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. The executable code is always pre-imported in the REPL as a programmatic tool, and a callable skill module can be called directly (`await <skill>(...)`).
 
