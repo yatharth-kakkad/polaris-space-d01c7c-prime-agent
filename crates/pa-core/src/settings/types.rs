@@ -358,6 +358,12 @@ pub const DEFAULT_AGENT_INBOX_BURST_THRESHOLD: usize = 4;
 /// Sliding window (ms) for burst detection in `agentInbox` auto mode.
 pub const DEFAULT_AGENT_INBOX_BURST_WINDOW_MS: u64 = 5_000;
 
+/// Minimum allowed value for `pythonMaxOutputChars` (1 KiB).
+pub const MIN_PYTHON_MAX_OUTPUT_CHARS: usize = 1_024;
+
+/// Maximum allowed value for `pythonMaxOutputChars` (1 MiB).
+pub const MAX_PYTHON_MAX_OUTPUT_CHARS: usize = 1_048_576;
+
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -409,6 +415,11 @@ pub struct Settings {
     /// session row when it carries rich output). The model can pass a
     /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
+    /// Optional per-cell stdout/stderr/result character cap for `python_repl`
+    /// (`pythonMaxOutputChars`, clamped to `1_024..=1_048_576`; default 12,288).
+    pub python_max_output_chars: Option<usize>,
+    /// Enable the repeated-error and spin-loop guard (`loopGuardEnabled`, default `true`).
+    pub loop_guard_enabled: Option<bool>,
     /// Explicit override for `await bash(cmd)` inline wait window in
     /// milliseconds. When unset, the runtime scales dynamically from 30s
     /// (quiet) down to 1-10s under concurrent background jobs or subagents.

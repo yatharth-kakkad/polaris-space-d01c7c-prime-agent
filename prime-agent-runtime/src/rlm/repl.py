@@ -56,6 +56,10 @@ _RESULT_TEXT_CAP = 1_048_576
 _RESULT_TRUNCATION_MARKER = f"\n[... result truncated at {_RESULT_TEXT_CAP} characters ...]"
 # Oversized display and host_request payloads fail the cell instead of wedging host memory.
 _PAYLOAD_CAP = 16 * 1024 * 1024
+# Mirrors pa-core `DEFAULT_MAX_OUTPUT_CHARS`: when a cell's stdout or stderr exceeds the
+# active cap, the full stream (up to `_LAST_OUT_CAP`) is saved in `_last_out` / `_last_err`.
+_DEFAULT_MAX_OUTPUT_CHARS = 12_288
+_LAST_OUT_CAP = 2 * 1024 * 1024
 
 # Names the session bootstrap re-creates on every start; never snapshotted.
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
@@ -78,9 +82,45 @@ _serve_task: asyncio.Task[Any] | None = None
 
 
 class _CellExecution:
-    def __init__(self) -> None:
+    def __init__(self, *, capture_output: bool = True) -> None:
         self.finished = asyncio.Event()
         self.owner: asyncio.Task[Any] | None = None
+        self._capture_output = capture_output
+        self._out_lock = threading.Lock()
+        self.stdout_chunks: list[str] = []
+        self.stdout_buffered = 0
+        self.stdout_chars = 0
+        self.stderr_chunks: list[str] = []
+        self.stderr_buffered = 0
+        self.stderr_chars = 0
+
+    def record_output(self, stream: str, text: str) -> None:
+        if not self._capture_output or not text:
+            return
+        with self._out_lock:
+            if stream == "stdout":
+                self.stdout_chars += len(text)
+                remaining = _LAST_OUT_CAP - self.stdout_buffered
+                if remaining > 0:
+                    chunk = text if len(text) <= remaining else text[:remaining]
+                    self.stdout_chunks.append(chunk)
+                    self.stdout_buffered += len(chunk)
+            elif stream == "stderr":
+                self.stderr_chars += len(text)
+                remaining = _LAST_OUT_CAP - self.stderr_buffered
+                if remaining > 0:
+                    chunk = text if len(text) <= remaining else text[:remaining]
+                    self.stderr_chunks.append(chunk)
+                    self.stderr_buffered += len(chunk)
+
+    def snapshot_captured_output(self) -> tuple[int, str, int, str]:
+        with self._out_lock:
+            return (
+                self.stdout_chars,
+                "".join(self.stdout_chunks),
+                self.stderr_chars,
+                "".join(self.stderr_chunks),
+            )
 
 
 # Asyncio tasks copy cell context at creation, so detached tasks retain their
@@ -542,6 +582,9 @@ class _TaggedWriter(io.TextIOBase):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
         if text:
             cell_id = _current_cell.get()
+            execution = _current_cell_execution.get()
+            if execution is not None:
+                execution.record_output(self._stream, text)
             with self._frame_lock:
                 for start in range(0, len(text), _STREAM_FRAME_TEXT_CAP):
                     _send(
@@ -863,7 +906,12 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     filename = f"<cell-{_cell_counter}>"
     with _interrupt_lock:
         _cell_files[filename] = cell_id
-    execution = _CellExecution()
+    raw_cap = req.get("max_output_chars")
+    if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 0:
+        max_output_chars = raw_cap
+    else:
+        max_output_chars = _DEFAULT_MAX_OUTPUT_CHARS
+    execution = _CellExecution(capture_output=not runtime_bootstrap)
     cell_token = _current_cell.set(cell_id)
     execution_token = _current_cell_execution.set(execution)
     suppress_token = file_guard.enter_suppress() if runtime_bootstrap else None
@@ -888,6 +936,14 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             if result_text is not None:
                 result_text = _cap_text(result_text)
             _drain_output()
+            if not runtime_bootstrap:
+                stdout_chars, stdout_full, stderr_chars, stderr_full = (
+                    execution.snapshot_captured_output()
+                )
+                if stdout_chars > max_output_chars:
+                    ns["_last_out"] = stdout_full
+                if stderr_chars > max_output_chars:
+                    ns["_last_err"] = stderr_full
         finally:
             # Close the interrupt window before the protocol sends so a
             # handler-raised KeyboardInterrupt can never tear a frame mid-_send.

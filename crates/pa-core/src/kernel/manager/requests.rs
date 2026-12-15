@@ -75,6 +75,12 @@ impl HeadTailBuffer {
         self.head.is_empty() && self.tail.is_empty()
     }
 
+    /// Whether the buffered text exceeds `max_chars` (characters were or will be omitted).
+    pub(crate) fn is_truncated(&self, max_chars: usize) -> bool {
+        let (_, tail_cap) = Self::split_cap(max_chars);
+        self.omitted > 0 || self.tail_chars > tail_cap
+    }
+
     /// Buffer stream text within `max_chars`: fill the head, then roll the
     /// tail window at its cap, counting the chars that fall out of it.
     pub(crate) fn push(&mut self, text: &str, max_chars: usize) {
@@ -707,6 +713,8 @@ impl ReplKernelManager {
                                 ExecuteResult {
                                     stdout,
                                     stderr,
+                                    stdout_truncated: false,
+                                    stderr_truncated: false,
                                     result: None,
                                     diffs: None,
                                     attachments: None,

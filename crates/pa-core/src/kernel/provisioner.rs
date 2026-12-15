@@ -121,6 +121,8 @@ pub struct IpythonKernelProvisionerOptions {
     /// completion goes to `on_background_cell`. The runtime bootstrap and
     /// internal state ops never arm it.
     pub cell_timeout_ms: Option<u64>,
+    /// Optional per-cell stdout/stderr/result character cap (`None`: default cap).
+    pub max_output_chars: Option<usize>,
     /// The session's shared cell wake: fires the detach on a user/inbox
     /// interrupt.
     pub cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
@@ -241,6 +243,12 @@ impl IpythonKernelProvisioner {
     #[must_use]
     pub fn cell_timeout_ms(&self) -> Option<u64> {
         self.inner.options.cell_timeout_ms
+    }
+
+    /// The per-cell output character cap (`None`: default cap).
+    #[must_use]
+    pub fn max_output_chars(&self) -> Option<usize> {
+        self.inner.options.max_output_chars
     }
 
     /// The session's shared cell wake, when one was wired.

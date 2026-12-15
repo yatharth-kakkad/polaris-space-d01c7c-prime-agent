@@ -681,6 +681,24 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS)
     }
 
+    /// Optional per-cell `python_repl` output character cap (`pythonMaxOutputChars`),
+    /// clamped to `1_024..=1_048_576`. `None` uses `DEFAULT_MAX_OUTPUT_CHARS`.
+    #[must_use]
+    pub fn get_python_max_output_chars(&self) -> Option<usize> {
+        self.merged.python_max_output_chars.map(|value| {
+            value.clamp(
+                crate::settings::types::MIN_PYTHON_MAX_OUTPUT_CHARS,
+                crate::settings::types::MAX_PYTHON_MAX_OUTPUT_CHARS,
+            )
+        })
+    }
+
+    /// Whether the session loop guard is enabled (`loopGuardEnabled`, default `true`).
+    #[must_use]
+    pub fn get_loop_guard_enabled(&self) -> bool {
+        self.merged.loop_guard_enabled.unwrap_or(true)
+    }
+
     /// Explicit override for `await bash(cmd)` inline wait timeout in
     /// milliseconds (`bashAwaitTimeoutMs`). `None` uses dynamic scaling.
     #[must_use]
@@ -1528,5 +1546,39 @@ mod tests {
         assert_eq!(manager.get_image_model(), None);
         let manager = SettingsManager::in_memory(&Settings::default());
         assert_eq!(manager.get_image_model(), None);
+    }
+
+    #[test]
+    fn python_max_output_chars_clamps_and_loop_guard_defaults_on() {
+        let default_mgr = SettingsManager::in_memory(&Settings::default());
+        assert_eq!(default_mgr.get_python_max_output_chars(), None);
+        assert!(default_mgr.get_loop_guard_enabled());
+
+        let too_low = SettingsManager::in_memory(&Settings {
+            python_max_output_chars: Some(100),
+            loop_guard_enabled: Some(false),
+            ..Settings::default()
+        });
+        assert_eq!(
+            too_low.get_python_max_output_chars(),
+            Some(crate::settings::types::MIN_PYTHON_MAX_OUTPUT_CHARS)
+        );
+        assert!(!too_low.get_loop_guard_enabled());
+
+        let too_high = SettingsManager::in_memory(&Settings {
+            python_max_output_chars: Some(10_000_000),
+            ..Settings::default()
+        });
+        assert_eq!(
+            too_high.get_python_max_output_chars(),
+            Some(crate::settings::types::MAX_PYTHON_MAX_OUTPUT_CHARS)
+        );
+
+        let parsed: Settings =
+            serde_json::from_str(r#"{"pythonMaxOutputChars": 32768, "loopGuardEnabled": false}"#)
+                .expect("camelCase settings deserialize");
+        let parsed_mgr = SettingsManager::in_memory(&parsed);
+        assert_eq!(parsed_mgr.get_python_max_output_chars(), Some(32_768));
+        assert!(!parsed_mgr.get_loop_guard_enabled());
     }
 }

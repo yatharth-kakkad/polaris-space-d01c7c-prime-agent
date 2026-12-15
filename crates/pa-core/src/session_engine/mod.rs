@@ -28,6 +28,7 @@ pub mod image_model_routing;
 pub mod inbox;
 pub mod ipython_state;
 pub mod late_sent_messages;
+pub(crate) mod loop_guard;
 pub mod messages;
 pub mod model_resolution_notice;
 pub mod model_usage;

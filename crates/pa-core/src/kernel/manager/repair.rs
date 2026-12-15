@@ -151,6 +151,7 @@ impl Inner {
             Request::Execute {
                 code: code.to_string(),
                 runtime_bootstrap: true,
+                max_output_chars: None,
             },
             ExecuteOptions {
                 internal: true,

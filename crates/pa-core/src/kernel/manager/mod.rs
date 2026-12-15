@@ -183,6 +183,8 @@ impl InternalExecuteResult {
             result: ExecuteResult {
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
                 result: None,
                 diffs: None,
                 attachments: None,
@@ -214,6 +216,8 @@ impl InternalExecuteResult {
             result: ExecuteResult {
                 stdout,
                 stderr,
+                stdout_truncated: false,
+                stderr_truncated: false,
                 result: None,
                 diffs: None,
                 attachments: None,
@@ -248,6 +252,8 @@ impl InternalExecuteResult {
             result: ExecuteResult {
                 stdout,
                 stderr,
+                stdout_truncated: false,
+                stderr_truncated: false,
                 result: None,
                 diffs: None,
                 attachments: None,
@@ -911,6 +917,7 @@ impl ReplKernelManager {
             Request::Execute {
                 code: code.to_string(),
                 runtime_bootstrap: opts.runtime_bootstrap,
+                max_output_chars: opts.max_output_chars,
             },
             opts,
             execution_timeout_ms,

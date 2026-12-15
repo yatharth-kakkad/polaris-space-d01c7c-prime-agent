@@ -3918,5 +3918,68 @@ class BashActivityFrameCapTest(unittest.TestCase):
         self.assertEqual(huge_meta["tail"], "")
 
 
+class LastOutPreservationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repl = ReplProcess()
+        self.addCleanup(self.repl.close)
+        self.repl.ready()
+
+    def test_last_out_and_last_err_saved_only_when_exceeding_cap_and_preserved_across_slices(self):
+        # Small output under the default 12_288-char cap must NOT create _last_out or _last_err.
+        self.repl.execute("small", "print('hello'); import sys; print('err', file=sys.stderr)")
+        events = self.repl.execute("check-absent", "('_last_out' in globals(), '_last_err' in globals())")
+        self.assertEqual(one(events, "result")["text"], "(False, False)")
+
+        # Oversized stdout (> 12_288) saves full output in _last_out; small stderr does not set _last_err.
+        self.repl.execute(
+            "big-out",
+            "print('A' * 6000 + 'MIDDLE_MARKER' + 'Z' * 8000, end='')",
+        )
+        # Small follow-up slice cell prints < 12_288 chars and must NOT overwrite _last_out.
+        slice_events = self.repl.execute("slice-out", "print(_last_out[5998:6015])")
+        self.assertEqual(stream_text(slice_events, "stdout"), "AAMIDDLE_MARKERZZ\n")
+        events = self.repl.execute("still-full", "(len(_last_out), '_last_err' in globals())")
+        self.assertEqual(one(events, "result")["text"], f"({6000 + len('MIDDLE_MARKER') + 8000}, False)")
+
+        # Oversized stderr with custom max_output_chars saves full stderr in _last_err.
+        self.repl.send(
+            {
+                "type": "execute",
+                "id": "big-err",
+                "code": "import sys; sys.stderr.write('E' * 250)",
+                "max_output_chars": 100,
+            }
+        )
+        self.repl.until_done("big-err")
+        err_check = self.repl.execute("check-err", "len(_last_err)")
+        self.assertEqual(one(err_check, "result")["text"], "250")
+
+        # Underscore-prefixed _last_out / _last_err must stay hidden from list_names.
+        self.repl.send({"type": "list_names", "id": "ln1"})
+        ln_events = self.repl.until_done("ln1")
+        names = one(ln_events, "done")["names"]
+        self.assertNotIn("_last_out", names)
+        self.assertNotIn("_last_err", names)
+
+    def test_last_out_skips_runtime_bootstrap_and_caps_at_2mib(self):
+        # runtime_bootstrap cells must never populate _last_out.
+        self.repl.send(
+            {
+                "type": "execute",
+                "id": "boot",
+                "code": "print('B' * 20000, end='')",
+                "runtime_bootstrap": True,
+            }
+        )
+        self.repl.until_done("boot")
+        ev = self.repl.execute("boot-check", "'_last_out' in globals()")
+        self.assertEqual(one(ev, "result")["text"], "False")
+
+        # Output exceeding _LAST_OUT_CAP (2 MiB) is capped at 2 MiB in _last_out.
+        self.repl.execute("huge-out", "print('X' * (2 * 1024 * 1024 + 5000), end='')")
+        ev2 = self.repl.execute("huge-check", "len(_last_out)")
+        self.assertEqual(one(ev2, "result")["text"], str(2 * 1024 * 1024))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ use crate::kernel::bootstrap::KernelPythonSkill;
 
 /// Per-cell stdout/stderr cap. `HeadTailBuffer` splits it between head and
 /// tail, so a long failing run keeps its printed verdict.
-pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 65_536;
+pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_288;
 pub const HOST_REQUEST_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 pub const KERNEL_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 1_500;
@@ -42,7 +42,7 @@ pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "The Python kernel is stil
 pub const KERNEL_BUSY_BACKGROUND_CELL_MESSAGE: &str = "The Python kernel is still running a backgrounded cell, so this request cannot start until it settles. Read the cell's completion notice when it arrives. The user can cancel backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired.";
 
 /// Cap for unattributed background output buffered between and during cells.
-pub const MAX_BACKGROUND_OUTPUT_CHARS: usize = 64 * 1024;
+pub const MAX_BACKGROUND_OUTPUT_CHARS: usize = 16 * 1024;
 
 pub const MAX_KERNEL_STDERR_CHARS: usize = 8 * 1024;
 
@@ -236,6 +236,12 @@ pub struct KernelError {
 pub struct ExecuteResult {
     pub stdout: String,
     pub stderr: String,
+    /// `true` when `stdout` exceeded the cell output cap and was truncated
+    /// (full output up to the kernel cap is preserved in `_last_out`).
+    pub stdout_truncated: bool,
+    /// `true` when `stderr` exceeded the cell output cap and was truncated
+    /// (full output up to the kernel cap is preserved in `_last_err`).
+    pub stderr_truncated: bool,
     /// Text of the cell's trailing expression value, if the cell produced one.
     pub result: Option<String>,
     /// Diffs emitted via display events, in order.
@@ -356,7 +362,7 @@ pub struct ExecuteOptions {
     pub on_stream: Option<StreamCallback>,
     /// Receives agent messages the kernel reports after the cell settled.
     pub on_late_sent_agent_message: Option<LateSentAgentMessageCallback>,
-    /// Cap stdout / stderr / result at this many characters. Default 65536.
+    /// Cap stdout / stderr / result at this many characters. Default 12288.
     pub max_output_chars: Option<usize>,
     /// Synthetic host cell (snapshot/restore/list); excluded from lastCellCode attribution.
     pub internal: bool,

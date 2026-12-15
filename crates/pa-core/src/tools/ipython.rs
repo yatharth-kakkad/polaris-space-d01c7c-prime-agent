@@ -55,6 +55,8 @@ pub struct ExecuteResult {
     pub status: ExecuteStatus,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
     pub result: Option<String>,
     pub duration_ms: Option<u64>,
     /// Output that arrived without this cell's id, shown separately.
@@ -262,7 +264,13 @@ pub fn settled_cell_output_text(result: &ExecuteResult, background_output: Optio
             text.push_str(part);
         }
     };
+    if result.stdout_truncated {
+        push("[stdout truncated; full output saved in _last_out — inspect slices e.g. print(_last_out[start:end])]");
+    }
     push(&result.stderr);
+    if result.stderr_truncated {
+        push("[stderr truncated; full output saved in _last_err — inspect slices e.g. print(_last_err[start:end])]");
+    }
     if let Some(result_text) = &result.result {
         push(result_text);
     }
@@ -834,5 +842,50 @@ mod tests {
                 "cdé12345".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn settled_cell_output_text_appends_last_out_and_last_err_hints_only_when_truncated() {
+        let plain = ExecuteResult {
+            stdout: "hello".to_string(),
+            stderr: "warn".to_string(),
+            ..ExecuteResult::default()
+        };
+        assert_eq!(settled_cell_output_text(&plain, None), "hello\nwarn");
+
+        let stdout_only = ExecuteResult {
+            stdout: "head\n[... 5000 chars omitted ...]\ntail".to_string(),
+            stdout_truncated: true,
+            stderr: "minor".to_string(),
+            stderr_truncated: false,
+            ..ExecuteResult::default()
+        };
+        assert_eq!(
+            settled_cell_output_text(&stdout_only, None),
+            "head\n[... 5000 chars omitted ...]\ntail\n[stdout truncated; full output saved in _last_out — inspect slices e.g. print(_last_out[start:end])]\nminor"
+        );
+
+        let stderr_only = ExecuteResult {
+            stdout: "ok".to_string(),
+            stdout_truncated: false,
+            stderr: "ehead\n[... 5000 chars omitted ...]\netail".to_string(),
+            stderr_truncated: true,
+            ..ExecuteResult::default()
+        };
+        assert_eq!(
+            settled_cell_output_text(&stderr_only, None),
+            "ok\nehead\n[... 5000 chars omitted ...]\netail\n[stderr truncated; full output saved in _last_err — inspect slices e.g. print(_last_err[start:end])]"
+        );
+
+        let both = ExecuteResult {
+            stdout: "out".to_string(),
+            stdout_truncated: true,
+            stderr: "err".to_string(),
+            stderr_truncated: true,
+            ..ExecuteResult::default()
+        };
+        let rendered = settled_cell_output_text(&both, None);
+        assert!(rendered.contains("_last_out"));
+        assert!(rendered.contains("_last_err"));
     }
 }

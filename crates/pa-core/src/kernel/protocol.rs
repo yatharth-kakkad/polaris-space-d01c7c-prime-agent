@@ -24,6 +24,9 @@ pub enum Request {
         /// (`prime-agent-runtime/src/rlm/repl.py`), so this execute never
         /// releases the factory boot arm.
         runtime_bootstrap: bool,
+        /// Optional per-cell stdout/stderr character cap forwarded to the
+        /// runtime so `_last_out` / `_last_err` triggers at the exact host cap.
+        max_output_chars: Option<usize>,
     },
     Interrupt,
     HostReply {
@@ -72,7 +75,18 @@ impl Request {
             Request::Execute {
                 code,
                 runtime_bootstrap,
-            } => json!({ "type": "execute", "code": code, "runtime_bootstrap": runtime_bootstrap }),
+                max_output_chars,
+            } => {
+                let mut frame = json!({
+                    "type": "execute",
+                    "code": code,
+                    "runtime_bootstrap": runtime_bootstrap,
+                });
+                if let Some(cap) = max_output_chars {
+                    frame["max_output_chars"] = json!(cap);
+                }
+                frame
+            }
             Request::Interrupt => json!({ "type": "interrupt" }),
             Request::HostReply { data } => json!({ "type": "host_reply", "data": data }),
             Request::Snapshot {
@@ -345,6 +359,23 @@ mod tests {
         let v = req.to_json();
         assert_eq!(v["type"], "snapshot");
         assert_eq!(v["prune_oversized"], true);
+
+        let exec_default = Request::Execute {
+            code: "1+1".into(),
+            runtime_bootstrap: false,
+            max_output_chars: None,
+        }
+        .to_json();
+        assert_eq!(exec_default["type"], "execute");
+        assert!(exec_default.get("max_output_chars").is_none());
+
+        let exec_capped = Request::Execute {
+            code: "1+1".into(),
+            runtime_bootstrap: false,
+            max_output_chars: Some(16_384),
+        }
+        .to_json();
+        assert_eq!(exec_capped["max_output_chars"], 16_384);
     }
 
     #[test]

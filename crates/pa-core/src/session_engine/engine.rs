@@ -388,6 +388,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // default cell time limit (default 60s, `0` disables).
     let python_cell_timeout_ms = settings.get_python_cell_timeout_ms();
+    let python_max_output_chars = settings.get_python_max_output_chars();
+    let loop_guard_enabled =
+        settings.get_loop_guard_enabled() && !super::loop_guard::is_disabled_by_env();
     let bash_await_timeout_ms = settings.get_bash_await_timeout_ms();
     let web_search_provider = settings.get_web_search_provider();
     let (mcp_skill_overrides, generic_mcp_servers, built_manager) =
@@ -658,6 +661,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         websearch_env,
         session_artifact_dir,
         cell_timeout_ms,
+        python_max_output_chars,
         bash_await_timeout_ms,
         cell_wake.clone(),
         on_background_cell,
@@ -885,6 +889,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         }
         None => timing_stream_fn,
     };
+    let loop_guard = loop_guard_enabled.then(super::loop_guard::LoopGuard::new);
     let agent = Agent::new(AgentOptions {
         // Every request in the session carries this identity: providers key prompt caching
         // (`prompt_cache_key`), session headers, and WebSocket/`previous_response_id` reuse on it
@@ -911,15 +916,29 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             std::sync::Arc::clone(&request_timing_wiring),
             super::request_timing::pass_through_transform(),
         )),
+        before_tool_call: loop_guard
+            .as_ref()
+            .map(super::loop_guard::LoopGuard::before_tool_call_hook),
+        after_tool_call: loop_guard
+            .as_ref()
+            .map(super::loop_guard::LoopGuard::after_tool_call_hook),
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
+            let guard = loop_guard.clone();
             Some(std::sync::Arc::new(move |context| {
                 let steering = steering.clone();
                 let boundary = boundary.clone();
+                let guard = guard.clone();
                 Box::pin(async move {
                     if steering.as_ref().is_some_and(|probe| probe()) {
                         return Ok(true);
+                    }
+                    if let Some(stop) = guard
+                        .as_ref()
+                        .and_then(|guard| guard.should_stop_after_turn(&context))
+                    {
+                        return Ok(stop);
                     }
                     match boundary {
                         Some(hook) => hook(context).await,

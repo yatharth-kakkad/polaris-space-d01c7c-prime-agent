@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 
+use super::requests::HeadTailBuffer;
 use super::{
     anyhow, json, live_kernels, lock, parse_sent_agent_message, AbortSignal, ActiveExecution,
     Admission, Arc, AsyncWriteExt, Duration, ExecuteResult, ExecuteStatus, Inner, Instant,
@@ -243,6 +244,8 @@ impl Inner {
                 self.register_late_sent_agent_message_handler(&execution.request_id, callback);
             }
 
+            let stdout_truncated = buffers.stdout.is_truncated(execution.max_chars);
+            let stderr_truncated = buffers.stderr.is_truncated(execution.max_chars);
             let stdout = std::mem::take(&mut buffers.stdout).finish(execution.max_chars);
             let stderr = std::mem::take(&mut buffers.stderr).finish(execution.max_chars);
             let mut result = buffers.result.take();
@@ -257,6 +260,15 @@ impl Inner {
                         execution.max_chars
                     );
                     result = Some(clipped);
+                }
+            }
+            let mut error = buffers.error.take();
+            if let Some(err) = error.as_mut().filter(|err| !err.traceback.is_empty()) {
+                let joined = err.traceback.join("\n");
+                if joined.chars().count() > execution.max_chars {
+                    let mut tb_buf = HeadTailBuffer::default();
+                    tb_buf.push(&joined, execution.max_chars);
+                    err.traceback = vec![tb_buf.finish(execution.max_chars)];
                 }
             }
             // The out-of-band stop: a stopped cell reports the abort, even
@@ -277,6 +289,8 @@ impl Inner {
             let result = ExecuteResult {
                 stdout,
                 stderr,
+                stdout_truncated,
+                stderr_truncated,
                 result,
                 diffs: (!buffers.diffs.is_empty()).then(|| std::mem::take(&mut buffers.diffs)),
                 attachments: (!buffers.attachments.is_empty())
@@ -291,7 +305,7 @@ impl Inner {
                 background_output: (!background_output.is_empty()).then_some(background_output),
                 ended_turn: buffers.ended_turn,
                 status,
-                error: buffers.error.take(),
+                error,
                 duration_ms: execution.started.elapsed().as_millis() as u64,
                 // A detached execution's marker is stamped on the outcome by
                 // its continuation; a settled call waits, so it never detaches.

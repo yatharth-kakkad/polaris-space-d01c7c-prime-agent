@@ -514,6 +514,8 @@ mod tests {
         crate::kernel::shared::ExecuteResult {
             stdout: stdout.to_string(),
             stderr: String::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
             result: None,
             diffs: None,
             attachments: None,

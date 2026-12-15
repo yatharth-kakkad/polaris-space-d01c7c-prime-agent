@@ -341,6 +341,7 @@ pub fn kernel_provisioner(
     websearch_env: Vec<(String, String)>,
     session_artifact_dir: Option<std::path::PathBuf>,
     cell_timeout_ms: Option<u64>,
+    python_max_output_chars: Option<usize>,
     bash_await_timeout_ms: Option<u64>,
     cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
@@ -411,6 +412,7 @@ pub fn kernel_provisioner(
             // The engine-resolved default cell wait budget (`None`: daemonless;
             // the runtime bootstrap and state ops never arm it).
             cell_timeout_ms,
+            max_output_chars: python_max_output_chars,
             cell_wake: Some(cell_wake),
             on_background_cell,
             ready_gate,
@@ -475,11 +477,13 @@ impl IpythonKernelProvisioner for KernelProvisioner {
             let signal = signal.map(crate::kernel::cancellation::AbortSignal::from_token);
             let manager = this.ensure(on_progress, signal).await?;
             let cell_timeout_ms = this.cell_timeout_ms();
+            let max_output_chars = this.max_output_chars();
             let cell_wake = this.cell_wake();
             let on_background_cell = this.on_background_cell();
             Ok(Box::new(KernelManagerExecutor {
                 manager,
                 cell_timeout_ms,
+                max_output_chars,
                 cell_wake,
                 on_background_cell,
             }) as Box<dyn KernelExecutor>)
@@ -519,6 +523,8 @@ struct KernelManagerExecutor {
     manager: crate::kernel::manager::ReplKernelManager,
     /// The session's default cell wait budget (`None`: never armed; `0`: disabled).
     cell_timeout_ms: Option<u64>,
+    /// Optional per-cell output character cap (`None`: default cap).
+    max_output_chars: Option<usize>,
     /// The session's shared cell wake (`None`: waits never end early).
     cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
     /// Receives auto-backgrounded cells' late completions (`None`: dropped).
@@ -555,6 +561,7 @@ impl KernelExecutor for KernelManagerExecutor {
             .cell_timeout_ms
             .filter(|ms| *ms > 0)
             .map(|default_ms| options.timeout_ms.unwrap_or(default_ms));
+        let max_output_chars = self.max_output_chars;
         let cell_wake = self.cell_wake.clone();
         let on_background_cell = self.on_background_cell.clone();
         Box::pin(async move {
@@ -565,6 +572,7 @@ impl KernelExecutor for KernelManagerExecutor {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
                         on_stream,
                         on_late_sent_agent_message,
+                        max_output_chars,
                         cell_timeout_ms,
                         wake: cell_wake,
                         on_background_cell,
@@ -614,6 +622,8 @@ pub(crate) fn convert_execute_result(
         status: convert_status(result.status),
         stdout: result.stdout,
         stderr: result.stderr,
+        stdout_truncated: result.stdout_truncated,
+        stderr_truncated: result.stderr_truncated,
         result: result.result,
         duration_ms: Some(result.duration_ms),
         background_output: result.background_output,
