@@ -77,7 +77,7 @@ impl TurnBoundary {
             assistant_turns_since_review: 0,
             entry_baseline: None,
             json_mode,
-            sink: std::sync::Arc::new(|event| println!("{event}")),
+            sink: std::sync::Arc::new(crate::print_runtime::emit_json_line),
             auto_retry: PrintAutoRetry::disabled(json_mode),
             retry_cancel: std::sync::Arc::new(PrintRetryCancel::new()),
         }

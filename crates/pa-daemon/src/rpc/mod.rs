@@ -52,7 +52,7 @@ impl LineWriter {
             use tokio::io::AsyncWriteExt;
             let mut stdout = tokio::io::stdout();
             while let Some(frame) = rx.recv().await {
-                if let Ok(mut line) = serde_json::to_string(&frame) {
+                if let Ok(mut line) = pa_types::jsonl::to_json_line(&frame) {
                     line.push('\n');
                     let _ = stdout.write_all(line.as_bytes()).await;
                     let _ = stdout.flush().await;

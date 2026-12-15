@@ -153,9 +153,18 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
         }
     }
     let primary = if index >= 0 {
-        match &messages[index as usize] {
+        let trailing_index = index as usize;
+        match &messages[trailing_index] {
             AgentMessage::Assistant(assistant) => {
-                Some(HeadlessPrimary::Assistant(assistant.clone()))
+                let selected = if !has_visible_text(assistant)
+                    && assistant.stop_reason == pa_types::ai::StopReason::Stop
+                {
+                    recover_preceding_substantive_assistant(messages, trailing_index)
+                        .unwrap_or(assistant)
+                } else {
+                    assistant
+                };
+                Some(HeadlessPrimary::Assistant(selected.clone()))
             }
             AgentMessage::Custom(custom)
                 if custom.custom_type == SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE =>
@@ -195,6 +204,75 @@ fn has_visible_text(assistant: &pa_types::ai::AssistantMessage) -> bool {
         pa_types::ai::AssistantContentBlock::Text(text) => !text.text.trim().is_empty(),
         _ => false,
     })
+}
+
+/// Whether a custom row is a harness/kernel notice that can trigger a silent
+/// post-notice assistant acknowledgment turn.
+fn is_post_notice_custom_type(custom_type: &str) -> bool {
+    matches!(
+        custom_type,
+        pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+            | pa_types::inbox_notice::ASYNC_BASH_STALL_CUSTOM_TYPE
+            | pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+            | pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE
+            | pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+            | pa_types::inbox_notice::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE
+    )
+}
+
+/// Walk back within the same user turn from a silent `StopReason::Stop`
+/// assistant row preceded by harness/kernel notice custom rows to recover the
+/// preceding substantive assistant answer. Stops at `User` or
+/// `CompactionSummary` boundaries and never crosses non-notice rows before a
+/// notice is observed.
+fn recover_preceding_substantive_assistant(
+    messages: &[AgentMessage],
+    trailing_index: usize,
+) -> Option<&pa_types::ai::AssistantMessage> {
+    let mut saw_notice = false;
+    let mut scan = trailing_index;
+    while scan > 0 {
+        scan -= 1;
+        match &messages[scan] {
+            AgentMessage::User(_)
+            | AgentMessage::CompactionSummary(_)
+            | AgentMessage::BranchSummary(_)
+            | AgentMessage::BashExecution(_) => break,
+            AgentMessage::Custom(custom) if is_post_notice_custom_type(&custom.custom_type) => {
+                saw_notice = true;
+            }
+            AgentMessage::Custom(custom)
+                if matches!(
+                    custom.custom_type.as_str(),
+                    COMPACTION_OUTCOME_CUSTOM_TYPE
+                        | REFINEMENT_OUTCOME_CUSTOM_TYPE
+                        | REFINEMENT_NOTICE_CUSTOM_TYPE
+                        | HARNESS_DIGEST_CUSTOM_TYPE
+                ) => {}
+            AgentMessage::Custom(_) => break,
+            AgentMessage::ToolResult(_) => {
+                if !saw_notice {
+                    break;
+                }
+            }
+            AgentMessage::Assistant(assistant) => {
+                if !saw_notice {
+                    break;
+                }
+                match assistant.stop_reason {
+                    pa_types::ai::StopReason::Error | pa_types::ai::StopReason::Aborted => break,
+                    pa_types::ai::StopReason::Stop
+                    | pa_types::ai::StopReason::Length
+                    | pa_types::ai::StopReason::ToolUse => {
+                        if has_visible_text(assistant) {
+                            return Some(assistant);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Terminal-selection over session entries (rebuilds the message list).
@@ -570,5 +648,127 @@ mod tests {
             ),
             "maxContinuations reached (2/3)"
         );
+    }
+
+    #[test]
+    fn post_notice_silent_stop_recovers_preceding_substantive_answer() {
+        for notice_type in [
+            pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+            pa_types::inbox_notice::ASYNC_BASH_STALL_CUSTOM_TYPE,
+            pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+            pa_types::inbox_notice::FACTORY_PROGRESS_NOTICE_CUSTOM_TYPE,
+            pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE,
+            pa_types::inbox_notice::RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+        ] {
+            let messages = vec![
+                AgentMessage::User(UserMessage {
+                    content: UserContent::Text("go".to_string()),
+                    timestamp: 0,
+                    rest: serde_json::Map::default(),
+                }),
+                text_assistant("the real answer", StopReason::Stop),
+                custom(notice_type, "notice body", None),
+                text_assistant("   ", StopReason::Stop),
+            ];
+            let result = select_headless_terminal_result(&messages);
+            let primary = result.primary.expect("recovered primary");
+            assert_eq!(
+                primary.stdout_text().as_deref(),
+                Some("the real answer"),
+                "notice type {notice_type} should recover preceding answer"
+            );
+            let mut exit_code = 0;
+            assert!(primary.stderr_text(&mut exit_code).is_none());
+            assert_eq!(exit_code, 0);
+        }
+    }
+
+    #[test]
+    fn post_notice_error_or_aborted_row_never_walks_back() {
+        for trailing in [error_assistant(), text_assistant("", StopReason::Aborted)] {
+            let messages = vec![
+                AgentMessage::User(UserMessage {
+                    content: UserContent::Text("go".to_string()),
+                    timestamp: 0,
+                    rest: serde_json::Map::default(),
+                }),
+                text_assistant("the real answer", StopReason::Stop),
+                custom(
+                    pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+                    "[bash-done]",
+                    None,
+                ),
+                trailing,
+            ];
+            let result = select_headless_terminal_result(&messages);
+            let primary = result.primary.expect("error primary");
+            let mut exit_code = 0;
+            assert!(primary.stderr_text(&mut exit_code).is_some());
+            assert_eq!(exit_code, 1);
+        }
+    }
+
+    #[test]
+    fn post_notice_walkback_stops_at_user_and_compaction_boundaries() {
+        let user_boundary = vec![
+            AgentMessage::User(UserMessage {
+                content: UserContent::Text("turn 1".to_string()),
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+            text_assistant("turn 1 answer", StopReason::Stop),
+            AgentMessage::User(UserMessage {
+                content: UserContent::Text("turn 2".to_string()),
+                timestamp: 1,
+                rest: serde_json::Map::default(),
+            }),
+            custom(
+                pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+                "[bash-done]",
+                None,
+            ),
+            text_assistant("", StopReason::Stop),
+        ];
+        let result = select_headless_terminal_result(&user_boundary);
+        assert_eq!(result.primary.unwrap().stdout_text().as_deref(), Some(""));
+
+        let compaction_boundary = vec![
+            AgentMessage::User(UserMessage {
+                content: UserContent::Text("turn 1".to_string()),
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+            text_assistant("pre-compaction answer", StopReason::Stop),
+            AgentMessage::CompactionSummary(CompactionSummaryMessage {
+                summary: "compacted".to_string(),
+                tokens_before: 0,
+                retained_message_count: None,
+                custom_instructions: None,
+                harness_digest: None,
+                harness_state_fingerprint: None,
+                timestamp: 1,
+            }),
+            custom(
+                pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE,
+                "[inbox]",
+                None,
+            ),
+            text_assistant("", StopReason::Stop),
+        ];
+        let result = select_headless_terminal_result(&compaction_boundary);
+        assert_eq!(result.primary.unwrap().stdout_text().as_deref(), Some(""));
+
+        // Without a preceding notice, a trailing empty Stop row stays primary.
+        let no_notice = vec![
+            AgentMessage::User(UserMessage {
+                content: UserContent::Text("turn 1".to_string()),
+                timestamp: 0,
+                rest: serde_json::Map::default(),
+            }),
+            text_assistant("earlier answer", StopReason::Stop),
+            text_assistant("", StopReason::Stop),
+        ];
+        let result = select_headless_terminal_result(&no_notice);
+        assert_eq!(result.primary.unwrap().stdout_text().as_deref(), Some(""));
     }
 }

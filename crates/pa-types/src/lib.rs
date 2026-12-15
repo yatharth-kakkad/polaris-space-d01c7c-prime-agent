@@ -13,6 +13,7 @@ pub mod experiment_board;
 pub mod goal;
 pub mod inbox_notice;
 pub mod incident;
+pub mod jsonl;
 pub mod memory_release;
 pub mod plan;
 pub mod platform;

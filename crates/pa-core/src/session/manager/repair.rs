@@ -4,7 +4,7 @@
 use super::{parse_session_entries, FileEntry, Path};
 
 pub(super) fn serialize_entry(entry: &FileEntry) -> String {
-    serde_json::to_string(entry).unwrap_or_default()
+    pa_types::jsonl::to_json_line(entry).unwrap_or_default()
 }
 
 const REPAIR_SUSPICION_WINDOW_BYTES: usize = 1024 * 1024;

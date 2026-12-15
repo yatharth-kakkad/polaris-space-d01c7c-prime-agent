@@ -115,7 +115,7 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
                     .await
                     .map_err(failed)?;
                 if let Some(header) = header.get("header").filter(|header| !header.is_null()) {
-                    println!("{header}");
+                    crate::print_runtime::emit_json_line(header);
                 }
             }
             // The `@file` image attachments ride the initial prompt only.
@@ -252,14 +252,11 @@ pub(crate) fn run_print_mode_via_daemon(options: &RunOptions) -> Result<Option<i
                 unreported_user_refine_error(refine_failed, last_user_refine_error.as_deref())
             {
                 if json_mode {
-                    println!(
-                        "{}",
-                        json!({
-                            "type": "refine_failed",
-                            "error": error,
-                            "source": pa_core::session_engine::refine::RefinementSource::User.as_str(),
-                        })
-                    );
+                    crate::print_runtime::emit_json_line(&json!({
+                        "type": "refine_failed",
+                        "error": error,
+                        "source": pa_core::session_engine::refine::RefinementSource::User.as_str(),
+                    }));
                 } else {
                     crate::print_runtime::emit_refinement_failure(error);
                 }
@@ -417,7 +414,7 @@ fn handle_daemon_event(
         return;
     }
     if json_mode {
-        println!("{event}");
+        crate::print_runtime::emit_json_line(&event);
     }
     if event["type"] == "refine_failed" {
         if !json_mode {

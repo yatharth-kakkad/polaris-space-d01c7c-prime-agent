@@ -592,7 +592,7 @@ impl WindowedSessionStore {
         let snapshot = Snapshot {
             version: window_cache::SNAPSHOT_VERSION,
             generation: generation.clone(),
-            header: serde_json::to_string(&retained[0])?,
+            header: pa_types::jsonl::to_json_line(&retained[0])?,
             start: retained_start,
             leaf: leaf_id.clone(),
             thinking: thinking.clone().unwrap_or_else(|| "off".to_owned()),
@@ -664,7 +664,7 @@ impl WindowedSessionStore {
         let Ok(canonical) = serde_json::from_slice::<FileEntry>(&header) else {
             return Ok(None);
         };
-        if serde_json::to_string(&canonical)? != snapshot.header
+        if pa_types::jsonl::to_json_line(&canonical)? != snapshot.header
             || snapshot.start < header.len() as u64
             || snapshot.start > file.metadata()?.len()
         {

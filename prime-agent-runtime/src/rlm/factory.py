@@ -2012,7 +2012,7 @@ class FactoryExecutor:
             try:
                 prior = [
                     line
-                    for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                    for line in ledger_path.read_text(encoding="utf-8", errors="replace").split("\n")
                     if line.strip()
                 ][-max(0, RETIRED_RUNS_READ_LIMIT - 1):]
             except OSError:
@@ -2050,9 +2050,13 @@ class FactoryExecutor:
             # errors="replace" (round-6): an invalid byte in the ledger
             # must skip its line like any other corrupt row, not raise the
             # raw decode error through the status surface.
-            lines = (directory / RETIRED_RUNS_FILE).read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            lines = [
+                line
+                for line in (directory / RETIRED_RUNS_FILE)
+                .read_text(encoding="utf-8", errors="replace")
+                .split("\n")
+                if line.strip()
+            ]
         except OSError:
             return None
         record = None
@@ -2363,7 +2367,7 @@ class FactoryExecutor:
             return  # no journal: the snapshot is the whole truth
         batches: list[dict[str, Any]] = []
         admissions: dict[tuple[str, int, int], dict[str, Any]] = {}
-        for line in journal.splitlines():
+        for line in journal.split("\n"):
             if not line.strip():
                 continue
             try:
@@ -2491,7 +2495,7 @@ class FactoryExecutor:
         except OSError:
             return []
         lines = []
-        for line in journal.splitlines():
+        for line in journal.split("\n"):
             if not line.strip():
                 continue
             try:

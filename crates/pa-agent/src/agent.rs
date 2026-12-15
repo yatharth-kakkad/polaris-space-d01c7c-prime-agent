@@ -1183,6 +1183,32 @@ impl Agent {
             || self.inner.follow_up_queue.lock().unwrap().has_items()
     }
 
+    /// Clear both queues and return `true` when at least one message is queued
+    /// and every queued message satisfies `predicate`. Leaves both queues
+    /// untouched otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `steering_queue` or `follow_up_queue` mutex is poisoned.
+    pub fn drop_queued_messages_if_all(&self, predicate: impl Fn(&AgentMessage) -> bool) -> bool {
+        let mut steering = self.inner.steering_queue.lock().unwrap();
+        let mut follow_up = self.inner.follow_up_queue.lock().unwrap();
+        if !steering.has_items() && !follow_up.has_items() {
+            return false;
+        }
+        let all_match = steering
+            .batches
+            .iter()
+            .chain(follow_up.batches.iter())
+            .flatten()
+            .all(predicate);
+        if all_match {
+            steering.clear();
+            follow_up.clear();
+        }
+        all_match
+    }
+
     /// The loop's provider stream function (the side-thread clone passes the
     /// same function to its own loop).
     #[must_use]
@@ -1459,6 +1485,22 @@ mod tests {
         let removed = queue.remove_where(&|m| matches!(m, AgentMessage::Standard(crate::types::Message::User(u)) if matches!(&u.content, crate::types::UserContent::Text(t) if t.contains("drop"))));
         assert_eq!(removed.len(), 1);
         assert!(queue.has_items());
+    }
+
+    #[test]
+    fn drop_queued_messages_if_all_is_atomic_across_both_queues() {
+        let agent = Agent::new(AgentOptions::default());
+        assert!(!agent.drop_queued_messages_if_all(|_| true));
+        agent.steer(AgentMessage::user("drop-1"));
+        agent.follow_up(AgentMessage::user("keep-1"));
+        assert!(!agent.drop_queued_messages_if_all(|m| matches!(
+            m,
+            AgentMessage::Standard(crate::types::Message::User(u))
+                if matches!(&u.content, crate::types::UserContent::Text(t) if t.starts_with("drop"))
+        )));
+        assert!(agent.has_queued_messages());
+        assert!(agent.drop_queued_messages_if_all(|_| true));
+        assert!(!agent.has_queued_messages());
     }
 
     #[tokio::test]

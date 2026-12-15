@@ -115,7 +115,7 @@ impl PrintGoalSurface {
     pub(crate) fn new(json_mode: bool) -> Self {
         Self {
             json_mode,
-            sink: Arc::new(|event| println!("{event}")),
+            sink: Arc::new(crate::print_runtime::emit_json_line),
             budget_crossed: AtomicBool::new(false),
             queued: Mutex::new(None),
             active_label: Mutex::new(None),

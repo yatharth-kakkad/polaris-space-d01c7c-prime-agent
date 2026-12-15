@@ -340,7 +340,7 @@ mod tests {
         };
         std::fs::write(
             &path,
-            format!("{}\n", serde_json::to_string(&header).unwrap()),
+            format!("{}\n", pa_types::jsonl::to_json_line(&header).unwrap()),
         )
         .unwrap();
         path

@@ -1140,7 +1140,7 @@ def _sanitize_diagnostic(
             value = value.replace(private, "[REDACTED]")
         else:
             value = re.sub(rf"(?<!\w){re.escape(private)}(?!\w)", "[REDACTED]", value)
-    lines = [line.strip() for line in value.splitlines() if line.strip()][-_STDERR_LINE_LIMIT:]
+    lines = [line.strip() for line in value.split("\n") if line.strip()][-_STDERR_LINE_LIMIT:]
     value = "\n".join(lines)
     encoded = value.encode("utf-8", errors="replace")
     if len(encoded) > byte_limit:

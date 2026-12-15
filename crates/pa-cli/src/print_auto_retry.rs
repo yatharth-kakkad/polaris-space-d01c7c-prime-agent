@@ -175,16 +175,13 @@ async fn emit_retry_event(
         } => {
             *last_error.borrow_mut() = Some(error_message.clone());
             if json_mode {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "type": "auto_retry_start",
-                        "attempt": attempt,
-                        "maxAttempts": max_attempts,
-                        "delayMs": delay_ms,
-                        "errorMessage": error_message,
-                    })
-                );
+                crate::print_runtime::emit_json_line(&serde_json::json!({
+                    "type": "auto_retry_start",
+                    "attempt": attempt,
+                    "maxAttempts": max_attempts,
+                    "delayMs": delay_ms,
+                    "errorMessage": error_message,
+                }));
             } else {
                 eprintln!(
                     "pa-cli: provider failure (attempt {attempt}/{max_attempts}); retrying in {:?}: {error_message}",
@@ -217,16 +214,13 @@ async fn emit_retry_event(
                 format!("\u{26a0} Error: Retry failed after {attempt} attempts: {error}")
             };
             if json_mode {
-                println!(
-                    "{}",
-                    auto_retry_end_json(
-                        aborted,
-                        success,
-                        attempt,
-                        final_error.as_deref(),
-                        restored_model.as_deref(),
-                    )
-                );
+                crate::print_runtime::emit_json_line(&auto_retry_end_json(
+                    aborted,
+                    success,
+                    attempt,
+                    final_error.as_deref(),
+                    restored_model.as_deref(),
+                ));
             } else {
                 eprintln!("pa-cli: {outcome}");
             }

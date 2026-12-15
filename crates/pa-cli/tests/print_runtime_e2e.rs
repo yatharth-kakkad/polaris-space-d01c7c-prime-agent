@@ -1155,3 +1155,136 @@ fn print_mode_warns_once_when_the_model_selection_is_inexact() {
         .count();
     assert_eq!(warnings, 1, "stderr: {stderr}");
 }
+
+#[test]
+fn print_mode_escapes_unicode_line_separators_in_json_and_session_jsonl() {
+    let home = isolated_home();
+    let prompt = "line\u{0085}nel\u{2028}ls\u{2029}ps";
+    let reply = "reply\u{0085}a\u{2028}b\u{2029}c";
+    let script = serde_json::json!({ "responses": [reply] });
+    let (stdout, stderr, code) =
+        run_in_home(home.path(), &["--mode", "json", "-p", prompt], &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+
+    // No raw Unicode line separators in NDJSON stdout; escaped RFC 8259 forms are present.
+    assert!(!stdout.contains('\u{0085}'));
+    assert!(!stdout.contains('\u{2028}'));
+    assert!(!stdout.contains('\u{2029}'));
+    assert!(stdout.contains(r"\u0085"));
+    assert!(stdout.contains(r"\u2028"));
+    assert!(stdout.contains(r"\u2029"));
+
+    let events: Vec<serde_json::Value> = stdout
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .expect("every NDJSON line parses cleanly");
+    assert_eq!(events.last().unwrap()["type"], "agent_end");
+    let user = events
+        .iter()
+        .find(|line| line["type"] == "message_start" && line["message"]["role"] == "user")
+        .expect("user message_start");
+    assert_eq!(user["message"]["content"][0]["text"], prompt);
+    let assistant = events
+        .iter()
+        .find(|line| line["type"] == "message_end" && line["message"]["role"] == "assistant")
+        .expect("assistant message_end");
+    assert_eq!(assistant["message"]["content"][0]["text"], reply);
+
+    // Persisted session JSONL also escapes all three Unicode line separators and round-trips.
+    let files = session_files(home.path());
+    assert_eq!(files.len(), 1);
+    let raw_session = std::fs::read_to_string(&files[0]).expect("session jsonl");
+    assert!(!raw_session.contains('\u{0085}'));
+    assert!(!raw_session.contains('\u{2028}'));
+    assert!(!raw_session.contains('\u{2029}'));
+    let persisted: Vec<serde_json::Value> = raw_session
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .expect("every persisted session JSONL line parses cleanly");
+    assert!(persisted.iter().any(|entry| {
+        entry["type"] == "message"
+            && entry["message"]["role"] == "user"
+            && entry["message"]["content"][0]["text"] == prompt
+    }));
+    assert!(persisted.iter().any(|entry| {
+        entry["type"] == "message"
+            && entry["message"]["role"] == "assistant"
+            && entry["message"]["content"][0]["text"] == reply
+    }));
+}
+
+#[test]
+fn print_mode_recovers_substantive_answer_after_silent_post_notice_ack() {
+    let home = isolated_home();
+    let script = serde_json::json!({ "responses": ["SUBSTANTIVE ANSWER"] });
+    let (stdout, stderr, code) = run_in_home(home.path(), &["-p", "solve it"], &script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "SUBSTANTIVE ANSWER\n");
+
+    let files = session_files(home.path());
+    assert_eq!(files.len(), 1);
+    let session_path = &files[0];
+    let entries = read_entries(session_path);
+    let last_id = entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+        .expect("last entry id")
+        .to_string();
+
+    // Append a real post-turn bash-done notice followed by a silent Stop assistant ack.
+    let notice_entry = serde_json::json!({
+        "type": "custom_message",
+        "id": "notice-1",
+        "parentId": last_id,
+        "timestamp": "2026-12-15T00:00:01.000Z",
+        "customType": "async_bash_completion",
+        "content": "<harness_notice kind=\"bash-done\">done</harness_notice>",
+        "display": true,
+        "details": { "exitCode": 0 }
+    });
+    let silent_ack_entry = serde_json::json!({
+        "type": "message",
+        "id": "silent-ack-1",
+        "parentId": "notice-1",
+        "timestamp": "2026-12-15T00:00:02.000Z",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "" }],
+            "api": "openai-completions",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": {
+                "input": 0,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 0,
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 }
+            },
+            "stopReason": "stop",
+            "timestamp": 1
+        }
+    });
+    let mut raw = std::fs::read_to_string(session_path).expect("read session");
+    raw.push_str(&serde_json::to_string(&notice_entry).unwrap());
+    raw.push('\n');
+    raw.push_str(&serde_json::to_string(&silent_ack_entry).unwrap());
+    raw.push('\n');
+    std::fs::write(session_path, raw).expect("append post-notice silent ack");
+
+    // Resuming in print mode with no new prompt evaluates headless terminal selection on the
+    // resumed transcript and must recover "SUBSTANTIVE ANSWER" instead of printing blank output.
+    let empty_script = serde_json::json!({ "responses": [] });
+    let resume_arg = session_path.display().to_string();
+    let (stdout, stderr, code) =
+        run_in_home(home.path(), &["--resume", &resume_arg, "-p"], &empty_script);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert_eq!(stdout, "SUBSTANTIVE ANSWER\n");
+    assert!(stderr.is_empty(), "stderr: {stderr}");
+}

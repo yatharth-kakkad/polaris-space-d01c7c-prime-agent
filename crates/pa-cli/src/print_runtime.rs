@@ -1249,11 +1249,19 @@ fn headless_image_model_router(
     }
 }
 
+/// Emit one NDJSON event line to stdout with RFC 8259 Unicode line-separator
+/// escaping (`U+0085`, `U+2028`, `U+2029`).
+pub(crate) fn emit_json_line(value: &serde_json::Value) {
+    if let Ok(line) = pa_types::jsonl::to_json_line(value) {
+        println!("{line}");
+    }
+}
+
 /// The session header line: the session file's `type: "session"` entry in the
 /// TS wire shape and field order.
 async fn session_header_json(
     engine: &pa_core::session_engine::engine::SessionEngine,
-) -> Option<String> {
+) -> Option<serde_json::Value> {
     let persistence = engine.session.shared_persistence();
     let session = persistence.lock().await;
     let header = session.get_header()?;
@@ -1300,7 +1308,7 @@ async fn session_header_json(
             .as_ref()
             .map(|git| serde_json::to_value(git).unwrap_or(serde_json::Value::Null)),
     );
-    Some(serde_json::Value::Object(object).to_string())
+    Some(serde_json::Value::Object(object))
 }
 
 /// [`pa_core::models::resolve_cli_model`] with its warning on stderr, so an
@@ -1754,7 +1762,7 @@ async fn run_prompts(
     let mut unsubscribe: Option<pa_agent::agent::Subscription> = None;
     if json_mode {
         if let Some(header) = session_header_json(engine).await {
-            println!("{header}");
+            emit_json_line(&header);
         }
         unsubscribe = Some(
             engine
@@ -1763,7 +1771,7 @@ async fn run_prompts(
                 .subscribe(|event, _signal| {
                     Box::pin(async move {
                         if let Some(json) = agent_event_json(&event) {
-                            println!("{json}");
+                            emit_json_line(&json);
                         }
                         Ok(())
                     })

@@ -360,7 +360,7 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
 /// The goal/autonomous continuation gates and the drive's return read
 /// this one predicate: the live session state — not a bookkeeping flag
 /// alone — is the fact (TS `child.isSessionActive`).
-pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> bool {
+async fn has_unsettled_children(node: &Arc<InlineSessionNode>) -> bool {
     if node
         .pending_receipts
         .load(std::sync::atomic::Ordering::SeqCst)
@@ -372,6 +372,41 @@ pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> boo
         if child_is_unsettled(child).await {
             return true;
         }
+    }
+    false
+}
+
+fn is_async_bash_completion_loop_row(row: &pa_agent::types::AgentMessage) -> bool {
+    let pa_agent::types::AgentMessage::Custom(custom) = row else {
+        return false;
+    };
+    custom.payload.get("customType").and_then(Value::as_str)
+        == Some(pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE)
+}
+
+fn settled_with_visible_assistant_text(messages: &[pa_agent::types::AgentMessage]) -> bool {
+    let session_messages: Vec<pa_types::session::AgentMessage> = messages
+        .iter()
+        .filter_map(pa_core::session_engine::provider_adapter::json_round_trip)
+        .collect();
+    let result =
+        pa_core::session_engine::headless::select_headless_terminal_result(&session_messages);
+    matches!(
+        result.primary,
+        Some(pa_core::session_engine::headless::HeadlessPrimary::Assistant(ref assistant))
+            if !matches!(
+                assistant.stop_reason,
+                pa_types::ai::StopReason::Error | pa_types::ai::StopReason::Aborted
+            ) && assistant.content.iter().any(|block| matches!(
+                block,
+                pa_types::ai::AssistantContentBlock::Text(text) if !text.text.trim().is_empty()
+            ))
+    )
+}
+
+pub(crate) async fn has_unsettled_rlm_work(node: &Arc<InlineSessionNode>) -> bool {
+    if has_unsettled_children(node).await {
+        return true;
     }
     node.engine
         .get()
@@ -408,8 +443,17 @@ pub(crate) async fn drive_to_quiescence(
             return Err(error);
         }
         let agent = engine.session.agent();
-        let streaming = agent.state().await.is_streaming;
+        let state = agent.state().await;
+        let streaming = state.is_streaming;
         if !streaming && agent.has_queued_messages() {
+            if node.parent.is_none()
+                && !has_unsettled_children(node).await
+                && !engine.has_background_cells()
+                && settled_with_visible_assistant_text(&state.messages)
+                && agent.drop_queued_messages_if_all(is_async_bash_completion_loop_row)
+            {
+                continue;
+            }
             boundary
                 .run_pre_turn(engine, model, api_key.clone())
                 .await?;
