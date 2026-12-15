@@ -15,6 +15,29 @@ use crate::utils::stream_failure::{
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static H2_ALPN_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+/// Default TCP connect timeout and OS keepalive probe interval so half-open NAT/WiFi sockets
+/// surface promptly instead of stalling indefinitely.
+const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Default idle timeout waiting for response headers or the next body chunk (5 minutes).
+/// Long enough for deep reasoning (`thinking="max"`) pauses while ensuring dead streams always
+/// surface a retryable `ConnectionErrorKind::Timeout` instead of hanging forever.
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+
+fn effective_idle_timeout_ms(request_timeout_ms: Option<u64>) -> u64 {
+    if let Some(ms) = request_timeout_ms {
+        return ms;
+    }
+    if let Ok(raw) = std::env::var("PRIME_STREAM_IDLE_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            if secs > 0 {
+                return secs.saturating_mul(1000);
+            }
+        }
+    }
+    DEFAULT_STREAM_IDLE_TIMEOUT_MS
+}
+
 /// The HTTP/1.1 client every provider shares, pinned with `http1_only()` so that enabling the
 /// reqwest `http2` feature (bedrock) cannot change the transport of any other provider.
 /// Caller-owned transports outside the providers (pa-core's decision path) ride it too, reusing
@@ -30,6 +53,8 @@ pub fn client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .tls_backend_preconfigured(crate::utils_inner::tls::tls_config(&[b"http/1.1"]))
             .http1_only()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
             .expect("reqwest client")
@@ -41,6 +66,8 @@ pub fn client() -> &'static reqwest::Client {
 fn h2_alpn_client() -> &'static reqwest::Client {
     H2_ALPN_CLIENT.get_or_init(|| {
         crate::utils_inner::tls::http_client_builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .tcp_keepalive(DEFAULT_TCP_KEEPALIVE)
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .build()
             .expect("reqwest h2 client")
@@ -62,6 +89,8 @@ pub struct HttpResponse {
     pub headers: std::collections::HashMap<String, String>,
     body: reqwest::Response,
     signal: Option<CancellationToken>,
+    /// Per-chunk read idle timeout in milliseconds (prevents silent half-open stream hangs).
+    chunk_timeout_ms: u64,
     /// Trailing bytes of a UTF-8 sequence split across body chunks, held until the rest arrives.
     utf8_tail: Vec<u8>,
     /// The request's connection-error profile: body-read failures on the AWS http2 profile surface
@@ -73,28 +102,43 @@ impl HttpResponse {
     /// Read the next text chunk from the body (None at end of stream). A UTF-8 sequence split
     /// across body chunks is held until it completes; a sequence still incomplete at end of
     /// stream yields one U+FFFD.
+    async fn read_next_chunk(&mut self) -> Result<Option<bytes::Bytes>, ProviderError> {
+        if self
+            .signal
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        {
+            return Err(ProviderError::Aborted);
+        }
+        let timeout_ms = self.chunk_timeout_ms;
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let signal = self.signal.clone();
+        let next = tokio::time::timeout(timeout, self.body.chunk());
+        let timed = match signal {
+            Some(signal) => {
+                tokio::select! {
+                    () = signal.cancelled() => return Err(ProviderError::Aborted),
+                    result = next => result,
+                }
+            }
+            None => next.await,
+        };
+        match timed {
+            Ok(Ok(chunk)) => Ok(chunk),
+            Ok(Err(error)) => Err(self.body_error(&error)),
+            Err(_) => Err(ProviderError::Connection(ProviderConnectionError {
+                kind: ConnectionErrorKind::Timeout,
+                profile: self.connection.clone(),
+                cause: format!("stream stalled for {timeout_ms}ms without receiving data"),
+            })),
+        }
+    }
+
     pub async fn next_text(&mut self) -> Result<Option<String>, ProviderError> {
         loop {
-            if self
-                .signal
-                .as_ref()
-                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-            {
-                return Err(ProviderError::Aborted);
-            }
-            let signal = self.signal.clone();
-            let chunk = match signal {
-                Some(signal) => {
-                    let next = self.body.chunk();
-                    tokio::select! {
-                        () = signal.cancelled() => return Err(ProviderError::Aborted),
-                        result = next => result,
-                    }
-                }
-                None => self.body.chunk().await,
-            };
+            let chunk = self.read_next_chunk().await?;
             let text = match chunk {
-                Ok(Some(bytes)) => {
+                Some(bytes) => {
                     self.utf8_tail.extend_from_slice(&bytes);
                     match std::str::from_utf8(&self.utf8_tail) {
                         Ok(text) => {
@@ -116,13 +160,12 @@ impl HttpResponse {
                         }
                     }
                 }
-                Ok(None) if self.utf8_tail.is_empty() => return Ok(None),
-                Ok(None) => {
+                None if self.utf8_tail.is_empty() => return Ok(None),
+                None => {
                     let text = String::from_utf8_lossy(&self.utf8_tail).to_string();
                     self.utf8_tail.clear();
                     text
                 }
-                Err(error) => return Err(self.body_error(&error)),
             };
             if !text.is_empty() {
                 return Ok(Some(text));
@@ -132,29 +175,7 @@ impl HttpResponse {
 
     /// Read the next raw byte chunk from the body (None at end of stream).
     pub async fn next_bytes(&mut self) -> Result<Option<Vec<u8>>, ProviderError> {
-        if self
-            .signal
-            .as_ref()
-            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-        {
-            return Err(ProviderError::Aborted);
-        }
-        let signal = self.signal.clone();
-        let chunk = match signal {
-            Some(signal) => {
-                let next = self.body.chunk();
-                tokio::select! {
-                    () = signal.cancelled() => return Err(ProviderError::Aborted),
-                    result = next => result,
-                }
-            }
-            None => self.body.chunk().await,
-        };
-        match chunk {
-            Ok(Some(bytes)) => Ok(Some(bytes.to_vec())),
-            Ok(None) => Ok(None),
-            Err(error) => Err(self.body_error(&error)),
-        }
+        Ok(self.read_next_chunk().await?.map(|bytes| bytes.to_vec()))
     }
 
     /// Classify a body-read failure: the AWS bedrock http2 profile surfaces the TS transport's
@@ -258,29 +279,24 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         builder = builder.body(body.clone());
     }
 
-    let send_future = builder.send();
-    let response = match (&signal, request.timeout_ms) {
-        (Some(signal), _) => {
+    let timeout_ms = effective_idle_timeout_ms(request.timeout_ms);
+    let send_future =
+        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), builder.send());
+    let timed_response = match &signal {
+        Some(signal) => {
             tokio::select! {
                 () = signal.cancelled() => return Err(ProviderError::Aborted),
                 result = send_future => result,
             }
         }
-        (None, Some(timeout_ms)) => {
-            match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), send_future)
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(ProviderError::Connection(ProviderConnectionError {
-                        kind: ConnectionErrorKind::Timeout,
-                        profile: request.connection.clone(),
-                        cause: format!("request exceeded the {timeout_ms}ms timeout"),
-                    }))
-                }
-            }
-        }
-        (None, None) => send_future.await,
+        None => send_future.await,
+    };
+    let Ok(response) = timed_response else {
+        return Err(ProviderError::Connection(ProviderConnectionError {
+            kind: ConnectionErrorKind::Timeout,
+            profile: request.connection.clone(),
+            cause: format!("request exceeded the {timeout_ms}ms timeout"),
+        }));
     };
 
     // The TS SDKs surface request-send failures as their fixed connection error texts: the
@@ -324,6 +340,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         headers,
         body: response,
         signal,
+        chunk_timeout_ms: timeout_ms,
         utf8_tail: Vec::new(),
         connection: request.connection,
     })
@@ -471,5 +488,51 @@ mod tests {
                 Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn send_honors_timeout_even_when_cancellation_signal_is_present() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+
+        let mut request = RequestOptions::new(reqwest::Method::POST, format!("http://{addr}/"));
+        request.signal = Some(CancellationToken::new());
+        request.timeout_ms = Some(120);
+
+        let err = send(request)
+            .await
+            .err()
+            .expect("stalled request must time out");
+        match err {
+            ProviderError::Connection(conn) => assert_eq!(conn.kind, ConnectionErrorKind::Timeout),
+            other => panic!("expected ConnectionErrorKind::Timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn next_text_times_out_when_stream_stalls_silently() {
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel();
+        let addr = serve_split_body(b"first".to_vec(), b"second".to_vec(), hold_rx).await;
+        let mut request = RequestOptions::new(reqwest::Method::GET, format!("http://{addr}/"));
+        request.signal = Some(CancellationToken::new());
+        request.timeout_ms = Some(120);
+
+        let mut response = send(request).await.unwrap();
+        assert_eq!(
+            response.next_text().await.unwrap().as_deref(),
+            Some("first")
+        );
+        let err = response
+            .next_text()
+            .await
+            .expect_err("silent mid-stream stall must time out");
+        match err {
+            ProviderError::Connection(conn) => assert_eq!(conn.kind, ConnectionErrorKind::Timeout),
+            other => panic!("expected ConnectionErrorKind::Timeout, got {other:?}"),
+        }
     }
 }
