@@ -100,3 +100,36 @@ async fn execute_compaction(
         ipython_state: None,
     })))
 }
+
+#[test]
+fn active_experiment_board_compaction_line_is_zero_overhead_when_absent_and_compact_when_active() {
+    let mut summary = "Prior summary text".to_string();
+    assert!(append_active_experiment_board_line(&mut summary, None).is_none());
+    assert_eq!(summary, "Prior summary text");
+
+    let mut driver = crate::experiment_board::ExperimentBoardDriver::new(true);
+    let board = driver
+        .apply(
+            &serde_json::json!({
+                "objective": "Sweep learning rate",
+                "entries": [
+                    { "id": "lr-1e-4", "status": "kept" },
+                    { "id": "lr-3e-4", "status": "running" },
+                    { "id": "lr-1e-3", "status": "running" }
+                ]
+            }),
+            pa_types::experiment_board::ExperimentUpdatedBy::Agent,
+            None,
+        )
+        .unwrap()
+        .board
+        .unwrap();
+
+    let suffix = append_active_experiment_board_line(&mut summary, Some(&board))
+        .expect("appended suffix when board is active");
+    assert_eq!(
+        suffix,
+        "\n\nActive experiment board: \"Sweep learning rate\" (3 entries, 2 running) — use rlm.experiments.get() / rlm.experiments.update(...) to keep it current."
+    );
+    assert!(summary.ends_with(&suffix));
+}

@@ -428,13 +428,17 @@ pub fn swarm_board_path(session_file: Option<&Path>) -> Option<PathBuf> {
 /// tree's root, not a child-local board. (The file's header stays
 /// authoritative: a pathless manager's in-memory header never overrides
 /// the durable parent link a daemon worker's file carries.)
+/// Walk `session_file`'s `parentSession` chain — one hop per `rlmDepth >= 1`
+/// header, so a forked depth-0 session stops at itself — to the depth-0 root
+/// session file. Uses `fallback_header` only if the starting file's header is
+/// not yet readable on disk.
 #[must_use]
-pub fn swarm_board_path_with_header(
+pub fn resolve_root_session_file_with_header(
     session_file: &Path,
-    header: Option<pa_types::session::SessionHeader>,
-) -> Option<PathBuf> {
+    fallback_header: Option<pa_types::session::SessionHeader>,
+) -> PathBuf {
     let mut file = session_file.to_path_buf();
-    let mut pending = header;
+    let mut pending = fallback_header;
     let mut seen: HashSet<PathBuf> = HashSet::new();
     loop {
         if !seen.insert(file.clone()) {
@@ -474,6 +478,22 @@ pub fn swarm_board_path_with_header(
             }
         };
     }
+    file
+}
+
+/// Walk `session_file`'s `parentSession` chain up to the depth-0 root session file.
+#[must_use]
+pub fn resolve_root_session_file(session_file: &Path) -> Option<PathBuf> {
+    let header = crate::session::manager::read_session_header(session_file);
+    Some(resolve_root_session_file_with_header(session_file, header))
+}
+
+#[must_use]
+pub fn swarm_board_path_with_header(
+    session_file: &Path,
+    header: Option<pa_types::session::SessionHeader>,
+) -> Option<PathBuf> {
+    let file = resolve_root_session_file_with_header(session_file, header);
     super::harness_digest::session_artifact_dir_for_log(&file)
         .map(|dir| dir.join(SWARM_BOARD_FILE_NAME))
 }

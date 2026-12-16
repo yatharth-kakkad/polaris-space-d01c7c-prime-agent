@@ -596,6 +596,22 @@ pub(crate) fn commit_attempt(
     Ok(true)
 }
 
+/// Format and append a single-line reminder at the end of a compaction summary
+/// when an active experiment board exists, returning the appended suffix.
+/// When no board is active, appends nothing (0 bytes, 0 overhead).
+pub(crate) fn append_active_experiment_board_line(
+    summary: &mut String,
+    board: Option<&pa_types::experiment_board::ExperimentBoard>,
+) -> Option<String> {
+    let board = board?;
+    let suffix = format!(
+        "\n\nActive experiment board: \"{}\" ({} entries, {} running) — use rlm.experiments.get() / rlm.experiments.update(...) to keep it current.",
+        board.objective, board.counts.total, board.counts.running
+    );
+    summary.push_str(&suffix);
+    Some(suffix)
+}
+
 /// Rebuild the live agent context after compaction. Keep session-only roles
 /// (especially the compaction boundary) until the provider conversion seam.
 #[must_use]

@@ -728,6 +728,14 @@ impl Worker {
             .unwrap_or(pa_types::experiment_board::ExperimentUpdatedBy::User);
         let persisted = {
             let mut driver = self.experiment_board_driver.lock().await;
+            if !driver.is_coordinator() {
+                return response_failure(
+                    None,
+                    "experiment_board_update",
+                    "Only the coordinator session can modify the experiment board; child agents report results to their parent instead.",
+                    None,
+                );
+            }
             match driver.apply(payload, updated_by, None) {
                 Ok(persisted) => persisted,
                 Err(error) => {
@@ -763,6 +771,14 @@ impl Worker {
             .unwrap_or(pa_types::experiment_board::ExperimentUpdatedBy::User);
         let (persisted, had_board) = {
             let mut driver = self.experiment_board_driver.lock().await;
+            if !driver.is_coordinator() {
+                return response_failure(
+                    None,
+                    "experiment_board_clear",
+                    "Only the coordinator session can modify the experiment board; child agents report results to their parent instead.",
+                    None,
+                );
+            }
             let had_board = driver.current().is_some();
             match driver.clear(updated_by, None) {
                 Ok(persisted) => (persisted, had_board),

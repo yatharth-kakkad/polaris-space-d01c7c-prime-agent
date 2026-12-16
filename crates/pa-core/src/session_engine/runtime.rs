@@ -53,6 +53,8 @@ pub struct SessionRuntime {
     plan_mutation_hook: Option<PlanMutationHook>,
     /// Invoked after a kernel `experiment_board_write` / `experiment_board_clear` mutation.
     experiment_board_mutation_hook: Option<ExperimentBoardMutationHook>,
+    /// Durable session JSONL path when the `SessionManager` is in-memory (e.g. daemon worker).
+    session_log_path: Option<std::path::PathBuf>,
 }
 
 impl SessionRuntime {
@@ -87,7 +89,14 @@ impl SessionRuntime {
             cron_mutation_hook: None,
             plan_mutation_hook: None,
             experiment_board_mutation_hook: None,
+            session_log_path: None,
         }
+    }
+
+    /// Record the durable session JSONL path for pathless managers (daemon workers),
+    /// used by child read-only `plan.show()` / `experiments.get()` to resolve the root session file.
+    pub fn set_session_log_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.session_log_path = path;
     }
 
     /// Replace the plan driver with a caller-owned shared handle (used by the
@@ -195,6 +204,10 @@ impl SessionRuntime {
                 }),
             );
         }
+        let session_log_path = self.session_log_path.clone().or_else(|| {
+            (!self.binding.session_file.is_empty())
+                .then(|| std::path::PathBuf::from(&self.binding.session_file))
+        });
         let plan_driver = self.plan_driver.clone();
         let plan_session = goal_session.clone();
         let plan_mutation_hook = self.plan_mutation_hook.clone();
@@ -209,13 +222,33 @@ impl SessionRuntime {
             let driver = plan_driver.clone();
             let session = plan_session.clone();
             let hook = plan_mutation_hook.clone();
+            let log_path = session_log_path.clone();
             handlers.register(
                 request_type,
                 host_handler(move |payload| {
                     let driver = driver.clone();
                     let session = session.clone();
                     let hook = hook.clone();
+                    let log_path = log_path.clone();
                     Box::pin(async move {
+                        if matches!(request_type, "plan_get" | "plan.get") {
+                            let is_coordinator = driver.lock().await.is_coordinator();
+                            if !is_coordinator {
+                                let root_file = {
+                                    let session = session.lock().await;
+                                    resolve_child_root_session_file(&session, log_path.as_deref())
+                                };
+                                if let Some(root_file) = root_file {
+                                    let response = match crate::plan::read_persisted_plan_from_file(
+                                        &root_file,
+                                    ) {
+                                        Some(plan) => serde_json::to_value(plan)?,
+                                        None => Value::Null,
+                                    };
+                                    return Ok(response);
+                                }
+                            }
+                        }
                         let outcome = {
                             let mut driver = driver.lock().await;
                             let mut session = session.lock().await;
@@ -248,13 +281,34 @@ impl SessionRuntime {
             let driver = experiment_board_driver.clone();
             let session = experiment_board_session.clone();
             let hook = experiment_board_mutation_hook.clone();
+            let log_path = session_log_path.clone();
             handlers.register(
                 request_type,
                 host_handler(move |payload| {
                     let driver = driver.clone();
                     let session = session.clone();
                     let hook = hook.clone();
+                    let log_path = log_path.clone();
                     Box::pin(async move {
+                        if matches!(
+                            request_type,
+                            "experiment_board_get" | "experiment_board.get"
+                        ) {
+                            let is_coordinator = driver.lock().await.is_coordinator();
+                            if !is_coordinator {
+                                let root_file = {
+                                    let session = session.lock().await;
+                                    resolve_child_root_session_file(&session, log_path.as_deref())
+                                };
+                                if let Some(root_file) = root_file {
+                                    let response = match crate::experiment_board::read_persisted_experiment_board_from_file(&root_file) {
+                                        Some(board) => serde_json::to_value(board)?,
+                                        None => Value::Null,
+                                    };
+                                    return Ok(response);
+                                }
+                            }
+                        }
                         let outcome = {
                             let mut driver = driver.lock().await;
                             let mut session = session.lock().await;
@@ -330,6 +384,18 @@ impl SessionRuntime {
             );
         }
     }
+}
+
+fn resolve_child_root_session_file(
+    session: &SessionManager,
+    fallback_log_path: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let current_file = session.get_session_file().or(fallback_log_path)?;
+    let root_file = super::swarm_board::resolve_root_session_file_with_header(
+        current_file,
+        session.get_header().cloned(),
+    );
+    (root_file != current_file).then_some(root_file)
 }
 
 fn host_ok(response: &GoalHostResponse) -> anyhow::Result<Value> {
@@ -581,5 +647,161 @@ mod tests {
         let seen = mutations.lock().await;
         assert_eq!(seen.len(), 3);
         assert!(seen[2].drop_queued);
+    }
+
+    #[tokio::test]
+    async fn child_runtime_reads_root_experiment_board_and_plan_across_depths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root_dir = dir.path().join("root");
+        let child_dir = dir.path().join("child");
+        let grandchild_dir = dir.path().join("grandchild");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&child_dir).unwrap();
+        std::fs::create_dir_all(&grandchild_dir).unwrap();
+
+        // Depth-0 root writes both a plan and an experiment board to disk.
+        let mut root_session = SessionManager::in_memory(dir.path());
+        root_session.materialize_session_file(Some(root_dir));
+        let root_file = root_session.get_session_file().unwrap().to_path_buf();
+        let mut root_plan = crate::plan::PlanDriver::new(true);
+        root_plan
+            .apply(
+                &serde_json::json!({ "items": ["Run baseline", "Run ablation"] }),
+                pa_types::plan::PlanUpdatedBy::Agent,
+                Some(&mut root_session),
+            )
+            .unwrap();
+        let mut root_board = crate::experiment_board::ExperimentBoardDriver::new(true);
+        root_board
+            .apply(
+                &serde_json::json!({
+                    "objective": "Compare loss curves",
+                    "entries": [{ "id": "baseline", "status": "kept" }]
+                }),
+                pa_types::experiment_board::ExperimentUpdatedBy::Agent,
+                Some(&mut root_session),
+            )
+            .unwrap();
+
+        // Depth-1 child session file pointing to root via parentSession.
+        let child_file = child_dir.join("child.jsonl");
+        std::fs::write(
+            &child_file,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "child-1",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "cwd": dir.path().display().to_string(),
+                    "parentSession": root_file.display().to_string(),
+                    "rlmDepth": 1,
+                })
+            ),
+        )
+        .unwrap();
+
+        // Depth-2 grandchild session file pointing to child via parentSession.
+        let grandchild_file = grandchild_dir.join("grandchild.jsonl");
+        std::fs::write(
+            &grandchild_file,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session",
+                    "version": 3,
+                    "id": "grandchild-1",
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "cwd": dir.path().display().to_string(),
+                    "parentSession": child_file.display().to_string(),
+                    "rlmDepth": 2,
+                })
+            ),
+        )
+        .unwrap();
+
+        // Build depth-1 (persisted manager) and depth-2 (pathless manager with session_log_path) runtimes.
+        let child_mgr = Arc::new(Mutex::new(SessionManager::open(
+            dir.path(),
+            &child_dir,
+            &child_file,
+        )));
+        let child_runtime = SessionRuntime::new(
+            &*child_mgr.lock().await,
+            None,
+            "child-live".to_string(),
+            SessionBinding {
+                session_id: "child-1".to_string(),
+                session_file: child_file.display().to_string(),
+                cwd: dir.path().display().to_string(),
+            },
+        );
+        let mut child_handlers = HostRequestHandlers::default();
+        child_runtime.register_host_handlers(child_mgr, &mut child_handlers);
+
+        let gc_mgr = Arc::new(Mutex::new(SessionManager::in_memory(dir.path())));
+        let mut gc_runtime = SessionRuntime::new(
+            &*gc_mgr.lock().await,
+            None,
+            "gc-live".to_string(),
+            SessionBinding {
+                session_id: "grandchild-1".to_string(),
+                session_file: String::new(),
+                cwd: dir.path().display().to_string(),
+            },
+        );
+        gc_runtime.plan_driver().lock().await.set_coordinator(false);
+        gc_runtime
+            .experiment_board_driver()
+            .lock()
+            .await
+            .set_coordinator(false);
+        gc_runtime.set_session_log_path(Some(grandchild_file.clone()));
+        let mut gc_handlers = HostRequestHandlers::default();
+        gc_runtime.register_host_handlers(gc_mgr, &mut gc_handlers);
+
+        for handlers in [&child_handlers, &gc_handlers] {
+            let board_get = handlers.get("experiment_board_get").unwrap().clone();
+            let board_res = board_get(payload(serde_json::json!({}))).await.unwrap();
+            assert_eq!(board_res["objective"], "Compare loss curves");
+
+            let plan_get = handlers.get("plan_get").unwrap().clone();
+            let plan_res = plan_get(payload(serde_json::json!({}))).await.unwrap();
+            assert_eq!(plan_res["items"][0]["content"], "Run baseline");
+
+            let board_write = handlers.get("experiment_board_write").unwrap().clone();
+            assert!(
+                board_write(payload(serde_json::json!({ "objective": "Hack" })))
+                    .await
+                    .is_err()
+            );
+        }
+
+        // Root clears both -> children observe null.
+        root_plan
+            .clear(
+                pa_types::plan::PlanUpdatedBy::Agent,
+                Some(&mut root_session),
+            )
+            .unwrap();
+        root_board
+            .clear(
+                pa_types::experiment_board::ExperimentUpdatedBy::Agent,
+                Some(&mut root_session),
+            )
+            .unwrap();
+        for handlers in [&child_handlers, &gc_handlers] {
+            let board_get = handlers.get("experiment_board_get").unwrap().clone();
+            assert_eq!(
+                board_get(payload(serde_json::json!({}))).await.unwrap(),
+                Value::Null
+            );
+            let plan_get = handlers.get("plan_get").unwrap().clone();
+            assert_eq!(
+                plan_get(payload(serde_json::json!({}))).await.unwrap(),
+                Value::Null
+            );
+        }
     }
 }

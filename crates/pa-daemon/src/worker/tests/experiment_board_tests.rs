@@ -237,3 +237,151 @@ fn server_capabilities_advertise_native_experiment_board() {
         "missing worker capability native_experiment_board"
     );
 }
+
+#[tokio::test]
+async fn child_worker_rpc_rejects_experiment_board_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    let sessions_dir = dir.path().join("sessions");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let config = WorkerConfig {
+        socket_path: dir.path().join("child-exp.sock"),
+        supervisor_socket_path: std::path::PathBuf::new(),
+        token: "token".to_string(),
+        worker_instance_id: String::new(),
+        active_session_id: "child-exp".to_string(),
+        agent_dir: dir.path().join("agent"),
+        recovery_journal_path: dir.path().join("child-exp-recovery.jsonl"),
+        telemetry_disabled: Some(true),
+        script: Some(json!({ "responses": ["ack"] })),
+    };
+    let worker = std::sync::Arc::new(Worker::new(config, None));
+    let created = worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": cwd.display().to_string(),
+                "sessionDir": sessions_dir.display().to_string(),
+                "rlmDepth": 1,
+            }),
+        )
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+
+    let update = worker
+        .dispatch(
+            "experiment_board_update",
+            &json!({ "objective": "Child write" }),
+        )
+        .await;
+    assert!(!update.success);
+    assert!(
+        update
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("coordinator"),
+        "expected coordinator error, got: {update:?}"
+    );
+
+    let clear = worker.dispatch("experiment_board_clear", &json!({})).await;
+    assert!(!clear.success);
+    assert!(
+        clear.error.as_deref().unwrap_or("").contains("coordinator"),
+        "expected coordinator error, got: {clear:?}"
+    );
+}
+
+#[tokio::test]
+async fn refresh_replaced_session_state_rehydrates_plan_and_experiment_board_without_stale_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = created_persisted_worker(dir.path(), "replace-sess-1", None).await;
+    let first_file = worker
+        .core
+        .lock()
+        .unwrap()
+        .store
+        .as_ref()
+        .expect("store")
+        .path
+        .clone();
+
+    // Populate both plan and experiment board in session 1.
+    assert!(
+        worker
+            .dispatch("plan_update", &json!({ "items": ["Step A", "Step B"] }))
+            .await
+            .success
+    );
+    assert!(
+        worker
+            .dispatch(
+                "experiment_board_update",
+                &json!({
+                    "objective": "Session 1 objective",
+                    "entries": [{ "id": "arm-a", "status": "running" }]
+                }),
+            )
+            .await
+            .success
+    );
+
+    let mut rx = worker.events.subscribe();
+
+    // Start a brand-new session on the same worker -> plan & experiment board must clear and broadcast.
+    let new_res = worker.dispatch("new_session", &json!({})).await;
+    assert!(new_res.success, "new_session failed: {new_res:?}");
+
+    let plan_after_new = worker.dispatch("plan_get", &json!({})).await;
+    assert!(plan_after_new.success);
+    assert_eq!(plan_after_new.data.unwrap()["plan"], Value::Null);
+
+    let board_after_new = worker.dispatch("experiment_board_get", &json!({})).await;
+    assert!(board_after_new.success);
+    assert_eq!(board_after_new.data.unwrap()["board"], Value::Null);
+
+    let mut plan_events = 0usize;
+    let mut board_events = 0usize;
+    while let Ok(frame) = rx.try_recv() {
+        match frame.outbound_type {
+            "plan_changed" => plan_events += 1,
+            "experiment_board_changed" => board_events += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(plan_events, 1);
+    assert_eq!(board_events, 1);
+
+    // Switch back to session 1 -> both plan and experiment board must rehydrate and broadcast.
+    let switch_res = worker
+        .dispatch(
+            "switch_session",
+            &json!({ "sessionPath": first_file.display().to_string() }),
+        )
+        .await;
+    assert!(switch_res.success, "switch_session failed: {switch_res:?}");
+
+    let plan_after_switch = worker.dispatch("plan_get", &json!({})).await;
+    assert_eq!(
+        plan_after_switch.data.unwrap()["plan"]["items"][0]["content"],
+        "Step A"
+    );
+    let board_after_switch = worker.dispatch("experiment_board_get", &json!({})).await;
+    assert_eq!(
+        board_after_switch.data.unwrap()["board"]["objective"],
+        "Session 1 objective"
+    );
+
+    let mut plan_events2 = 0usize;
+    let mut board_events2 = 0usize;
+    while let Ok(frame) = rx.try_recv() {
+        match frame.outbound_type {
+            "plan_changed" => plan_events2 += 1,
+            "experiment_board_changed" => board_events2 += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(plan_events2, 1);
+    assert_eq!(board_events2, 1);
+}

@@ -307,13 +307,15 @@ pub(crate) fn persist_and_broadcast_plan_changed(
         let mut core = core.lock().unwrap();
         if let Some(store) = core.store.as_mut() {
             if let Ok(data) = serde_json::to_value(persisted) {
-                let _ = store.persist_entry(
+                if let Err(error) = store.persist_entry(
                     "custom",
                     json!({
                         "customType": pa_types::plan::PLAN_STATE_CUSTOM_TYPE,
                         "data": data,
                     }),
-                );
+                ) {
+                    eprintln!("pa-daemon: failed to persist session plan state: {error:#}");
+                }
             }
         }
         let session_id = core
@@ -375,13 +377,15 @@ pub(crate) fn persist_and_broadcast_experiment_board_changed(
         let mut core = core.lock().unwrap();
         if let Some(store) = core.store.as_mut() {
             if let Ok(data) = serde_json::to_value(persisted) {
-                let _ = store.persist_entry(
+                if let Err(error) = store.persist_entry(
                     "custom",
                     json!({
                         "customType": pa_types::experiment_board::EXPERIMENT_BOARD_CUSTOM_TYPE,
                         "data": data,
                     }),
-                );
+                ) {
+                    eprintln!("pa-daemon: failed to persist experiment board state: {error:#}");
+                }
             }
         }
         let session_id = core

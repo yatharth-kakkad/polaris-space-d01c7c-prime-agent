@@ -4,6 +4,7 @@
 //! `experiment_board_get`, `experiment_board_clear`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 use pa_types::experiment_board::{
@@ -99,6 +100,76 @@ pub fn parse_persisted_experiment_board_state(
     Some(normalize_persisted_experiment_board_state(parsed))
 }
 
+#[derive(serde::Deserialize)]
+struct CustomRowMeta {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+    #[serde(rename = "parentId")]
+    parent_id: Option<String>,
+    #[serde(rename = "customType")]
+    custom_type: Option<String>,
+}
+
+/// Scan a session JSONL file in reverse along its active branch (following
+/// `parentId` from the tail entry) and return the newest valid custom payload
+/// matching `custom_type`.
+pub(crate) fn read_latest_active_branch_custom<T>(
+    path: &Path,
+    custom_type: &str,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut expected: Option<String> = None;
+    let mut found_leaf = false;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<CustomRowMeta>(trimmed) else {
+            continue;
+        };
+        if meta.kind == "session" {
+            break;
+        }
+        let Some(id) = meta.id else {
+            continue;
+        };
+        if !found_leaf {
+            found_leaf = true;
+            expected = Some(id.clone());
+        }
+        if expected.as_deref() != Some(id.as_str()) {
+            continue;
+        }
+        expected = meta.parent_id;
+        if meta.kind == "custom" && meta.custom_type.as_deref() == Some(custom_type) {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(parsed) = value.get("data").and_then(&parse) {
+                    return Some(parsed);
+                }
+            }
+        }
+        if expected.is_none() {
+            break;
+        }
+    }
+    None
+}
+
+/// Read the latest active experiment board persisted along the active branch of
+/// a session JSONL file, respecting `board: null` clear tombstones.
+#[must_use]
+pub fn read_persisted_experiment_board_from_file(path: &Path) -> Option<ExperimentBoard> {
+    read_latest_active_branch_custom(
+        path,
+        EXPERIMENT_BOARD_CUSTOM_TYPE,
+        parse_persisted_experiment_board_state,
+    )
+    .and_then(|state| state.board)
+}
+
 fn parse_optional_trimmed_string(
     obj: &Map<String, Value>,
     keys: &[&str],
@@ -172,15 +243,36 @@ fn parse_primary_metric(value: Option<&Value>) -> Result<Option<ExperimentPrimar
     };
     let key =
         parse_optional_trimmed_string(obj, &["key"], "primary_metric key", EXPERIMENT_MAX_ID)?
-            .ok_or_else(|| anyhow!("primary_metric requires a non-empty key."))?;
-    let higher_is_better = match obj
-        .get("higherIsBetter")
-        .or_else(|| obj.get("higher_is_better"))
-    {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(flag)) => *flag,
-        Some(_) => bail!("primary_metric higherIsBetter must be a boolean."),
-    };
+            .ok_or_else(|| {
+                anyhow!(
+                    "primary_metric requires a non-empty \"key\" (e.g. {{\"key\": \"f1\", \"higher_is_better\": true, \"unit\": \"%\"}})."
+                )
+            })?;
+    let higher_is_better =
+        match obj
+            .get("higherIsBetter")
+            .or_else(|| obj.get("higher_is_better"))
+        {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::Null) | None => {
+                match obj.get("direction") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::String(raw_dir)) => {
+                        match raw_dir.trim().to_ascii_lowercase().as_str() {
+                    "lower" | "min" | "minimize" => false,
+                    "higher" | "max" | "maximize" => true,
+                    _ => bail!(
+                        "primary_metric direction \"{raw_dir}\" must be \"higher\"/\"max\"/\"maximize\" or \"lower\"/\"min\"/\"minimize\"."
+                    ),
+                }
+                    }
+                    Some(_) => bail!(
+                        "primary_metric direction must be a string (\"higher\" or \"lower\")."
+                    ),
+                }
+            }
+            Some(_) => bail!("primary_metric higherIsBetter must be a boolean."),
+        };
     let unit = parse_optional_trimmed_string(obj, &["unit"], "primary_metric unit", 32)?;
     Ok(Some(ExperimentPrimaryMetric {
         key,
@@ -825,12 +917,36 @@ impl ExperimentBoardDriver {
         updated_by: ExperimentUpdatedBy,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedExperimentBoardState> {
+        if !is_valid_experiment_slug(entry_id) {
+            bail!(
+                "Entry id \"{entry_id}\" must match /^[a-zA-Z0-9._/-]{{1,{EXPERIMENT_MAX_ID}}}$/."
+            );
+        }
         let mut board = self
             .board
             .clone()
             .ok_or_else(|| anyhow!("There is no experiment board yet; write one first."))?;
-        let Some(entry) = board.entries.iter_mut().find(|item| item.id == entry_id) else {
-            bail!("Experiment entry \"{entry_id}\" does not exist.");
+        let existing_idx = board.entries.iter().position(|item| item.id == entry_id);
+        let is_new = existing_idx.is_none();
+        let entry = if let Some(idx) = existing_idx {
+            &mut board.entries[idx]
+        } else {
+            if board.entries.len() >= EXPERIMENT_MAX_ENTRIES {
+                bail!("An experiment board supports at most {EXPERIMENT_MAX_ENTRIES} entries.");
+            }
+            board.entries.push(ExperimentEntry {
+                id: entry_id.to_string(),
+                label: entry_id.to_string(),
+                parent: None,
+                status: ExperimentStatus::Running,
+                metrics: BTreeMap::new(),
+                files: Vec::new(),
+                worktree: None,
+                note: None,
+                from_source: false,
+                git: None,
+            });
+            board.entries.last_mut().expect("just pushed entry")
         };
 
         let mut mutated = false;
@@ -862,8 +978,103 @@ impl ExperimentBoardDriver {
             }
             mutated = true;
         }
-        if !mutated {
-            bail!("Specify status or note to update an experiment entry.");
+        if obj.contains_key("label") {
+            let label = parse_optional_collapsed_string(
+                obj,
+                &["label"],
+                "Entry label",
+                EXPERIMENT_MAX_LABEL,
+            )?
+            .unwrap_or_else(|| entry_id.to_string());
+            entry.label = label;
+            mutated = true;
+        }
+        if let Some(raw_parent) = obj.get("parent") {
+            entry.parent = match raw_parent {
+                Value::Null => None,
+                Value::String(text) if text.is_empty() => None,
+                Value::String(text) => {
+                    if !is_valid_experiment_slug(text) {
+                        bail!(
+                            "Entry parent \"{text}\" must match /^[a-zA-Z0-9._/-]{{1,{EXPERIMENT_MAX_ID}}}$/."
+                        );
+                    }
+                    if text == entry_id {
+                        bail!("Entry parent cannot reference itself (\"{entry_id}\").");
+                    }
+                    Some(text.clone())
+                }
+                _ => bail!("Entry parent must be a slug string or null."),
+            };
+            mutated = true;
+        }
+        if let Some(raw_metrics) = obj.get("metrics").filter(|v| !v.is_null()) {
+            let Some(map) = raw_metrics.as_object() else {
+                bail!("Entry metrics must be an object.");
+            };
+            let mut metrics = entry.metrics.clone();
+            for (metric_key, metric_val) in map {
+                let trimmed_key = metric_key.trim();
+                if trimmed_key.is_empty() || trimmed_key.chars().count() > EXPERIMENT_MAX_ID {
+                    bail!(
+                        "Entry metric key must be a non-empty string up to {EXPERIMENT_MAX_ID} characters."
+                    );
+                }
+                match metric_val {
+                    Value::Null => {
+                        metrics.remove(trimmed_key);
+                    }
+                    Value::Number(_) | Value::String(_) | Value::Bool(_) => {
+                        metrics.insert(trimmed_key.to_string(), metric_val.clone());
+                    }
+                    Value::Array(_) | Value::Object(_) => {
+                        bail!(
+                            "Entry metric \"{trimmed_key}\" must be a number, string, or boolean."
+                        );
+                    }
+                }
+            }
+            if metrics.len() > EXPERIMENT_MAX_METRICS {
+                bail!("Entry supports at most {EXPERIMENT_MAX_METRICS} metrics.");
+            }
+            entry.metrics = metrics;
+            mutated = true;
+        }
+        if let Some(raw_files) = obj.get("files") {
+            let mut files = Vec::new();
+            if !raw_files.is_null() {
+                let Some(array) = raw_files.as_array() else {
+                    bail!("Entry files must be an array of strings.");
+                };
+                if array.len() > EXPERIMENT_MAX_FILES {
+                    bail!("Entry supports at most {EXPERIMENT_MAX_FILES} files.");
+                }
+                let mut seen = HashSet::new();
+                for item in array {
+                    let text = item
+                        .as_str()
+                        .ok_or_else(|| anyhow!("Entry files items must be strings."))?;
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if seen.insert(trimmed.to_string()) {
+                        files.push(trimmed.to_string());
+                    }
+                }
+            }
+            entry.files = files;
+            mutated = true;
+        }
+        if obj.contains_key("worktree") {
+            entry.worktree =
+                parse_optional_trimmed_string(obj, &["worktree"], "Entry worktree", 512)?;
+            mutated = true;
+        }
+        if !is_new && !mutated {
+            bail!(
+                "Specify at least one field (status, note, label, parent, metrics, files, or worktree) to update an experiment entry."
+            );
         }
 
         let now = now_millis();
@@ -1248,5 +1459,236 @@ mod tests {
         )
         .expect_err("child clear refused");
         assert!(clear_err.to_string().contains("coordinator"));
+    }
+
+    #[test]
+    fn incremental_entry_update_merges_metrics_updates_fields_and_upserts_new_entries() {
+        let mut driver = ExperimentBoardDriver::new(true);
+        driver
+            .apply(
+                &json!({
+                    "objective": "Tune model arms",
+                    "entries": [
+                        {
+                            "id": "baseline",
+                            "label": "Baseline",
+                            "status": "kept",
+                            "metrics": { "f1": 0.72, "cost": 1.2 },
+                            "files": ["runs/base.json"],
+                        }
+                    ]
+                }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+
+        // Update existing entry: merge metrics (null removes key), update label/files/worktree/note/status.
+        let updated = driver
+            .apply(
+                &json!({
+                    "entry_id": "baseline",
+                    "status": "done",
+                    "label": "Baseline v2",
+                    "metrics": { "f1": 0.75, "latency_ms": 42, "cost": null },
+                    "files": ["runs/base-v2.json", "runs/eval.csv"],
+                    "worktree": "/tmp/wt-base",
+                    "note": "Refreshed eval",
+                }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .board
+            .unwrap();
+        let base = &updated.entries[0];
+        assert_eq!(base.status, ExperimentStatus::Done);
+        assert_eq!(base.label, "Baseline v2");
+        assert_eq!(base.metrics.get("f1"), Some(&json!(0.75)));
+        assert_eq!(base.metrics.get("latency_ms"), Some(&json!(42)));
+        assert!(!base.metrics.contains_key("cost"));
+        assert_eq!(base.files, vec!["runs/base-v2.json", "runs/eval.csv"]);
+        assert_eq!(base.worktree.as_deref(), Some("/tmp/wt-base"));
+        assert_eq!(base.note.as_deref(), Some("Refreshed eval"));
+
+        // Upsert new entry with minimal payload (defaults status=running, label=id, from_source=false).
+        let upserted = driver
+            .apply(
+                &json!({ "entry_id": "arm/new-1" }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .board
+            .unwrap();
+        assert_eq!(upserted.entries.len(), 2);
+        let added = &upserted.entries[1];
+        assert_eq!(added.id, "arm/new-1");
+        assert_eq!(added.label, "arm/new-1");
+        assert_eq!(added.status, ExperimentStatus::Running);
+        assert!(!added.from_source);
+
+        // Upsert new entry with parent + metrics + status.
+        let upserted2 = driver
+            .apply(
+                &json!({
+                    "entry_id": "arm/new-2",
+                    "parent": "baseline",
+                    "status": "kept",
+                    "metrics": { "f1": 0.81 },
+                }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .board
+            .unwrap();
+        assert_eq!(upserted2.entries.len(), 3);
+        assert_eq!(upserted2.entries[2].parent.as_deref(), Some("baseline"));
+        assert_eq!(upserted2.entries[2].status, ExperimentStatus::Kept);
+        assert_eq!(upserted2.entries[2].metrics.get("f1"), Some(&json!(0.81)));
+
+        // Validation guards on patch.
+        assert!(driver
+            .apply(
+                &json!({ "entry_id": "baseline" }),
+                ExperimentUpdatedBy::Agent,
+                None
+            )
+            .is_err());
+        assert!(driver
+            .apply(
+                &json!({ "entry_id": "baseline", "parent": "baseline" }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .is_err());
+        assert!(driver
+            .apply(
+                &json!({ "entry_id": "bad slug!", "status": "done" }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .is_err());
+        assert!(driver
+            .apply(
+                &json!({ "entry_id": "baseline", "metrics": { "nested": { "a": 1 } } }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .is_err());
+
+        // Enforce EXPERIMENT_MAX_ENTRIES on upsert.
+        let full_entries: Vec<Value> = (0..EXPERIMENT_MAX_ENTRIES)
+            .map(|i| json!({ "id": format!("arm-{i}") }))
+            .collect();
+        driver
+            .apply(
+                &json!({ "objective": "Full board", "entries": full_entries }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+        let full_err = driver
+            .apply(
+                &json!({ "entry_id": "overflow-arm", "status": "running" }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap_err();
+        assert!(full_err.to_string().contains("64"));
+    }
+
+    #[test]
+    fn primary_metric_missing_key_hint_and_direction_fallback() {
+        let mut driver = ExperimentBoardDriver::new(true);
+
+        // Missing key gives actionable hint.
+        let err = driver
+            .apply(
+                &json!({
+                    "objective": "Test pm",
+                    "primary_metric": { "direction": "lower" }
+                }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("\"key\""), "unexpected msg: {msg}");
+        assert!(msg.contains("higher_is_better"), "unexpected msg: {msg}");
+
+        // direction="lower" / "min" / "minimize" -> higher_is_better = false.
+        for dir in ["lower", "min", "minimize", "LOWER"] {
+            let board = driver
+                .apply(
+                    &json!({
+                        "objective": "Minimize loss",
+                        "primary_metric": { "key": "loss", "direction": dir }
+                    }),
+                    ExperimentUpdatedBy::Agent,
+                    None,
+                )
+                .unwrap()
+                .board
+                .unwrap();
+            assert!(!board.primary_metric.unwrap().higher_is_better);
+        }
+
+        // direction="higher" / "max" / "maximize" -> higher_is_better = true.
+        for dir in ["higher", "max", "maximize"] {
+            let board = driver
+                .apply(
+                    &json!({
+                        "objective": "Maximize f1",
+                        "primary_metric": { "key": "f1", "direction": dir }
+                    }),
+                    ExperimentUpdatedBy::Agent,
+                    None,
+                )
+                .unwrap()
+                .board
+                .unwrap();
+            assert!(board.primary_metric.unwrap().higher_is_better);
+        }
+
+        // Unknown direction errors rather than silently inverting.
+        assert!(driver
+            .apply(
+                &json!({
+                    "objective": "Bad direction",
+                    "primary_metric": { "key": "loss", "direction": "sideways" }
+                }),
+                ExperimentUpdatedBy::Agent,
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn read_persisted_experiment_board_from_file_respects_tombstones_and_active_branch() {
+        let dir = tempdir().unwrap();
+        let mut session = SessionManager::in_memory(dir.path());
+        session.materialize_session_file(Some(dir.path().to_path_buf()));
+        let file = session.get_session_file().unwrap().to_path_buf();
+        let mut driver = ExperimentBoardDriver::new(true);
+
+        assert!(read_persisted_experiment_board_from_file(&file).is_none());
+
+        driver
+            .apply(
+                &json!({ "objective": "Branch A board", "entries": [{ "id": "a" }] }),
+                ExperimentUpdatedBy::Agent,
+                Some(&mut session),
+            )
+            .unwrap();
+        let read = read_persisted_experiment_board_from_file(&file).expect("active board");
+        assert_eq!(read.objective, "Branch A board");
+
+        // Clear writes a tombstone -> reader returns None.
+        driver
+            .clear(ExperimentUpdatedBy::Agent, Some(&mut session))
+            .unwrap();
+        assert!(read_persisted_experiment_board_from_file(&file).is_none());
     }
 }

@@ -3,6 +3,7 @@
 //! kernel host-request handling (`plan_write`, `plan_get`, `plan_clear`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{anyhow, bail, Result};
 use pa_types::plan::{
@@ -58,6 +59,18 @@ pub fn parse_persisted_plan_state(data: &Value) -> Option<PersistedPlanState> {
         }
     }
     Some(normalize_persisted_plan_state(parsed))
+}
+
+/// Read the latest active session plan persisted along the active branch of a
+/// session JSONL file, respecting `plan: null` clear tombstones.
+#[must_use]
+pub fn read_persisted_plan_from_file(path: &Path) -> Option<SessionPlan> {
+    crate::experiment_board::read_latest_active_branch_custom(
+        path,
+        PLAN_STATE_CUSTOM_TYPE,
+        parse_persisted_plan_state,
+    )
+    .and_then(|state| state.plan)
 }
 
 #[derive(Debug, Clone)]
@@ -937,5 +950,32 @@ mod tests {
             handle_plan_host_request("plan_clear", &json!({}), &mut driver, &mut session)
                 .expect_err("child clear refused");
         assert!(clear_err.to_string().contains("coordinator"));
+    }
+
+    #[test]
+    fn read_persisted_plan_from_file_respects_tombstones() {
+        let dir = tempdir().unwrap();
+        let mut session = SessionManager::in_memory(dir.path());
+        session.materialize_session_file(Some(dir.path().to_path_buf()));
+        let file = session.get_session_file().unwrap().to_path_buf();
+        let mut driver = PlanDriver::new(true);
+
+        assert!(read_persisted_plan_from_file(&file).is_none());
+
+        driver
+            .apply(
+                &json!({ "items": ["First step", "Second step"] }),
+                PlanUpdatedBy::Agent,
+                Some(&mut session),
+            )
+            .unwrap();
+        let read = read_persisted_plan_from_file(&file).expect("active plan");
+        assert_eq!(read.items.len(), 2);
+        assert_eq!(read.items[0].content, "First step");
+
+        driver
+            .clear(PlanUpdatedBy::Agent, Some(&mut session))
+            .unwrap();
+        assert!(read_persisted_plan_from_file(&file).is_none());
     }
 }

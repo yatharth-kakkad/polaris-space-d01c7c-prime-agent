@@ -180,6 +180,7 @@ pub fn wire_session_runtime(
     if let Some(experiment_board_hook) = rlm.experiment_board_mutation_hook {
         runtime.set_experiment_board_mutation_hook(experiment_board_hook);
     }
+    runtime.set_session_log_path(rlm.board_log_path.clone());
     let runtime = Arc::new(runtime);
     // The tree-scoped swarm board (`rlm.board.*`): one durable file at the
     // root of this session's tree, shared by every descendant session —
