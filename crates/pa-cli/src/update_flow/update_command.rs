@@ -241,6 +241,13 @@ async fn plan_direct(
     if !archive.exists() {
         anyhow::bail!("the release payload {} does not exist", archive.display());
     }
+    // Self-heal missing `.archive-sha256` / `.install-source` sidecars on an otherwise intact
+    // managed release (e.g. a manually extracted release) without weakening damage validation.
+    let _ = pa_core::update::install::repair_missing_sidecars(
+        install_root,
+        pa_core::update::install::CURRENT_LAUNCHER,
+        source,
+    );
     // The active launcher must name a valid release before anything is replaced: the coordinator
     // records it as the rollback target.
     if pa_core::update::install::read_installation(

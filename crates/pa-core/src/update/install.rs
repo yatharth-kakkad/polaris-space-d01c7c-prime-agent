@@ -280,6 +280,71 @@ pub(super) fn validate_release_dir(release_dir: &Path, archive_sha256: &str) -> 
     Ok(())
 }
 
+/// Repair missing `.archive-sha256` / `.install-source` sidecars on an otherwise
+/// intact managed release pointed to by `bin/<link>`.
+///
+/// Strictly fail-closed:
+/// - Requires `root/.managed` and a valid `../releases/<ver>-<plat>-<sha256>/prime-agent` link.
+/// - Requires every asset in `RELEASE_ASSETS` to already exist in the release directory.
+/// - Requires `fallback_source` to pass `install_source_is_valid`.
+/// - Only writes a sidecar when its file is absent (`NotFound`); never overwrites an existing
+///   mismatched digest or invalid source.
+///
+/// # Errors
+///
+/// Returns an error if the launcher target, assets, or fallback source fail validation or writing fails.
+pub fn repair_missing_sidecars(root: &Path, link: &str, fallback_source: &str) -> Result<bool> {
+    let source = fallback_source.trim();
+    if !install_source_is_valid(source) {
+        anyhow::bail!("invalid fallback install source {fallback_source:?}");
+    }
+    if !root.join(".managed").is_file() {
+        anyhow::bail!(
+            "{} is not a managed prime-agent install root",
+            root.display()
+        );
+    }
+    let launcher = root.join("bin").join(link);
+    let raw_target = std::fs::read_link(&launcher)
+        .with_context(|| format!("read launcher symlink {}", launcher.display()))?;
+    let parsed = parse_release_link(&raw_target).ok_or_else(|| {
+        anyhow!(
+            "launcher {} target {} is not a managed release link",
+            launcher.display(),
+            raw_target.display()
+        )
+    })?;
+    let release_dir = root.join("releases").join(release_directory_name(&parsed));
+    for asset in RELEASE_ASSETS {
+        if !release_dir.join(asset).exists() {
+            anyhow::bail!(
+                "refusing to repair damaged release {}: {asset} is missing",
+                release_dir.display()
+            );
+        }
+    }
+    let mut repaired = false;
+    let sha_path = release_dir.join(".archive-sha256");
+    if !sha_path.exists() {
+        std::fs::write(&sha_path, format!("{}\n", parsed.sha256))
+            .with_context(|| format!("write {}", sha_path.display()))?;
+        repaired = true;
+    }
+    let src_path = release_dir.join(".install-source");
+    if !src_path.exists() {
+        // Prefer inheriting the valid `.install-source` from `previous` if present; otherwise use caller fallback.
+        let inherited = read_installation(root, PREVIOUS_LAUNCHER)
+            .ok()
+            .map(|prev| prev.base_url)
+            .filter(|prev| install_source_is_valid(prev));
+        let chosen = inherited.as_deref().unwrap_or(source);
+        std::fs::write(&src_path, format!("{chosen}\n"))
+            .with_context(|| format!("write {}", src_path.display()))?;
+        repaired = true;
+    }
+    Ok(repaired)
+}
+
 /// Read the active installation (`bin/prime-agent`). Falls back to
 /// `bin/previous` when the active link is missing (the coordinator's
 /// rollback planning path).
@@ -404,6 +469,73 @@ mod tests {
         let release_dir = root.join("releases").join(format!("0.2.0-linux-x64-{sha}"));
         std::fs::remove_file(release_dir.join("README.md")).unwrap();
         assert!(read_installation(root, CURRENT_LAUNCHER).is_err());
+    }
+
+    #[test]
+    fn repairs_missing_sidecars_on_intact_release_and_never_repairs_damaged_or_tampered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sha = "e".repeat(64);
+        fixture(root, CURRENT_LAUNCHER, "0.10.8-polaris.2", &sha);
+        let release_dir = root
+            .join("releases")
+            .join(format!("0.10.8-polaris.2-linux-x64-{sha}"));
+        std::fs::remove_file(release_dir.join(".archive-sha256")).unwrap();
+        std::fs::remove_file(release_dir.join(".install-source")).unwrap();
+        assert!(read_installation(root, CURRENT_LAUNCHER).is_err());
+
+        // Non-HTTPS/invalid fallback must be rejected fail-closed.
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "ftp://bad.example").is_err());
+
+        // Valid fallback repairs missing sidecars and unblocks read_installation.
+        let repaired = repair_missing_sidecars(
+            root,
+            CURRENT_LAUNCHER,
+            "https://github.com/yatharth-kakkad/prime-agent",
+        )
+        .unwrap();
+        assert!(repaired);
+        let inst = read_installation(root, CURRENT_LAUNCHER).unwrap();
+        assert_eq!(
+            inst.base_url,
+            "https://github.com/yatharth-kakkad/prime-agent"
+        );
+
+        // Second call is a no-op.
+        assert!(
+            !repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://other.example/ignored")
+                .unwrap()
+        );
+        assert_eq!(
+            read_installation(root, CURRENT_LAUNCHER).unwrap().base_url,
+            "https://github.com/yatharth-kakkad/prime-agent"
+        );
+
+        // Tampered/mismatched .archive-sha256 is NEVER overwritten.
+        std::fs::write(release_dir.join(".archive-sha256"), "0".repeat(64)).unwrap();
+        let _ = repair_missing_sidecars(
+            root,
+            CURRENT_LAUNCHER,
+            "https://github.com/yatharth-kakkad/prime-agent",
+        );
+        assert!(read_installation(root, CURRENT_LAUNCHER).is_err());
+
+        // Truly damaged release (missing README.md) is NEVER repaired.
+        let sha2 = "f".repeat(64);
+        let dir2 = tempfile::tempdir().unwrap();
+        fixture(dir2.path(), CURRENT_LAUNCHER, "0.10.8-polaris.2", &sha2);
+        let rdir2 = dir2
+            .path()
+            .join("releases")
+            .join(format!("0.10.8-polaris.2-linux-x64-{sha2}"));
+        std::fs::remove_file(rdir2.join("README.md")).unwrap();
+        std::fs::remove_file(rdir2.join(".install-source")).unwrap();
+        assert!(repair_missing_sidecars(
+            dir2.path(),
+            CURRENT_LAUNCHER,
+            "https://github.com/yatharth-kakkad/prime-agent"
+        )
+        .is_err());
     }
 
     #[test]
