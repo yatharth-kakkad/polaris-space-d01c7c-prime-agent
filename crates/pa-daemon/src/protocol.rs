@@ -182,6 +182,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "experiment_board_get",
     "experiment_board_update",
     "experiment_board_clear",
+    "activate_skill_trigger",
+    "deactivate_skill_trigger",
+    "list_skill_triggers",
 ];
 
 /// Parsed client command envelope.
@@ -760,6 +763,15 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ExperimentBoardClear {
             active_session_id, ..
         }
+        | DaemonCommand::ActivateSkillTrigger {
+            active_session_id, ..
+        }
+        | DaemonCommand::DeactivateSkillTrigger {
+            active_session_id, ..
+        }
+        | DaemonCommand::ListSkillTriggers {
+            active_session_id, ..
+        }
         | DaemonCommand::GetRlmChildren {
             active_session_id, ..
         }
@@ -1066,6 +1078,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::ExperimentBoardGet { .. } => "experiment_board_get",
         DaemonCommand::ExperimentBoardUpdate { .. } => "experiment_board_update",
         DaemonCommand::ExperimentBoardClear { .. } => "experiment_board_clear",
+        DaemonCommand::ActivateSkillTrigger { .. } => "activate_skill_trigger",
+        DaemonCommand::DeactivateSkillTrigger { .. } => "deactivate_skill_trigger",
+        DaemonCommand::ListSkillTriggers { .. } => "list_skill_triggers",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
         DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",

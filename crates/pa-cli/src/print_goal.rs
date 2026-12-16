@@ -835,6 +835,7 @@ mod tests {
                     additional_skill_paths: Vec::new(),
                     additional_prompt_paths: Vec::new(),
                     extra_builtin_skill_overrides: Vec::new(),
+                    initial_skill_triggers: Vec::new(),
                     rlm_subagent_host: None,
                     usage_store: None,
 
@@ -1449,6 +1450,7 @@ mod tests {
                     additional_skill_paths: Vec::new(),
                     additional_prompt_paths: Vec::new(),
                     extra_builtin_skill_overrides: Vec::new(),
+                    initial_skill_triggers: Vec::new(),
                     rlm_subagent_host: None,
                     usage_store: None,
 

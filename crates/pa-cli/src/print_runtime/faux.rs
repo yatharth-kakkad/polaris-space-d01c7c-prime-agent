@@ -172,6 +172,7 @@ pub(crate) async fn build_faux_engine_with(
             additional_skill_paths: vec![],
             additional_prompt_paths: vec![],
             extra_builtin_skill_overrides: vec![],
+            initial_skill_triggers: vec![],
             rlm_subagent_host,
             usage_store: None,
 

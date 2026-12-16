@@ -4,7 +4,87 @@
 
 use std::fmt::Write as _;
 
+use pa_types::skill_triggers::SkillTriggerSpec;
+
 use super::{KernelPythonSkill, KernelSkillMetadata};
+
+/// Shared Python helper definitions for loading and wrapping callable skill modules
+/// directly from `<packagePath>/src/<importName>/__init__.py` without mutating `sys.path`.
+const PYTHON_SKILL_LOADER_HELPERS_CODE: &str = r#"
+import importlib as _prime_agent_importlib
+import importlib.util as _prime_agent_importlib_util
+import inspect as _prime_agent_inspect
+import os as _prime_agent_os
+import sys as _prime_agent_sys
+import types as _prime_agent_types
+
+if "_PrimeAgentCallableSkillModule" not in globals():
+    class _PrimeAgentCallableSkillModule(_prime_agent_types.ModuleType):
+        async def __call__(self, *args, **kwargs):
+            result = self.run(*args, **kwargs)
+            if _prime_agent_inspect.isawaitable(result):
+                return await result
+            return result
+
+if "_prime_agent_wrap_skill_module" not in globals():
+    def _prime_agent_wrap_skill_module(module):
+        run = getattr(module, "run", None)
+        if not callable(run):
+            return module
+        if isinstance(module, _PrimeAgentCallableSkillModule):
+            return module
+        wrapped = _PrimeAgentCallableSkillModule(module.__name__)
+        wrapped.__dict__.update(module.__dict__)
+        try:
+            wrapped.__signature__ = _prime_agent_inspect.signature(run)
+        except Exception:
+            pass
+        doc = getattr(run, "__doc__", None)
+        if doc:
+            wrapped.__doc__ = doc
+        _prime_agent_sys.modules[module.__name__] = wrapped
+        return wrapped
+
+def _prime_agent_import_skill_module(name, package_path, *, allow_fallback=True):
+    selected_init = _prime_agent_os.path.join(package_path, "src", name, "__init__.py")
+    if not _prime_agent_os.path.isfile(selected_init):
+        if not allow_fallback:
+            raise ImportError(f"skill trigger source not found: {selected_init}")
+        return _prime_agent_importlib.import_module(name)
+    selected_real = _prime_agent_os.path.realpath(selected_init)
+    if allow_fallback:
+        try:
+            existing_spec = _prime_agent_importlib_util.find_spec(name)
+        except Exception:
+            existing_spec = None
+        if (
+            existing_spec is not None
+            and existing_spec.origin
+            and _prime_agent_os.path.realpath(existing_spec.origin) == selected_real
+        ):
+            return _prime_agent_importlib.import_module(name)
+    prefix = name + "."
+    for loaded_name in list(_prime_agent_sys.modules):
+        if loaded_name == name or loaded_name.startswith(prefix):
+            _prime_agent_sys.modules.pop(loaded_name, None)
+    spec = _prime_agent_importlib_util.spec_from_file_location(
+        name,
+        selected_init,
+        submodule_search_locations=[_prime_agent_os.path.dirname(selected_init)],
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load selected skill source {selected_init}")
+    module = _prime_agent_importlib_util.module_from_spec(spec)
+    _prime_agent_sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        for loaded_name in list(_prime_agent_sys.modules):
+            if loaded_name == name or loaded_name.startswith(prefix):
+                _prime_agent_sys.modules.pop(loaded_name, None)
+        raise
+    return module
+"#;
 
 /// Line the runtime bootstrap prints when one or more pre-imported Python skills failed to import.
 /// The host scans the bootstrap cell's stdout for this marker.
@@ -135,22 +215,12 @@ pub(crate) fn build_rlm_bootstrap_code_with_skills(
         return base_code;
     }
     let imports_json = serde_json::to_string(&imports).unwrap_or_else(|_| "[]".to_string());
+    let loader_helpers = PYTHON_SKILL_LOADER_HELPERS_CODE.trim();
     format!(
         r#"
 {base_code}
 
-import importlib as _prime_agent_importlib
-import importlib.util as _prime_agent_importlib_util
-import inspect as _prime_agent_inspect
-import sys as _prime_agent_sys
-import types as _prime_agent_types
-
-class _PrimeAgentCallableSkillModule(_prime_agent_types.ModuleType):
-    async def __call__(self, *args, **kwargs):
-        result = self.run(*args, **kwargs)
-        if _prime_agent_inspect.isawaitable(result):
-            return await result
-        return result
+{loader_helpers}
 
 class _PrimeAgentUnavailableSkill:
     def __init__(self, name, error):
@@ -176,61 +246,6 @@ class _PrimeAgentUnavailableSkill:
     def __repr__(self):
         return f"<unavailable Python skill {{self.__name__!r}}: {{self._prime_agent_import_error}}>"
 
-def _prime_agent_wrap_skill_module(module):
-    run = getattr(module, "run", None)
-    if not callable(run):
-        return module
-    if isinstance(module, _PrimeAgentCallableSkillModule):
-        return module
-    wrapped = _PrimeAgentCallableSkillModule(module.__name__)
-    wrapped.__dict__.update(module.__dict__)
-    try:
-        wrapped.__signature__ = _prime_agent_inspect.signature(run)
-    except Exception:
-        pass
-    doc = getattr(run, "__doc__", None)
-    if doc:
-        wrapped.__doc__ = doc
-    _prime_agent_sys.modules[module.__name__] = wrapped
-    return wrapped
-
-def _prime_agent_import_skill_module(name, package_path):
-    selected_init = _prime_agent_os.path.join(package_path, "src", name, "__init__.py")
-    if not _prime_agent_os.path.isfile(selected_init):
-        return _prime_agent_importlib.import_module(name)
-    selected_real = _prime_agent_os.path.realpath(selected_init)
-    try:
-        existing_spec = _prime_agent_importlib_util.find_spec(name)
-    except Exception:
-        existing_spec = None
-    if (
-        existing_spec is not None
-        and existing_spec.origin
-        and _prime_agent_os.path.realpath(existing_spec.origin) == selected_real
-    ):
-        return _prime_agent_importlib.import_module(name)
-    prefix = name + "."
-    for loaded_name in list(_prime_agent_sys.modules):
-        if loaded_name == name or loaded_name.startswith(prefix):
-            _prime_agent_sys.modules.pop(loaded_name, None)
-    spec = _prime_agent_importlib_util.spec_from_file_location(
-        name,
-        selected_init,
-        submodule_search_locations=[_prime_agent_os.path.dirname(selected_init)],
-    )
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load selected skill source {{selected_init}}")
-    module = _prime_agent_importlib_util.module_from_spec(spec)
-    _prime_agent_sys.modules[name] = module
-    try:
-        spec.loader.exec_module(module)
-    except Exception:
-        for loaded_name in list(_prime_agent_sys.modules):
-            if loaded_name == name or loaded_name.startswith(prefix):
-                _prime_agent_sys.modules.pop(loaded_name, None)
-        raise
-    return module
-
 _PRIME_AGENT_SKILL_IMPORT_ERRORS = {{}}
 
 for _prime_agent_skill_name, _prime_agent_skill_path in {imports_json}:
@@ -255,6 +270,68 @@ if _PRIME_AGENT_SKILL_IMPORT_ERRORS:
         "{PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER}"
         + _prime_agent_json.dumps(_PRIME_AGENT_SKILL_IMPORT_ERRORS)
     )
+"#
+    )
+    .trim()
+    .to_string()
+}
+
+/// Build the Python cell code that injects one or more skill triggers directly from
+/// `<packagePath>/src/<importName>/__init__.py` via `importlib.util.spec_from_file_location`
+/// and `_prime_agent_wrap_skill_module`, without mutating `sys.path`, `kernel-venv`, or
+/// `rlm.skills`.
+#[must_use]
+pub fn build_skill_trigger_inject_code(triggers: &[SkillTriggerSpec]) -> String {
+    if triggers.is_empty() {
+        return String::new();
+    }
+    let pairs: Vec<(&str, &str)> = triggers
+        .iter()
+        .map(|trigger| (trigger.import_name.as_str(), trigger.package_path.as_str()))
+        .collect();
+    let pairs_json = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string());
+    let loader_helpers = PYTHON_SKILL_LOADER_HELPERS_CODE.trim();
+    format!(
+        r"
+{loader_helpers}
+
+for _prime_agent_trigger_name, _prime_agent_trigger_path in {pairs_json}:
+    try:
+        globals()[_prime_agent_trigger_name] = _prime_agent_wrap_skill_module(
+            _prime_agent_import_skill_module(
+                _prime_agent_trigger_name,
+                _prime_agent_trigger_path,
+                allow_fallback=False,
+            )
+        )
+    except Exception:
+        globals().pop(_prime_agent_trigger_name, None)
+        raise
+"
+    )
+    .trim()
+    .to_string()
+}
+
+/// Build the Python cell code that unloads a skill trigger by removing `import_name`
+/// and any `import_name.*` submodules from `sys.modules` and popping `import_name`
+/// from `globals()`.
+#[must_use]
+pub fn build_skill_trigger_unload_code(import_name: &str) -> String {
+    let name_literal = serde_json::to_string(import_name).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"
+import sys as _prime_agent_sys
+
+_prime_agent_unload_name = {name_literal}
+_prime_agent_unload_prefix = _prime_agent_unload_name + "."
+for _prime_agent_loaded_name in list(_prime_agent_sys.modules):
+    if (
+        _prime_agent_loaded_name == _prime_agent_unload_name
+        or _prime_agent_loaded_name.startswith(_prime_agent_unload_prefix)
+    ):
+        _prime_agent_sys.modules.pop(_prime_agent_loaded_name, None)
+globals().pop(_prime_agent_unload_name, None)
 "#
     )
     .trim()
@@ -556,5 +633,91 @@ stderr: {}",
         // A report whose every value drops stays silent.
         let stdout = format!("{PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER}{{\"empty_skill\":\"\"}}");
         assert_eq!(parse_unavailable_python_skills(&stdout), None);
+    }
+
+    #[test]
+    fn skill_trigger_inject_and_unload_run_outside_sys_path_and_never_touch_rlm_skills() {
+        let Some(python) = ["python3", "python"].into_iter().find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|out| out.status.success())
+        }) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("staged-offload");
+        let mod_dir = pkg_dir.join("src").join("offload");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(
+            mod_dir.join("helper.py"),
+            "def label(x):\n    return f'offloaded:{x}'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("__init__.py"),
+            "from offload.helper import label\n\nasync def run(x):\n    \"\"\"Run offload.\"\"\"\n    return label(x)\n",
+        )
+        .unwrap();
+
+        let spec = SkillTriggerSpec {
+            trigger_id: "offload".to_string(),
+            import_name: "offload".to_string(),
+            package_path: pkg_dir.to_string_lossy().into_owned(),
+            mode: pa_types::skill_triggers::SkillTriggerMode::Session,
+            inherit_children: true,
+        };
+        let inject = build_skill_trigger_inject_code(std::slice::from_ref(&spec));
+        let unload = build_skill_trigger_unload_code("offload");
+
+        assert!(inject.contains("spec_from_file_location"));
+        assert!(inject.contains("_prime_agent_wrap_skill_module"));
+        assert!(!inject.contains("rlm.skills"));
+
+        let driver = format!(
+            r#"
+import asyncio, sys, types
+sys_path_before = list(sys.path)
+registered_skills = []
+class _FakeSkills:
+    def _register(self, items):
+        registered_skills.extend(items)
+    def list(self):
+        return list(registered_skills)
+rlm = types.SimpleNamespace(skills=_FakeSkills())
+
+{inject}
+
+assert list(sys.path) == sys_path_before, f"sys.path mutated: {{sys.path}}"
+assert rlm.skills.list() == [], f"rlm.skills polluted: {{rlm.skills.list()}}"
+assert "offload" in globals()
+assert "offload" in sys.modules
+assert "offload.helper" in sys.modules
+assert asyncio.run(offload("job-1")) == "offloaded:job-1"
+assert offload.__doc__ == "Run offload."
+
+{unload}
+
+assert "offload" not in globals()
+assert "offload" not in sys.modules
+assert "offload.helper" not in sys.modules
+print("OK")
+"#
+        );
+
+        let output = std::process::Command::new(python)
+            .arg("-I")
+            .arg("-c")
+            .arg(&driver)
+            .output()
+            .expect("run python");
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
     }
 }

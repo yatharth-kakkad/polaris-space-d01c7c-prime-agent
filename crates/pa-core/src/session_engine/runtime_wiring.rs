@@ -334,6 +334,7 @@ pub fn kernel_provisioner(
     handlers: HostRequestHandlers,
     python_skills: Vec<KernelPythonSkill>,
     skill_catalog: Vec<KernelSkillMetadata>,
+    initial_skill_triggers: Vec<pa_types::skill_triggers::SkillTriggerSpec>,
     cwd: std::path::PathBuf,
     agent_dir: &std::path::Path,
     shell_path: Option<std::path::PathBuf>,
@@ -406,6 +407,7 @@ pub fn kernel_provisioner(
             host_handlers: handlers,
             python_skills,
             skill_catalog,
+            initial_skill_triggers,
             // Only persistent sessions (which have an artifact dir) get
             // a revivable snapshot (TS `snapshotDir`).
             snapshot_dir: session_artifact_dir,

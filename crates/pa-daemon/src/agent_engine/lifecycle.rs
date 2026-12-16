@@ -904,6 +904,114 @@ impl AgentSessionEngine {
             .await
     }
 
+    /// Sync the session's inheritable `session`-mode skill triggers into the child
+    /// session registry and persisted create resources so future child spawns and
+    /// session rebuilds stay aligned.
+    pub(crate) fn sync_skill_triggers(
+        &self,
+        triggers: &[pa_types::skill_triggers::SkillTriggerSpec],
+    ) {
+        let session_triggers: Vec<_> = triggers
+            .iter()
+            .cloned()
+            .map(pa_types::skill_triggers::SkillTriggerSpec::normalized)
+            .filter(|trigger| trigger.mode == pa_types::skill_triggers::SkillTriggerMode::Session)
+            .collect();
+        if let Some(children) = &self.children {
+            children.set_inheritable_skill_triggers(session_triggers.clone());
+        }
+        self.create_resources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skill_triggers = session_triggers;
+    }
+
+    /// Validate, boot the kernel if needed, and inject a skill trigger into this
+    /// session's Python REPL.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation fails, the core session cannot be built,
+    /// kernel startup fails, or the Python import fails.
+    pub async fn activate_skill_trigger(
+        &self,
+        spec: pa_types::skill_triggers::SkillTriggerSpec,
+    ) -> anyhow::Result<pa_types::skill_triggers::SkillTriggerSpec> {
+        let spec = spec.normalized();
+        spec.validate().map_err(|error| anyhow::anyhow!(error))?;
+
+        let provisioner = if let Some(provisioner) = self
+            .built_handles()
+            .and_then(|handles| handles.kernel_provisioner.upgrade())
+        {
+            provisioner
+        } else {
+            let model = self.resolve_model()?;
+            self.ensure_core_session_async(&model).await?;
+            self.built_handles()
+                .and_then(|handles| handles.kernel_provisioner.upgrade())
+                .ok_or_else(|| anyhow::anyhow!("Kernel provisioner is unavailable"))?
+        };
+
+        let activated = provisioner.activate_skill_trigger(spec).await?;
+        let current = provisioner.list_skill_triggers();
+        self.sync_skill_triggers(&current);
+        Ok(activated)
+    }
+
+    /// Deactivate a skill trigger from this session without cold-booting a stopped kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `trigger_id` is invalid or unloading from a running kernel fails.
+    pub async fn deactivate_skill_trigger(&self, trigger_id: &str) -> anyhow::Result<bool> {
+        pa_types::skill_triggers::validate_trigger_id(trigger_id)
+            .map_err(|error| anyhow::anyhow!(error))?;
+
+        if let Some(provisioner) = self
+            .built_handles()
+            .and_then(|handles| handles.kernel_provisioner.upgrade())
+        {
+            let removed = provisioner.deactivate_skill_trigger(trigger_id).await?;
+            let current = provisioner.list_skill_triggers();
+            self.sync_skill_triggers(&current);
+            return Ok(removed);
+        }
+
+        // Core session not built yet: remove from initial create resources without booting.
+        let mut resources = self
+            .create_resources
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = resources.skill_triggers.len();
+        resources
+            .skill_triggers
+            .retain(|trigger| trigger.trigger_id != trigger_id);
+        let removed = resources.skill_triggers.len() != before;
+        let remaining = resources.skill_triggers.clone();
+        drop(resources);
+        if let Some(children) = &self.children {
+            children.set_inheritable_skill_triggers(remaining);
+        }
+        Ok(removed)
+    }
+
+    /// List active skill triggers on this session without booting a stopped kernel.
+    #[must_use]
+    pub fn list_skill_triggers(&self) -> Vec<pa_types::skill_triggers::SkillTriggerSpec> {
+        if let Some(provisioner) = self
+            .built_handles()
+            .and_then(|handles| handles.kernel_provisioner.upgrade())
+        {
+            return provisioner.list_skill_triggers();
+        }
+        self.create_resources
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skill_triggers
+            .clone()
+    }
+
     /// Build the core session once (same once-only rule as `session_agent`),
     /// through the same guarded funnel.
     pub(crate) fn ensure_core_session(&self, model: &Model) -> anyhow::Result<()> {
@@ -1365,6 +1473,7 @@ impl AgentSessionEngine {
             additional_skill_paths: create_resources.skills,
             additional_prompt_paths: create_resources.prompt_templates,
             extra_builtin_skill_overrides: vec![],
+            initial_skill_triggers: create_resources.skill_triggers,
             rlm_subagent_host: self.children.clone().map(|children| {
                 children as Arc<dyn pa_core::session_engine::rlm_host::RlmSubagentHost>
             }),

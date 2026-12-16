@@ -59,6 +59,7 @@ async fn scripted_engine(
         additional_skill_paths: vec![],
         additional_prompt_paths: vec![],
         extra_builtin_skill_overrides: vec![],
+        initial_skill_triggers: vec![],
         rlm_subagent_host: None,
         usage_store: None,
 

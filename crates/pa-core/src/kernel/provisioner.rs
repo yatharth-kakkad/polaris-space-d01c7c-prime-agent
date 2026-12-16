@@ -10,8 +10,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::anyhow;
 use tokio::sync::{mpsc, oneshot};
 
+use pa_types::skill_triggers::{validate_trigger_id, SkillTriggerMode, SkillTriggerSpec};
+
 use crate::kernel::bootstrap::{
-    build_rlm_bootstrap_code_with_skills, parse_unavailable_python_skills,
+    build_rlm_bootstrap_code_with_skills, build_skill_trigger_inject_code,
+    build_skill_trigger_unload_code, parse_unavailable_python_skills,
     KernelBootstrapProgressHandler, KernelPythonSkill, KernelSkillMetadata,
     UnavailablePythonSkills,
 };
@@ -138,6 +141,9 @@ pub struct IpythonKernelProvisionerOptions {
     pub host_handlers: HostRequestHandlers,
     pub python_skills: Vec<KernelPythonSkill>,
     pub skill_catalog: Vec<KernelSkillMetadata>,
+    /// Initial `session`-mode skill triggers to inject at kernel boot
+    /// (for example, triggers inherited from a parent session).
+    pub initial_skill_triggers: Vec<SkillTriggerSpec>,
     /// Artifact directory of a persistent session; the revivable snapshot and
     /// the stderr log live there. `None` for ephemeral sessions.
     pub snapshot_dir: Option<PathBuf>,
@@ -199,6 +205,67 @@ struct ProvisionerInner {
     /// note. Set when the owner reboots over a defunct manager; taken by the
     /// tool layer.
     restart_note_pending: std::sync::atomic::AtomicBool,
+    /// Active skill triggers for this session's kernel. `Session`-mode triggers persist
+    /// across kernel restarts; `OneShot` triggers clear when the kernel stops or restarts.
+    skill_triggers: Mutex<Vec<SkillTriggerSpec>>,
+    /// Serializes activate/deactivate mutations so concurrent RPCs cannot interleave.
+    skill_trigger_ops: tokio::sync::Mutex<()>,
+}
+
+fn seed_initial_skill_triggers(initial: &[SkillTriggerSpec]) -> Vec<SkillTriggerSpec> {
+    let mut seeded: Vec<SkillTriggerSpec> = Vec::new();
+    for raw in initial {
+        let spec = raw.clone().normalized();
+        if spec.mode != SkillTriggerMode::Session {
+            continue;
+        }
+        if let Some(slot) = seeded
+            .iter_mut()
+            .find(|existing| existing.trigger_id == spec.trigger_id)
+        {
+            *slot = spec;
+        } else {
+            seeded.push(spec);
+        }
+    }
+    seeded
+}
+
+fn upsert_skill_trigger(triggers: &mut Vec<SkillTriggerSpec>, spec: SkillTriggerSpec) {
+    if let Some(slot) = triggers
+        .iter_mut()
+        .find(|existing| existing.trigger_id == spec.trigger_id)
+    {
+        *slot = spec;
+    } else {
+        triggers.push(spec);
+    }
+}
+
+fn format_execute_failure(result: &crate::kernel::shared::ExecuteResult) -> String {
+    let details = [result.stderr.clone()]
+        .into_iter()
+        .chain(result.error.iter().map(|err| {
+            if err.traceback.is_empty() {
+                format!("{}: {}", err.ename, err.evalue)
+            } else {
+                err.traceback.join(
+                    "
+",
+                )
+            }
+        }))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    if details.is_empty() {
+        format!("kernel execution ended with status {:?}", result.status)
+    } else {
+        details
+    }
 }
 
 impl IpythonKernelProvisioner {
@@ -206,6 +273,7 @@ impl IpythonKernelProvisioner {
         let (commands, inbox) = mpsc::unbounded_channel();
         let pending_detached_completions =
             Arc::new(crate::kernel::shared::PendingDetachedCompletions::default());
+        let initial_triggers = seed_initial_skill_triggers(&options.initial_skill_triggers);
         Self {
             inner: Arc::new(ProvisionerInner {
                 cwd: cwd.into(),
@@ -217,8 +285,163 @@ impl IpythonKernelProvisioner {
                 notices: Mutex::new(()),
                 pending_detached_completions,
                 restart_note_pending: std::sync::atomic::AtomicBool::new(false),
+                skill_triggers: Mutex::new(initial_triggers),
+                skill_trigger_ops: tokio::sync::Mutex::new(()),
             }),
         }
+    }
+
+    /// Snapshot of all currently active skill triggers on this provisioner.
+    #[must_use]
+    pub fn list_skill_triggers(&self) -> Vec<SkillTriggerSpec> {
+        owner::lock(&self.inner.skill_triggers).clone()
+    }
+
+    /// Snapshot of active `session`-mode triggers marked `inheritChildren: true`.
+    #[must_use]
+    pub fn inheritable_skill_triggers(&self) -> Vec<SkillTriggerSpec> {
+        owner::lock(&self.inner.skill_triggers)
+            .iter()
+            .filter(|trigger| trigger.is_inheritable())
+            .cloned()
+            .collect()
+    }
+
+    /// Clear `one_shot` triggers (called whenever the kernel stops or restarts).
+    fn clear_one_shot_skill_triggers(&self) {
+        owner::lock(&self.inner.skill_triggers)
+            .retain(|trigger| trigger.mode == SkillTriggerMode::Session);
+    }
+
+    /// Validate, inject, and record a skill trigger into this session's kernel.
+    /// Cold-boots the kernel if needed. If the import cell fails, removes the trigger
+    /// from the active list and returns an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation fails, kernel startup fails, or the Python
+    /// import cell fails.
+    pub async fn activate_skill_trigger(
+        &self,
+        spec: SkillTriggerSpec,
+    ) -> anyhow::Result<SkillTriggerSpec> {
+        let spec = spec.normalized();
+        spec.validate().map_err(|error| anyhow!(error))?;
+
+        let _op_guard = self.inner.skill_trigger_ops.lock().await;
+        let manager = self.ensure(None, None).await?;
+
+        let previous_import_name = {
+            let mut triggers = owner::lock(&self.inner.skill_triggers);
+            let prev = triggers
+                .iter()
+                .find(|existing| existing.trigger_id == spec.trigger_id)
+                .map(|existing| existing.import_name.clone());
+            upsert_skill_trigger(&mut triggers, spec.clone());
+            prev
+        };
+
+        let inject_code = build_skill_trigger_inject_code(std::slice::from_ref(&spec));
+        let exec = manager
+            .execute_bounded(
+                &inject_code,
+                ExecuteOptions {
+                    runtime_bootstrap: true,
+                    ..Default::default()
+                },
+                Some(BOOTSTRAP_EXECUTION_TIMEOUT_MS),
+            )
+            .await;
+
+        let failed = match exec {
+            Ok(result) if result.status == ExecuteStatus::Ok => None,
+            Ok(result) => Some(format_execute_failure(&result)),
+            Err(error) => Some(format!("{error:#}")),
+        };
+
+        if let Some(details) = failed {
+            owner::lock(&self.inner.skill_triggers)
+                .retain(|existing| existing.trigger_id != spec.trigger_id);
+            return Err(anyhow!(
+                "Failed to activate skill trigger '{}': {details}",
+                spec.trigger_id
+            ));
+        }
+
+        if let Some(old_import) = previous_import_name.filter(|old| old != &spec.import_name) {
+            let still_used = owner::lock(&self.inner.skill_triggers)
+                .iter()
+                .any(|existing| existing.import_name == old_import);
+            if !still_used {
+                let unload_code = build_skill_trigger_unload_code(&old_import);
+                let _ = manager
+                    .execute_bounded(
+                        &unload_code,
+                        ExecuteOptions {
+                            runtime_bootstrap: true,
+                            ..Default::default()
+                        },
+                        Some(BOOTSTRAP_EXECUTION_TIMEOUT_MS),
+                    )
+                    .await;
+            }
+        }
+
+        Ok(spec)
+    }
+
+    /// Remove `trigger_id` from the session's active triggers. If the kernel is already
+    /// running, unloads its `importName` from `sys.modules` and `globals()` without
+    /// cold-booting a stopped kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `trigger_id` is invalid or unloading from a live kernel fails.
+    pub async fn deactivate_skill_trigger(&self, trigger_id: &str) -> anyhow::Result<bool> {
+        validate_trigger_id(trigger_id).map_err(|error| anyhow!(error))?;
+
+        let _op_guard = self.inner.skill_trigger_ops.lock().await;
+        let (removed, still_used) = {
+            let mut triggers = owner::lock(&self.inner.skill_triggers);
+            let Some(pos) = triggers
+                .iter()
+                .position(|existing| existing.trigger_id == trigger_id)
+            else {
+                return Ok(false);
+            };
+            let removed = triggers.remove(pos);
+            let still_used = triggers
+                .iter()
+                .any(|existing| existing.import_name == removed.import_name);
+            (removed, still_used)
+        };
+
+        if !still_used {
+            if let Some(manager) = self.manager().filter(ReplKernelManager::is_running) {
+                let unload_code = build_skill_trigger_unload_code(&removed.import_name);
+                if let Ok(result) = manager
+                    .execute_bounded(
+                        &unload_code,
+                        ExecuteOptions {
+                            runtime_bootstrap: true,
+                            ..Default::default()
+                        },
+                        Some(BOOTSTRAP_EXECUTION_TIMEOUT_MS),
+                    )
+                    .await
+                {
+                    if result.status != ExecuteStatus::Ok {
+                        return Err(anyhow!(
+                            "Failed to unload skill trigger '{}': {}",
+                            removed.trigger_id,
+                            format_execute_failure(&result)
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(true)
     }
 
     fn send(&self, command: owner::Command) {
@@ -407,6 +630,7 @@ impl IpythonKernelProvisioner {
     /// Best-effort by construction: a failed shutdown leaves no manager
     /// and the next `ensure()` boots fresh.
     pub async fn stop_kernel(&self, options: Option<KernelShutdownOptions>) {
+        self.clear_one_shot_skill_triggers();
         let (done, stopped) = oneshot::channel();
         self.send(owner::Command::Stop {
             snapshot: options.is_none_or(|o| o.snapshot),
@@ -419,6 +643,7 @@ impl IpythonKernelProvisioner {
     /// `kill()` invalidated), then shuts the kernel down with this dispose's
     /// snapshot policy. Every later `ensure()` fails.
     pub async fn dispose(&self, options: Option<KernelShutdownOptions>) {
+        self.clear_one_shot_skill_triggers();
         let (done, disposed) = oneshot::channel();
         self.send(owner::Command::Dispose {
             snapshot: options.is_none_or(|o| o.snapshot),
@@ -432,11 +657,13 @@ impl IpythonKernelProvisioner {
     /// kernel when it settles, and the next `ensure()` boots fresh. Returns before
     /// the owner ran the kill; every later command sees it.
     pub fn kill(&self) {
+        self.clear_one_shot_skill_triggers();
         self.send(owner::Command::Kill { done: None });
     }
 
     /// Like [`Self::kill`], resolving once the owner has run it.
     pub async fn kill_and_wait(&self) {
+        self.clear_one_shot_skill_triggers();
         let (done, killed) = oneshot::channel();
         self.send(owner::Command::Kill { done: Some(done) });
         let _ = killed.await;
@@ -742,6 +969,56 @@ async fn start_kernel_impl(
             return Err(anyhow!("Kernel provisioner disposed during startup"));
         }
         Ok(bootstrap) if bootstrap.status == ExecuteStatus::Ok => {
+            // Re-inject persisted `session`-mode skill triggers after bootstrap
+            // (never `one_shot`, and never mutating `rlm.skills` or `kernel-venv`).
+            let session_triggers: Vec<SkillTriggerSpec> = {
+                let mut triggers = owner::lock(&inner.skill_triggers);
+                triggers.retain(|trigger| trigger.mode == SkillTriggerMode::Session);
+                triggers.clone()
+            };
+            for trigger in &session_triggers {
+                let trigger_code = build_skill_trigger_inject_code(std::slice::from_ref(trigger));
+                match manager
+                    .execute_bounded(
+                        &trigger_code,
+                        ExecuteOptions {
+                            signal: Some(dispose_signal.clone()),
+                            runtime_bootstrap: true,
+                            ..Default::default()
+                        },
+                        Some(BOOTSTRAP_EXECUTION_TIMEOUT_MS),
+                    )
+                    .await
+                {
+                    Ok(_) if dispose_signal.is_aborted() => {
+                        let (snapshot_policy, _teardown_gate) = boot.teardown_policy().await;
+                        let _ = manager
+                            .shutdown(KernelShutdownOptions {
+                                snapshot: snapshot_policy,
+                                drain_host_requests: true,
+                            })
+                            .await;
+                        return Err(anyhow!("Kernel provisioner disposed during startup"));
+                    }
+                    Ok(result) if result.status == ExecuteStatus::Ok => {}
+                    Ok(result) => {
+                        tracing::warn!(
+                            trigger_id = %trigger.trigger_id,
+                            import_name = %trigger.import_name,
+                            error = %format_execute_failure(&result),
+                            "failed to re-inject session skill trigger during kernel bootstrap"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            trigger_id = %trigger.trigger_id,
+                            import_name = %trigger.import_name,
+                            error = %format!("{error:#}"),
+                            "error re-injecting session skill trigger during kernel bootstrap"
+                        );
+                    }
+                }
+            }
             if snapshot_existed {
                 // The just-restored namespace is fresh: the debounced
                 // auto-snapshot would rewrite identical content.
@@ -1355,5 +1632,103 @@ for line in sys.stdin:
             1,
             "the fatal classification must not auto-retry the boot"
         );
+    }
+
+    #[tokio::test]
+    async fn skill_trigger_state_tracks_session_vs_one_shot_and_inheritance() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_pkg = |name: &str| {
+            let pkg = dir.path().join(format!("pkg-{name}"));
+            let src = pkg.join("src").join(name);
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("__init__.py"), "def run(): return True\n").unwrap();
+            pkg.to_string_lossy().into_owned()
+        };
+
+        let session_inherit = SkillTriggerSpec {
+            trigger_id: "offload".to_string(),
+            import_name: "offload".to_string(),
+            package_path: make_pkg("offload"),
+            mode: SkillTriggerMode::Session,
+            inherit_children: true,
+        };
+        let session_local = SkillTriggerSpec {
+            trigger_id: "local_only".to_string(),
+            import_name: "local_only".to_string(),
+            package_path: make_pkg("local_only"),
+            mode: SkillTriggerMode::Session,
+            inherit_children: false,
+        };
+        let one_shot_initial = SkillTriggerSpec {
+            trigger_id: "ignored_oneshot".to_string(),
+            import_name: "ignored_oneshot".to_string(),
+            package_path: make_pkg("ignored_oneshot"),
+            mode: SkillTriggerMode::OneShot,
+            inherit_children: true,
+        };
+
+        let provisioner = IpythonKernelProvisioner::new(
+            dir.path(),
+            IpythonKernelProvisionerOptions {
+                initial_skill_triggers: vec![
+                    session_inherit.clone(),
+                    session_local.clone(),
+                    one_shot_initial,
+                ],
+                ..Default::default()
+            },
+        );
+
+        // Initial seeding keeps only Session-mode triggers; kernel is not cold-booted.
+        assert!(!provisioner.has_running_kernel());
+        assert_eq!(
+            provisioner.list_skill_triggers(),
+            vec![session_inherit.clone(), session_local.clone()]
+        );
+        // Inheritance filter includes only Session + inherit_children == true.
+        assert_eq!(
+            provisioner.inheritable_skill_triggers(),
+            vec![session_inherit.clone()]
+        );
+
+        // Simulate an active one_shot trigger on a running session and verify stop_kernel
+        // drops one_shot while preserving session triggers.
+        let one_shot_active = SkillTriggerSpec {
+            trigger_id: "ephemeral".to_string(),
+            import_name: "ephemeral".to_string(),
+            package_path: make_pkg("ephemeral"),
+            mode: SkillTriggerMode::OneShot,
+            inherit_children: true,
+        }
+        .normalized();
+        assert!(!one_shot_active.inherit_children);
+        upsert_skill_trigger(
+            &mut owner::lock(&provisioner.inner.skill_triggers),
+            one_shot_active.clone(),
+        );
+        assert_eq!(provisioner.list_skill_triggers().len(), 3);
+        assert_eq!(
+            provisioner.inheritable_skill_triggers(),
+            vec![session_inherit.clone()]
+        );
+
+        provisioner.stop_kernel(None).await;
+        assert_eq!(
+            provisioner.list_skill_triggers(),
+            vec![session_inherit.clone(), session_local.clone()]
+        );
+
+        // Deactivating on a stopped kernel removes the trigger without booting a kernel.
+        assert!(provisioner
+            .deactivate_skill_trigger("offload")
+            .await
+            .unwrap());
+        assert!(!provisioner.has_running_kernel());
+        assert!(!provisioner
+            .deactivate_skill_trigger("offload")
+            .await
+            .unwrap());
+        assert_eq!(provisioner.list_skill_triggers(), vec![session_local]);
+        assert_eq!(provisioner.inheritable_skill_triggers(), Vec::new());
     }
 }

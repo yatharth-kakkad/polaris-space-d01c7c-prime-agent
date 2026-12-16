@@ -201,6 +201,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         additional_skill_paths: Vec::new(),
         additional_prompt_paths: Vec::new(),
         extra_builtin_skill_overrides: Vec::new(),
+        initial_skill_triggers: Vec::new(),
         rlm_subagent_host: None,
         usage_store: None,
 

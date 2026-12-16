@@ -47,6 +47,9 @@ pub struct SessionEngineConfig {
     pub additional_skill_paths: Vec<String>,
     pub additional_prompt_paths: Vec<String>,
     pub extra_builtin_skill_overrides: Vec<String>,
+    /// Initial `session`-mode skill triggers seeded into the session's kernel
+    /// provisioner (e.g. inherited from a parent session).
+    pub initial_skill_triggers: Vec<pa_types::skill_triggers::SkillTriggerSpec>,
     pub rlm_subagent_host: Option<Arc<dyn super::rlm_host::RlmSubagentHost>>,
     pub usage_store: Option<Arc<dyn super::usage_store::UsageStore>>,
     /// The daemon-owned agent inbox whose `rlm.inbox.read`/`rlm.inbox.count`
@@ -654,6 +657,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         handlers,
         python_skills.clone(),
         skill_catalog,
+        config.initial_skill_triggers.clone(),
         cwd.clone(),
         &config.agent_dir,
         kernel_shell_path,

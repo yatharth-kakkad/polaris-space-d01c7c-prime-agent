@@ -19,6 +19,7 @@ pub mod plan;
 pub mod platform;
 pub mod session;
 pub mod skill_blocks;
+pub mod skill_triggers;
 pub mod slash_commands;
 pub mod themes;
 pub mod usage;

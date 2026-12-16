@@ -367,3 +367,57 @@ async fn a_create_config_board_path_survives_into_the_durable_create_command() {
         "the durable create command must carry the tree's boardPath: {spawn_records:?}"
     );
 }
+
+/// A create config's `skillTriggers` (inherited by spawned RLM children) rides
+/// the durable create command so a respawned child boots with the same triggers.
+#[tokio::test]
+async fn a_create_config_skill_triggers_survives_into_the_durable_create_command() {
+    let (supervisor, dir) = spawn_record_witness("skilltriggers");
+    let pkg = dir.join("staged-offload");
+    let triggers = serde_json::json!([{
+        "triggerId": "offload",
+        "importName": "offload",
+        "packagePath": pkg.to_string_lossy(),
+        "mode": "session",
+        "inheritChildren": true,
+    }]);
+    let create = DaemonCommand::Create {
+        id: None,
+        session_path: None,
+        continue_recent: None,
+        no_session: Some(true),
+        name: Some("triggertree".to_string()),
+        config: Some(serde_json::json!({
+            "skillTriggers": triggers,
+        })),
+        telemetry_disabled: None,
+        runtime_metadata: None,
+        lifecycle: None,
+        env: None,
+        launch_env: None,
+        rest: Map::default(),
+    };
+
+    let _ = crate::descriptor::atomic_write_probe::take_under(&supervisor.descriptor_dir);
+    let outcome = supervisor
+        .launch_worker(&create, None, RosterFamilySeedOwner::Registration)
+        .await;
+    let launch_error = outcome
+        .err()
+        .map(|error| format!("{error:#}"))
+        .expect("no live worker: the fresh launch fails at the probe");
+    let spawn_records =
+        crate::descriptor::atomic_write_probe::take_under(&supervisor.descriptor_dir);
+    assert!(
+        !spawn_records.is_empty(),
+        "the fresh create wrote its spawn record (launch error: {launch_error})"
+    );
+    let carried = spawn_records.iter().any(|(_, _, content)| {
+        let value: serde_json::Value = serde_json::from_str(content).expect("descriptor json");
+        value["createCommand"]["skillTriggers"] == triggers
+    });
+    assert!(
+        carried,
+        "the durable create command must carry skillTriggers: {spawn_records:?}"
+    );
+}

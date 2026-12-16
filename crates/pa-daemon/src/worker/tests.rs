@@ -7,6 +7,7 @@ thread_local! {
 }
 
 mod refinement_row_tests;
+mod skill_trigger_tests;
 
 /// A created worker over the scripted engine.
 async fn created_dispatch_worker() -> std::sync::Arc<Worker> {

@@ -298,6 +298,7 @@ impl Supervisor {
             // respawns the child without its prompt layer.
             "subagentEffort",
             "skills",
+            "skillTriggers",
             "promptTemplates",
             "autonomous",
             "executionMode",

@@ -426,6 +426,18 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         "search_session_content",
         r#"{"type": "search_session_content", "query": "backoff"}"#,
     ),
+    (
+        "activate_skill_trigger",
+        r#"{"type": "activate_skill_trigger", "activeSessionId": "sess", "triggerId": "offload", "importName": "offload", "packagePath": "/tmp/offload", "mode": "session", "inheritChildren": true}"#,
+    ),
+    (
+        "deactivate_skill_trigger",
+        r#"{"type": "deactivate_skill_trigger", "activeSessionId": "sess", "triggerId": "offload"}"#,
+    ),
+    (
+        "list_skill_triggers",
+        r#"{"type": "list_skill_triggers", "activeSessionId": "sess"}"#,
+    ),
 ];
 
 #[test]

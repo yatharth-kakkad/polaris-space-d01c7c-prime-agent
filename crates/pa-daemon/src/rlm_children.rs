@@ -435,6 +435,9 @@ struct SupervisorChildSessionsInner {
     identity: std::sync::Mutex<ParentIdentity>,
     /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
     board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Active `session`-mode skill triggers marked `inheritChildren: true`, forwarded
+    /// into spawned children (`depth > 0`) via `DaemonCommand::Create`.
+    inheritable_skill_triggers: std::sync::Mutex<Vec<pa_types::skill_triggers::SkillTriggerSpec>>,
     /// Optional session-level subagent model override (`provider/id`); used
     /// when `rlm.spawn` omits `model=`, falling back to `identity.model` when `None`.
     subagent_model: std::sync::Mutex<Option<String>>,
@@ -686,6 +689,7 @@ impl SupervisorChildSessions {
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
                 board_path: std::sync::Mutex::new(None),
+                inheritable_skill_triggers: std::sync::Mutex::new(Vec::new()),
                 subagent_model: std::sync::Mutex::new(None),
                 children,
                 outcome_epoch,
@@ -889,6 +893,24 @@ impl SupervisorChildSessions {
             .board_path
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+    }
+
+    /// Update the active inheritable `session`-mode skill triggers propagated to
+    /// spawned RLM children (`depth > 0`).
+    pub fn set_inheritable_skill_triggers(
+        &self,
+        triggers: Vec<pa_types::skill_triggers::SkillTriggerSpec>,
+    ) {
+        let filtered: Vec<_> = triggers
+            .into_iter()
+            .map(pa_types::skill_triggers::SkillTriggerSpec::normalized)
+            .filter(pa_types::skill_triggers::SkillTriggerSpec::is_inheritable)
+            .collect();
+        *self
+            .inner
+            .inheritable_skill_triggers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = filtered;
     }
 
     /// Replace the parent session's live name (the worker's summary — the

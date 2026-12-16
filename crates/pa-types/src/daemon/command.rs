@@ -1467,6 +1467,38 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Inject a Python skill trigger into a specific session's REPL (`activate_skill_trigger`).
+    ActivateSkillTrigger {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        trigger_id: String,
+        import_name: String,
+        package_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<crate::skill_triggers::SkillTriggerMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inherit_children: Option<bool>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Deactivate and unload a skill trigger from a session's REPL (`deactivate_skill_trigger`).
+    DeactivateSkillTrigger {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        trigger_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// List active skill triggers on a session (`list_skill_triggers`).
+    ListSkillTriggers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Session-worker self-registration (worker -> supervisor); the same
     /// command re-registers after a supervisor restart. The token was issued
     /// by the supervisor, so only the real worker can present it.
@@ -1523,5 +1555,16 @@ mod tests {
     #[test]
     fn mark_anthropic_warning_shown_roundtrip() {
         rt::<DaemonCommand>(r#"{"type":"mark_anthropic_warning_shown","activeSessionId":"s1"}"#);
+    }
+
+    #[test]
+    fn skill_trigger_commands_roundtrip() {
+        rt::<DaemonCommand>(
+            r#"{"type":"activate_skill_trigger","activeSessionId":"s1","triggerId":"offload","importName":"offload","packagePath":"/tmp/offload","mode":"session","inheritChildren":true}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"deactivate_skill_trigger","activeSessionId":"s1","triggerId":"offload"}"#,
+        );
+        rt::<DaemonCommand>(r#"{"type":"list_skill_triggers","activeSessionId":"s1"}"#);
     }
 }

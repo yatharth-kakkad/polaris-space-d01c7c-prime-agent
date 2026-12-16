@@ -124,6 +124,21 @@ impl SupervisorChildSessionsInner {
         {
             config["boardPath"] = json!(board_path.to_string_lossy());
         }
+        // Only real RLM children (`depth > 0`) inherit `session`-mode skill triggers;
+        // depth-0 root chats created via `rlm.create_session` stay isolated.
+        if depth > 0 {
+            let triggers: Vec<_> = self
+                .inheritable_skill_triggers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|trigger| trigger.is_inheritable())
+                .cloned()
+                .collect();
+            if !triggers.is_empty() {
+                config["skillTriggers"] = json!(triggers);
+            }
+        }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
         }

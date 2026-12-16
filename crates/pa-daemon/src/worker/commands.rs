@@ -105,6 +105,9 @@ impl Worker {
             "experiment_board_get" => self.handle_experiment_board_get().await,
             "experiment_board_update" => self.handle_experiment_board_update(payload).await,
             "experiment_board_clear" => self.handle_experiment_board_clear(payload).await,
+            "activate_skill_trigger" => self.handle_activate_skill_trigger(payload).await,
+            "deactivate_skill_trigger" => self.handle_deactivate_skill_trigger(payload).await,
+            "list_skill_triggers" => self.handle_list_skill_triggers(),
             "get_session_header" => self.handle_get_session_header(),
             "get_session_stats" => self.handle_get_session_stats(),
             "get_model_catalog" => self.handle_get_model_catalog(),
@@ -819,6 +822,151 @@ impl Worker {
 
     /// `get_session_messages`: one slice of the session's display transcript, filtered by
     /// role globs; a slice into a windowed store's unloaded prefix hydrates the store first.
+    async fn handle_activate_skill_trigger(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("activate_skill_trigger") {
+            return response;
+        }
+        let Some(engine) = &self.agent_engine else {
+            return response_failure(
+                None,
+                "activate_skill_trigger",
+                "Skill triggers require a Python kernel session engine",
+                None,
+            );
+        };
+        let Some(trigger_id) = payload.get("triggerId").and_then(Value::as_str) else {
+            return response_failure(
+                None,
+                "activate_skill_trigger",
+                "triggerId is required",
+                None,
+            );
+        };
+        let Some(import_name) = payload.get("importName").and_then(Value::as_str) else {
+            return response_failure(
+                None,
+                "activate_skill_trigger",
+                "importName is required",
+                None,
+            );
+        };
+        let Some(package_path) = payload.get("packagePath").and_then(Value::as_str) else {
+            return response_failure(
+                None,
+                "activate_skill_trigger",
+                "packagePath is required",
+                None,
+            );
+        };
+        let mode = match payload.get("mode") {
+            None | Some(Value::Null) => pa_types::skill_triggers::SkillTriggerMode::OneShot,
+            Some(value) => {
+                match serde_json::from_value::<pa_types::skill_triggers::SkillTriggerMode>(
+                    value.clone(),
+                ) {
+                    Ok(mode) => mode,
+                    Err(_) => {
+                        return response_failure(
+                            None,
+                            "activate_skill_trigger",
+                            "Invalid mode: expected \"one_shot\" or \"session\"",
+                            None,
+                        );
+                    }
+                }
+            }
+        };
+        let inherit_children = match payload.get("inheritChildren") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => {
+                return response_failure(
+                    None,
+                    "activate_skill_trigger",
+                    "Invalid inheritChildren: expected a boolean",
+                    None,
+                );
+            }
+        };
+        let spec = pa_types::skill_triggers::SkillTriggerSpec {
+            trigger_id: trigger_id.to_string(),
+            import_name: import_name.to_string(),
+            package_path: package_path.to_string(),
+            mode,
+            inherit_children,
+        };
+        match engine.activate_skill_trigger(spec).await {
+            Ok(activated) => response_success(
+                None,
+                "activate_skill_trigger",
+                Some(json!({
+                    "ok": true,
+                    "triggerId": activated.trigger_id,
+                    "importName": activated.import_name,
+                    "mode": activated.mode,
+                    "inheritChildren": activated.inherit_children,
+                })),
+            ),
+            Err(error) => {
+                response_failure(None, "activate_skill_trigger", &format!("{error:#}"), None)
+            }
+        }
+    }
+
+    async fn handle_deactivate_skill_trigger(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("deactivate_skill_trigger") {
+            return response;
+        }
+        let Some(engine) = &self.agent_engine else {
+            return response_failure(
+                None,
+                "deactivate_skill_trigger",
+                "Skill triggers require a Python kernel session engine",
+                None,
+            );
+        };
+        let Some(trigger_id) = payload.get("triggerId").and_then(Value::as_str) else {
+            return response_failure(
+                None,
+                "deactivate_skill_trigger",
+                "triggerId is required",
+                None,
+            );
+        };
+        match engine.deactivate_skill_trigger(trigger_id).await {
+            Ok(removed) => response_success(
+                None,
+                "deactivate_skill_trigger",
+                Some(json!({
+                    "ok": true,
+                    "triggerId": trigger_id,
+                    "removed": removed,
+                })),
+            ),
+            Err(error) => response_failure(
+                None,
+                "deactivate_skill_trigger",
+                &format!("{error:#}"),
+                None,
+            ),
+        }
+    }
+
+    fn handle_list_skill_triggers(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("list_skill_triggers") {
+            return response;
+        }
+        let triggers = self
+            .agent_engine
+            .as_ref()
+            .map_or_else(Vec::new, |engine| engine.list_skill_triggers());
+        response_success(
+            None,
+            "list_skill_triggers",
+            Some(json!({ "triggers": triggers })),
+        )
+    }
+
     async fn handle_get_session_messages(&self, payload: &Value) -> DaemonResponse {
         const NAME: &str = "get_session_messages";
         if let Err(response) = self.require_created(NAME) {

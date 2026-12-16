@@ -104,7 +104,10 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "plan_clear"
         | "experiment_board_get"
         | "experiment_board_update"
-        | "experiment_board_clear" => Session,
+        | "experiment_board_clear"
+        | "activate_skill_trigger"
+        | "deactivate_skill_trigger"
+        | "list_skill_triggers" => Session,
         _ => Control,
     }
 }
@@ -165,6 +168,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "user_question_list",
     "plan_get",
     "experiment_board_get",
+    "list_skill_triggers",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.

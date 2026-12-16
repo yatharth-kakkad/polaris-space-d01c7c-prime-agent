@@ -139,7 +139,7 @@ impl Worker {
         });
         // Folded before the background build spawn at the create's tail,
         // so the first build sees them.
-        let resources = match CreateSessionResources::deserialize(payload) {
+        let mut resources = match CreateSessionResources::deserialize(payload) {
             Ok(resources) => resources,
             Err(error) => {
                 return response_failure(
@@ -150,15 +150,33 @@ impl Worker {
                 );
             }
         };
+        resources.skill_triggers = resources
+            .skill_triggers
+            .into_iter()
+            .map(pa_types::skill_triggers::SkillTriggerSpec::normalized)
+            .filter(|trigger| trigger.mode == pa_types::skill_triggers::SkillTriggerMode::Session)
+            .collect();
+        for trigger in &resources.skill_triggers {
+            if let Err(error) = trigger.validate() {
+                return response_failure(
+                    None,
+                    "create",
+                    &format!("Invalid create config skillTriggers: {error}"),
+                    None,
+                );
+            }
+        }
         if let Some(agent_engine) = &self.agent_engine {
             if let Some(autonomous) = &resources.autonomous {
                 *agent_engine.autonomous.lock().await =
                     pa_core::autonomous::create_autonomous_runtime_state(Some(autonomous), None);
             }
+            let initial_triggers = resources.skill_triggers.clone();
             *agent_engine
                 .create_resources
                 .write()
                 .expect("create resources lock") = resources;
+            agent_engine.sync_skill_triggers(&initial_triggers);
         }
         let cwd = payload
             .get("cwd")
