@@ -218,6 +218,9 @@ pub struct AgentSession {
     /// zero-overhead compaction continuity when a board is active.
     experiment_board_driver:
         Option<Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>>,
+    /// Shared session plan driver (wired by `SessionEngine`) for
+    /// zero-overhead compaction continuity when an unfinished plan is active.
+    plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
 }
 
 impl AgentSession {
@@ -292,6 +295,7 @@ impl AgentSession {
             refinement_cancel: std::sync::Mutex::default(),
             usage_store,
             experiment_board_driver: None,
+            plan_driver: None,
         };
         this.ensure_harness_digest_context().await?;
         Ok(this)
@@ -320,6 +324,11 @@ impl AgentSession {
         driver: Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>,
     ) {
         self.experiment_board_driver = Some(driver);
+    }
+
+    /// Bind the session's shared plan driver for compaction continuity.
+    pub fn set_plan_driver(&mut self, driver: Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>) {
+        self.plan_driver = Some(driver);
     }
 
     /// Record one provider-retry episode's durable disclosure row (the ONE

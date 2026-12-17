@@ -352,6 +352,24 @@ impl AgentSession {
                     sink(&suffix);
                 }
             }
+            let active_plan = match &self.plan_driver {
+                Some(driver) => driver.lock().await.current(),
+                None => self
+                    .session
+                    .lock()
+                    .await
+                    .active_plan_state()
+                    .and_then(|state| state.plan),
+            };
+            if let Some(suffix) = crate::session_engine::compact_session::append_active_plan_line(
+                &mut prepared.result.summary,
+                active_plan.as_ref(),
+            ) {
+                prepared.entry.summary.push_str(&suffix);
+                if let Some(sink) = options.summary_delta.as_ref() {
+                    sink(&suffix);
+                }
+            }
             let committed = {
                 let mut session = self.session.lock().await;
                 crate::session_engine::compact_session::commit_attempt(

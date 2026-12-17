@@ -133,3 +133,55 @@ fn active_experiment_board_compaction_line_is_zero_overhead_when_absent_and_comp
     );
     assert!(summary.ends_with(&suffix));
 }
+
+#[test]
+fn active_plan_compaction_line_is_zero_overhead_when_absent_or_terminal_and_lists_in_progress() {
+    let mut summary = "Prior summary text".to_string();
+    assert!(append_active_plan_line(&mut summary, None).is_none());
+    assert_eq!(summary, "Prior summary text");
+
+    let mut driver = crate::plan::PlanDriver::new(true);
+    let active_plan = driver
+        .apply(
+            &serde_json::json!({
+                "op": "write",
+                "items": [
+                    { "content": "Inspect logs", "status": "completed" },
+                    { "content": "Patch status", "status": "in_progress" },
+                    { "content": "Cut release", "status": "pending" }
+                ]
+            }),
+            pa_types::plan::PlanUpdatedBy::Agent,
+            None,
+        )
+        .unwrap()
+        .plan
+        .unwrap();
+
+    let suffix = append_active_plan_line(&mut summary, Some(&active_plan))
+        .expect("appended suffix when unfinished plan is active");
+    assert!(suffix.contains("Active session plan: 1/3 completed"));
+    assert!(suffix.contains("2: \"Patch status\""));
+    assert!(suffix.contains("reconcile every step"));
+
+    // Terminal plan (all completed/skipped) appends nothing (0 bytes).
+    let terminal_plan = driver
+        .apply(
+            &serde_json::json!({
+                "op": "write",
+                "items": [
+                    { "content": "Inspect logs", "status": "completed" },
+                    { "content": "Patch status", "status": "completed" },
+                    { "content": "Cut release", "status": "skipped" }
+                ]
+            }),
+            pa_types::plan::PlanUpdatedBy::Agent,
+            None,
+        )
+        .unwrap()
+        .plan
+        .unwrap();
+    let mut summary2 = "Done summary".to_string();
+    assert!(append_active_plan_line(&mut summary2, Some(&terminal_plan)).is_none());
+    assert_eq!(summary2, "Done summary");
+}

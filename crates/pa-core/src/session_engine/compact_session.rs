@@ -612,6 +612,48 @@ pub(crate) fn append_active_experiment_board_line(
     Some(suffix)
 }
 
+/// Format and append a compact reminder at the end of a compaction summary
+/// when an active (non-terminal) session plan exists, returning the appended suffix.
+/// When no plan exists or every step is completed/skipped, appends nothing (0 bytes).
+pub(crate) fn append_active_plan_line(
+    summary: &mut String,
+    plan: Option<&pa_types::plan::SessionPlan>,
+) -> Option<String> {
+    let plan = plan?;
+    if plan.items.is_empty() {
+        return None;
+    }
+    let counts = pa_types::plan::PlanCounts::from_items(&plan.items);
+    let unfinished = counts.in_progress + counts.pending;
+    if unfinished == 0 {
+        return None;
+    }
+    let active_preview: Vec<String> = plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.status == pa_types::plan::PlanStepStatus::InProgress)
+        .take(3)
+        .map(|(idx, item)| format!("{}: \"{}\"", idx + 1, item.content))
+        .collect();
+    let active_clause = if active_preview.is_empty() {
+        format!("{} pending", counts.pending)
+    } else {
+        format!(
+            "{} in_progress [{}], {} pending",
+            counts.in_progress,
+            active_preview.join("; "),
+            counts.pending
+        )
+    };
+    let suffix = format!(
+        "\n\nActive session plan: {}/{} completed ({active_clause}) — keep it current with rlm.plan.* and reconcile every step (completed or skipped, zero in_progress left hanging) before your final answer.",
+        counts.completed, counts.total
+    );
+    summary.push_str(&suffix);
+    Some(suffix)
+}
+
 /// Rebuild the live agent context after compaction. Keep session-only roles
 /// (especially the compaction boundary) until the provider conversion seam.
 #[must_use]

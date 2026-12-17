@@ -1002,6 +1002,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     session.set_experiment_board_driver(std::sync::Arc::clone(
         wiring.runtime.experiment_board_driver(),
     ));
+    session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
     // Keep the context descriptor even while disabled, so re-enabling can load it.
     session.harness_digest = Some(digest_context);
     session.refinement_settings = Some(refinement_settings);

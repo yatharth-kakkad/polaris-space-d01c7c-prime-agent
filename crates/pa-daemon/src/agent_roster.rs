@@ -254,8 +254,10 @@ impl AgentRoster {
             status: classify_summary_value(&summary, queued),
             status_label: if queued {
                 Some("queued".to_string())
+            } else if let Some(label) = status_label {
+                Some(label.to_string())
             } else {
-                status_label.map(str::to_string)
+                derive_waiting_status_label(&summary)
             },
             last_heard_from_at: None,
             worker_id: worker_id.map(str::to_string),
@@ -600,6 +602,42 @@ fn canonical_roster_path(path: &str) -> String {
     )
 }
 
+fn derive_waiting_status_label(summary: &Value) -> Option<String> {
+    let is_streaming = summary
+        .get("isStreaming")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_compacting = summary
+        .get("isCompacting")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if is_streaming || is_compacting {
+        return None;
+    }
+    if summary
+        .get("isQuotaParked")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("quota paused".to_string());
+    }
+    if summary
+        .get("isBashRunning")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("waiting on bash".to_string());
+    }
+    if summary
+        .get("hasRunningSubagents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("subagents running".to_string());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +856,59 @@ mod tests {
         }
         roster.forget_worker_sequences("w1");
         assert!(roster.delta_watermarks.is_empty());
+    }
+
+    #[test]
+    fn write_summary_derives_waiting_status_labels_when_not_streaming() {
+        let roster = locked();
+        let mut roster = roster.lock().unwrap();
+        let waiting_subagents = roster.write_summary(
+            json!({
+                "sessionId": "s-sub",
+                "activeSessionId": "a-sub",
+                "activity": "working",
+                "isStreaming": false,
+                "isCompacting": false,
+                "isBashRunning": false,
+                "hasRunningSubagents": true,
+            }),
+            Some("w-sub"),
+            None,
+        );
+        assert_eq!(
+            waiting_subagents.status_label.as_deref(),
+            Some("subagents running")
+        );
+
+        let waiting_bash = roster.write_summary(
+            json!({
+                "sessionId": "s-bash",
+                "activeSessionId": "a-bash",
+                "activity": "idle",
+                "isStreaming": false,
+                "isCompacting": false,
+                "isBashRunning": true,
+                "hasRunningSubagents": false,
+            }),
+            Some("w-bash"),
+            None,
+        );
+        assert_eq!(
+            waiting_bash.status_label.as_deref(),
+            Some("waiting on bash")
+        );
+
+        let streaming = roster.write_summary(
+            json!({
+                "sessionId": "s-stream",
+                "activeSessionId": "a-stream",
+                "activity": "working",
+                "isStreaming": true,
+                "hasRunningSubagents": true,
+            }),
+            Some("w-stream"),
+            None,
+        );
+        assert_eq!(streaming.status_label, None);
     }
 }
