@@ -73,6 +73,122 @@ pub fn read_persisted_plan_from_file(path: &Path) -> Option<SessionPlan> {
     .and_then(|state| state.plan)
 }
 
+/// Custom message type for the hidden (`display: false`) per-turn `<live-plan>`
+/// grounding row delivered ahead of coordinator user turns when a plan is active.
+pub const LIVE_PLAN_CONTEXT_CUSTOM_TYPE: &str = "live_plan_context";
+
+/// Render the current session plan as a compact `<live-plan>` grounding block
+/// for coordinator user turns (mirroring Polaris's live-plan context without
+/// mutating the system prompt or breaking prefix caching).
+#[must_use]
+pub fn format_live_plan_context(plan: &SessionPlan, from_earlier_turn: bool) -> String {
+    if plan.items.is_empty() {
+        return String::new();
+    }
+    let updated_by = match plan.updated_by {
+        PlanUpdatedBy::User => "user",
+        PlanUpdatedBy::Agent => "agent",
+    };
+    let all_terminal = plan.items.iter().all(|item| {
+        matches!(
+            item.status,
+            PlanStepStatus::Completed | PlanStepStatus::Skipped
+        )
+    });
+    if all_terminal {
+        let user_attr = if matches!(plan.updated_by, PlanUpdatedBy::User) {
+            " updated-by=\"user\""
+        } else {
+            ""
+        };
+        return format!(
+            "<live-plan revision=\"{}\" status=\"all-completed\"{user_attr}>All {} previous steps are finished. Call `await rlm.plan.write([...])` with a fresh list if this message begins new multi-step work.</live-plan>",
+            plan.revision,
+            plan.items.len()
+        );
+    }
+
+    let mut lines = vec![format!(
+        "<live-plan revision=\"{}\" updated-by=\"{updated_by}\">",
+        plan.revision
+    )];
+    for (index, item) in plan.items.iter().enumerate() {
+        let suffix = item
+            .note
+            .as_deref()
+            .filter(|note| !note.trim().is_empty())
+            .map(|note| format!(" ({note})"))
+            .unwrap_or_default();
+        let status_label = match item.status {
+            PlanStepStatus::Pending => "pending",
+            PlanStepStatus::InProgress => "in_progress",
+            PlanStepStatus::Completed => "completed",
+            PlanStepStatus::Skipped => "skipped",
+        };
+        lines.push(format!(
+            "{}. [{status_label}] {}{suffix}",
+            index + 1,
+            item.content
+        ));
+    }
+    if matches!(plan.updated_by, PlanUpdatedBy::User) {
+        lines.push(
+            "The user updated this plan in Polaris; treat these statuses as current.".to_string(),
+        );
+    }
+    if from_earlier_turn
+        && plan
+            .items
+            .iter()
+            .any(|item| item.status == PlanStepStatus::InProgress)
+    {
+        lines.push(
+            "Note: in_progress step(s) remain from an earlier turn — verify or reconcile their status, or replace with a fresh list if this starts new work.".to_string(),
+        );
+    }
+    for warning in plan_warnings(&plan.items, None) {
+        lines.push(format!("Warning: {warning}"));
+    }
+    lines.push(
+        "Update this roadmap as each step finishes or scope changes (`await rlm.plan.advance()` / `done(..., start_next=True)` / `append(...)` / `edit(...)` / `skip(...)` / `write([...])`); preserve completed steps on steers and reconcile every step before your final answer.".to_string(),
+    );
+    lines.push("</live-plan>".to_string());
+    lines.join("\n")
+}
+
+/// Build the hidden (`display: false`) loop custom message carrying `<live-plan>`
+/// ahead of a coordinator user prompt.
+///
+/// # Panics
+///
+/// Panics only if `CustomMessage` fails JSON serialization (infallible for string/JSON fields).
+#[must_use]
+pub fn live_plan_context_prompt_row(
+    plan: &SessionPlan,
+    from_earlier_turn: bool,
+    timestamp: u64,
+) -> pa_agent::types::AgentMessage {
+    let text = format_live_plan_context(plan, from_earlier_turn);
+    let custom = pa_types::session::CustomMessage {
+        custom_type: LIVE_PLAN_CONTEXT_CUSTOM_TYPE.to_string(),
+        content: pa_types::ai::UserContent::Text(text),
+        display: false,
+        details: Some(serde_json::json!({
+            "revision": plan.revision,
+            "updatedBy": match plan.updated_by {
+                PlanUpdatedBy::User => "user",
+                PlanUpdatedBy::Agent => "agent",
+            },
+        })),
+        timestamp,
+        rest: serde_json::Map::default(),
+    };
+    pa_agent::types::AgentMessage::Custom(pa_agent::types::CustomAgentMessage {
+        role: "custom".to_string(),
+        payload: serde_json::to_value(&custom).expect("live plan context payload serializes"),
+    })
+}
+
 #[derive(Debug, Clone)]
 struct DraftItem {
     id: Option<String>,
@@ -497,12 +613,18 @@ impl PlanDriver {
                             .unwrap_or(false);
                         if start_next {
                             if let Some(&after) = targets.iter().max() {
-                                if let Some(next_idx) =
-                                    drafts.iter().enumerate().position(|(idx, item)| {
-                                        idx > after && item.status == PlanStepStatus::Pending
-                                    })
-                                {
-                                    drafts[next_idx].status = PlanStepStatus::InProgress;
+                                let has_active_after = drafts
+                                    .iter()
+                                    .skip(after + 1)
+                                    .any(|item| item.status == PlanStepStatus::InProgress);
+                                if !has_active_after {
+                                    if let Some(next_idx) =
+                                        drafts.iter().enumerate().position(|(idx, item)| {
+                                            idx > after && item.status == PlanStepStatus::Pending
+                                        })
+                                    {
+                                        drafts[next_idx].status = PlanStepStatus::InProgress;
+                                    }
                                 }
                             }
                         }
@@ -977,5 +1099,103 @@ mod tests {
             .clear(PlanUpdatedBy::Agent, Some(&mut session))
             .unwrap();
         assert!(read_persisted_plan_from_file(&file).is_none());
+    }
+
+    #[test]
+    fn done_start_next_is_idempotent_when_following_step_is_already_active() {
+        let mut driver = PlanDriver::new(true);
+        driver
+            .apply(
+                &json!({ "items": ["Step 1", "Step 2", "Step 3"] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+
+        let first = driver
+            .apply(
+                &json!({ "op": "done", "steps": [1], "startNext": true }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("active plan");
+        assert_eq!(first.items[0].status, PlanStepStatus::Completed);
+        assert_eq!(first.items[1].status, PlanStepStatus::InProgress);
+        assert_eq!(first.items[2].status, PlanStepStatus::Pending);
+
+        // Retrying done(1, start_next=True) must NOT skip step 2 and start step 3 too.
+        let second = driver
+            .apply(
+                &json!({ "op": "done", "steps": [1], "startNext": true }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("active plan");
+        assert_eq!(second.items[0].status, PlanStepStatus::Completed);
+        assert_eq!(second.items[1].status, PlanStepStatus::InProgress);
+        assert_eq!(second.items[2].status, PlanStepStatus::Pending);
+        assert_eq!(second.counts.in_progress, 1);
+    }
+
+    #[test]
+    fn format_live_plan_context_grounds_active_user_edited_and_completed_plans() {
+        let mut driver = PlanDriver::new(true);
+        let active = driver
+            .apply(
+                &json!({
+                    "items": [
+                        { "content": "Audit", "status": "completed" },
+                        { "content": "Patch", "status": "in_progress", "note": "halfway" },
+                        { "content": "Verify", "status": "pending" }
+                    ]
+                }),
+                PlanUpdatedBy::User,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("active plan");
+
+        let idle_ctx = format_live_plan_context(&active, true);
+        assert!(idle_ctx.contains("<live-plan revision=\"1\" updated-by=\"user\">"));
+        assert!(idle_ctx.contains("1. [completed] Audit"));
+        assert!(idle_ctx.contains("2. [in_progress] Patch (halfway)"));
+        assert!(idle_ctx.contains("3. [pending] Verify"));
+        assert!(idle_ctx.contains("The user updated this plan in Polaris"));
+        assert!(idle_ctx.contains("in_progress step(s) remain from an earlier turn"));
+        assert!(idle_ctx.contains("</live-plan>"));
+
+        let steer_ctx = format_live_plan_context(&active, false);
+        assert!(!steer_ctx.contains("in_progress step(s) remain from an earlier turn"));
+
+        let row = live_plan_context_prompt_row(&active, true, 123);
+        let pa_agent::types::AgentMessage::Custom(custom) = row else {
+            panic!("expected custom row");
+        };
+        assert_eq!(
+            custom.payload.get("customType").and_then(Value::as_str),
+            Some(LIVE_PLAN_CONTEXT_CUSTOM_TYPE)
+        );
+        assert_eq!(
+            custom.payload.get("display").and_then(Value::as_bool),
+            Some(false)
+        );
+
+        let completed = driver
+            .apply(
+                &json!({ "op": "done", "steps": [2, 3] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("completed plan");
+        let done_ctx = format_live_plan_context(&completed, true);
+        assert!(done_ctx.contains("status=\"all-completed\""));
+        assert!(done_ctx.contains("All 3 previous steps are finished."));
     }
 }

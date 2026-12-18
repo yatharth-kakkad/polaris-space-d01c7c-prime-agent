@@ -1302,31 +1302,58 @@ class BashHandle:
         self._status_known.wait()
         with self._callback_lock:
             delivered = self._status
+        finalize_callbacks: list[Callable[[], None]] = []
         if delivered is None and not self._done.is_set():
-            self._abandon_completion()
-            self._drain_grace()
             if not _IS_POSIX:
-                # Serialize finalization with any in-flight Windows kill() so
-                # _stop_requested reflects confirmed termination before _stopped
-                # freezes, without holding _kill_lock across done callbacks.
+                self._abandon_completion()
+                self._drain_grace()
                 with self._kill_lock:
-                    callbacks = self._finalize_locked(exit_code)
-                for callback in callbacks:
-                    callback()
+                    reaped = self._reap_group()
+                    self._reaped = True
+                    # Reaped: pid fallbacks are gone, so the handle may finally close.
+                    cast("_winjob.JobProcess", self._proc).close()
+                    # Serialize finalization with any in-flight Windows kill() so
+                    # _stop_requested reflects confirmed termination before _stopped
+                    # freezes, without holding _kill_lock across done callbacks.
+                    finalize_callbacks = self._finalize_locked(exit_code)
             else:
-                self._finalize(exit_code)
-        with self._kill_lock:
-            delivered = self._reap_group()
-            self._reaped = True
-            if not _IS_POSIX:
-                # Reaped: pid fallbacks are gone, so the handle may finally close.
-                cast("_winjob.JobProcess", self._proc).close()
+                with self._kill_lock:
+                    reaped = self._reap_group()
+                    self._reaped = True
+                # All group members are now reaped, so let _pump() consume any
+                # completion marker or EOF before abandoning completion framing.
+                with self._completion_lock:
+                    output = (
+                        self._completion_output
+                        if self._completion_terminal.is_set()
+                        else None
+                    )
+                if output is None:
+                    self._drain_grace()
+                    with self._completion_lock:
+                        output = (
+                            self._completion_output
+                            if self._completion_terminal.is_set()
+                            else None
+                        )
+                    if output is None:
+                        self._abandon_completion()
+                finalize_callbacks = self._finalize_locked(exit_code, output)
+        else:
+            with self._kill_lock:
+                reaped = self._reap_group()
+                self._reaped = True
+                if not _IS_POSIX:
+                    # Reaped: pid fallbacks are gone, so the handle may finally close.
+                    cast("_winjob.JobProcess", self._proc).close()
+        for callback in finalize_callbacks:
+            callback()
         self._clear_stall_on_exit()
         with self._callback_lock:
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
             callback()
-        if delivered:
+        if reaped:
             _record_journal(self._pid, active=False)
         with _live_lock:
             _live_handles.discard(self)
@@ -1387,11 +1414,17 @@ class BashHandle:
         deadline = time.monotonic() + 0.5
         size = self._buffer.size()
         while time.monotonic() < deadline:
-            if self._eof.wait(0.05):
+            if self._completion_terminal.is_set() or self._eof.wait(0.05):
+                return
+            if self._completion_terminal.is_set():
                 return
             # A chunk between pipe read and buffer commit (transfer flag) is
             # invisible to both FIONREAD and the buffer size; wait it out.
-            if self._pipe_pending() or self._pump_transfer:
+            if self._pump_transfer:
+                deadline = time.monotonic() + 0.5
+                size = self._buffer.size()
+                continue
+            if self._pipe_pending():
                 size = self._buffer.size()
                 continue
             current = self._buffer.size()
@@ -2228,6 +2261,9 @@ def _fence_printf() -> str:
 
 def _status_script(command: str, completion_a: str, completion_b: str) -> str:
     # Closed control fds preserve background behavior; supported shells atomically write the frame.
+    # Only report foreground status early and block in `wait` when the shell actually has
+    # background jobs; otherwise exit directly so `_watch()` reaps and sets `_reaped = True`
+    # before finalizing, ensuring `handle.running` is already False when `await handle` returns.
     emit = _fence_printf()
     return (
         f"exec {_STATUS_FD}>&0 {_OUTPUT_FD}>&1 0</dev/null\n"
@@ -2236,12 +2272,21 @@ def _status_script(command: str, completion_a: str, completion_b: str) -> str:
         f"{command}\n"
         f"}} {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
         "__prime_status=$?\n"
-        "\\set +x\n"
+        "\\set +e +u +x\n"
         f"{emit} '\\036prime-agent-complete:%s%s\\037' "
         f"'{completion_a}' '{completion_b}' >&{_OUTPUT_FD} || exit \"$__prime_status\"\n"
+        "\\unset -f jobs 2>/dev/null || :\n"
+        "\\unalias jobs 2>/dev/null || :\n"
+        'case "$(\\jobs -p 2>/dev/null)" in\n'
+        "*[0-9]*)\n"
         f"{emit} '%s\\n' \"$__prime_status\" >&{_STATUS_FD}\n"
         f"exec {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
         "wait\n"
+        ";;\n"
+        "*)\n"
+        f"exec {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
+        ";;\n"
+        "esac\n"
         'exit "$__prime_status"\n'
     )
 
@@ -2726,6 +2771,11 @@ def activity_request(action: str, activity_id: str | None = None, lines: int = 5
                 **(
                     {"stalled": True}
                     if (not handle._reaped and getattr(handle, "_stalled", False))
+                    else {}
+                ),
+                **(
+                    {"stallResolved": True}
+                    if (not handle._reaped and getattr(handle, "_stall_resolved", False))
                     else {}
                 ),
             }

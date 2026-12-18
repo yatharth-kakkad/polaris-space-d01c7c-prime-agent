@@ -153,6 +153,7 @@ async fn an_idle_arrival_queues_one_short_notice_and_keeps_the_message() {
             1,
             true,
             false,
+            true,
             false,
             admitted_at,
         ),
@@ -356,6 +357,7 @@ async fn the_reminder_repeats_while_the_inbox_stays_unread() {
             pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
             1,
             true,
+            false,
             false,
             false,
             admitted_at,
@@ -583,6 +585,7 @@ async fn a_refill_inside_the_drain_window_rerenders_the_queued_reminder() {
                 pa_types::inbox_notice::INBOX_NOTICE_CLASS_REMINDER,
                 1,
                 true,
+                false,
                 false,
                 false,
                 SENTINEL_TIMESTAMP,
@@ -970,6 +973,7 @@ async fn a_withdrawal_inside_a_covered_batch_rerenders_the_queued_rows() {
                     class,
                     1,
                     true,
+                    false,
                     false,
                     false,
                     SENTINEL_TIMESTAMP,
@@ -1726,11 +1730,16 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     assert!(wakes_cell, "a bash-done is wakeable input");
     assert!(!covers_cell_done, "no cell completion is covered");
     assert_eq!(
-        worker.outstanding_background_jobs(),
-        0,
-        "a bash-only inbox arrival is the bash lane's own count, not a cell delivery"
+        super::queue::queued_bash_completion_notices(&worker.core.lock().unwrap()),
+        1,
+        "an inbox-routed bash-done arrival counts as a pending bash completion"
     );
-    // The full-row lane: one queued `[cell-done]` row counts.
+    assert_eq!(
+        worker.outstanding_background_jobs(),
+        1,
+        "an inbox-routed bash-done arrival counts as outstanding work until delivered or withdrawn"
+    );
+    // The full-row lane: one queued `[cell-done]` row adds to the count.
     let mut core = worker.core.lock().unwrap();
     core.steering.push_back(QueuedItem {
         priority: QueuePriority::Background,
@@ -1762,8 +1771,8 @@ async fn the_full_row_and_bash_only_counts_pin_the_quiescence_observation() {
     drop(core);
     assert_eq!(
         worker.outstanding_background_jobs(),
-        1,
-        "the full cell-done row counts as one pending delivery"
+        2,
+        "both the inbox bash-done arrival and the full cell-done row count as pending deliveries"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
@@ -2812,6 +2821,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
             true,
             false,
             false,
+            false,
             admitted_at,
         ),
         "the twin re-rendered its content and kept its admission identity"
@@ -3125,6 +3135,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         1,
         true,
         false,
+        true,
         false,
         1_730_000_000_000,
     );
@@ -3135,6 +3146,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         false,
+        true,
         false,
         false,
         1_730_000_000_000,
@@ -3161,6 +3173,7 @@ fn the_wake_predicate_classifies_the_queued_rows() {
         pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
         1,
         true,
+        false,
         false,
         false,
         1_730_000_000_000,
@@ -3530,4 +3543,85 @@ async fn orphaned_worker_with_full_inbox_does_not_queue_runnable_turn() {
         "orphaned worker must durably preserve its local kernel notice even past external quota"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: `admit_autonomous_follow_up` must use `notify_one()` so a wake
+/// permit is stored when `TurnRunner` has not yet entered `.notified().await`.
+#[tokio::test]
+async fn admit_autonomous_follow_up_stores_a_wake_permit_before_await() {
+    let (worker, _inbox, _arrivals, notify) = routing_state();
+    super::queue::admit_autonomous_follow_up(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        "continue autonomous work".to_string(),
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(200), notify.notified())
+        .await
+        .expect("admit_autonomous_follow_up must store a wake permit for a later waiter");
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+/// Regression: `queued_bash_completion_notices` must count coalesced inbox
+/// arrival rows whose `details.coversBashDone` is true, ignore non-bash inbox
+/// rows, and drop back to 0 once the bash completion is withdrawn.
+#[tokio::test]
+async fn queued_bash_completion_notices_tracks_inbox_routed_bash_done_rows() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+    // Non-bash inbox arrival does not count as a bash completion.
+    let _ = admit_inbox_notice(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        &arrivals,
+        inbox_notice(
+            pa_types::inbox_notice::INBOX_CLASS_FACTORY_PROGRESS,
+            "milestone",
+        ),
+        Lane::Steering,
+        || false,
+        None,
+    );
+    assert_eq!(
+        super::queue::queued_bash_completion_notices(&worker.core.lock().unwrap()),
+        0,
+        "a non-bash inbox arrival must not count as a bash completion"
+    );
+    // Coalescing a bash-done into the arrival flips coversBashDone to true.
+    let _ = admit_inbox_notice(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        &arrivals,
+        bash_done_notice(5150, "echo done"),
+        Lane::Steering,
+        || false,
+        None,
+    );
+    assert_eq!(
+        super::queue::queued_bash_completion_notices(&worker.core.lock().unwrap()),
+        1,
+        "an inbox arrival covering bash-done must count in queued_bash_completion_notices"
+    );
+    // Withdrawing the bash-done leaves only factory-progress and flips coversBashDone back to false.
+    withdraw_bash_completion_notice(
+        &worker.recovery,
+        &worker.core,
+        Some((&inbox, &arrivals)),
+        &crate::engine::BashConsumedNotice {
+            pid: 5150,
+            command: "echo done".to_string(),
+        },
+        None,
+    );
+    assert_eq!(
+        super::queue::queued_bash_completion_notices(&worker.core.lock().unwrap()),
+        0,
+        "withdrawing the bash-done must clear coversBashDone on the surviving arrival row"
+    );
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }

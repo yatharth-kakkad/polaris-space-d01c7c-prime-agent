@@ -532,6 +532,51 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.assertFalse(handle.running)
 
+    async def test_running_is_false_immediately_after_await_on_normal_commands(self):
+        # Regression: normal commands with no background jobs must reap and set
+        # `_reaped = True` before finalizing so `handle.running` is already False
+        # the instant `await handle` returns `BashResult`.
+        for _ in range(25):
+            handle = bash("echo ok")
+            result = await asyncio.wait_for(handle, timeout=5)
+            self.assertFalse(handle.running)
+            self.assertFalse(result.running)
+            self.assertEqual(result.exit_code, 0)
+            self.assertEqual(result.output, "ok\n")
+
+    async def test_running_is_false_immediately_after_explicit_exit_and_errexit(self):
+        for cmd, expected_rc in (
+            ("exit 0", 0),
+            ("set -e; false", 1),
+            ("jobs() { echo 99999; }; echo ok", 0),
+        ):
+            handle = bash(cmd)
+            result = await asyncio.wait_for(handle, timeout=5)
+            self.assertFalse(handle.running, cmd)
+            self.assertFalse(result.running, cmd)
+            self.assertEqual(result.exit_code, expected_rc, cmd)
+
+    async def test_activity_list_reports_stall_resolved_only_while_live(self):
+        from rlm.bash import activity_request
+
+        handle = bash("sleep 30")
+        try:
+            handle.resolve_stall(note="expected long wait")
+            rows = {
+                row["id"]: row
+                for row in activity_request("list")["activities"]
+            }
+            self.assertTrue(rows[handle._activity_id].get("stallResolved"))
+        finally:
+            handle.kill(signal.SIGKILL)
+        await asyncio.wait_for(handle, timeout=5)
+        self.assertFalse(handle.running)
+        rows_after = {
+            row["id"]: row
+            for row in activity_request("list")["activities"]
+        }
+        self.assertNotIn("stallResolved", rows_after[handle._activity_id])
+
     async def test_windows_kill_terminates_tree(self):
         # Pins the taskkill fallback when TerminateJobObject failed or raced.
         handle = bash("sleep 30")
@@ -1142,7 +1187,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                         with mock.patch.object(bash_module._winjob, "close"):
                             with mock.patch.object(bash_module, "_taskkill_tree") as taskkill:
                                 handle = bash("echo hi")
-                                await asyncio.wait_for(handle, timeout=5)
                                 self.assertTrue(await asyncio.to_thread(entered.wait, 5))
                                 fut = asyncio.get_running_loop().run_in_executor(
                                     None, handle.kill
@@ -1152,10 +1196,8 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                                 taskkill.assert_not_called()
                                 release.set()
                                 await asyncio.wait_for(fut, timeout=5)
-                                for _ in range(100):
-                                    if handle._reaped:
-                                        break
-                                    await asyncio.sleep(0.05)
+                                await asyncio.wait_for(handle, timeout=5)
+                                self.assertFalse(handle.running)
         taskkill.assert_not_called()
         term.assert_called_once()
         spawned[0].close.assert_called_once()

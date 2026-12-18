@@ -464,7 +464,7 @@ pub(crate) fn admit_autonomous_follow_up(
             operation: "follow_up_queued",
         },
     );
-    work_notify.notify_waiters();
+    work_notify.notify_one();
 }
 
 pub(crate) fn admit_goal_follow_up(
@@ -852,6 +852,7 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         // reads one, the quiescence observation reads the other.
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
+        let covers_bash_done = batch_covers_bash_done(&arrivals);
         let (count, _, _) = inbox.count();
         let delivers_agent_message = batch_delivers_agent_message(
             &arrivals,
@@ -884,6 +885,7 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
             arrivals.len(),
             wakes_cell,
             covers_cell_done,
+            covers_bash_done,
             delivers_agent_message,
             now,
         );
@@ -969,6 +971,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // only wakeable input; the cell completions it leaves stay covered).
         let wakes_cell = batch_wakes_a_cell(&batch);
         let covers_cell_done = batch_covers_cell_done(&batch);
+        let covers_bash_done = batch_covers_bash_done(&batch);
         let shown = core_guard.inbox_shown_unaccepted.clone();
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
@@ -980,9 +983,15 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             let carried = arrival_delivers_agent_message(item);
             let delivers_agent_message =
                 batch_delivers_agent_message(&batch, carried, inbox, &shown);
+            let current_covers_bash_done = item
+                .custom_message
+                .as_ref()
+                .and_then(|row| row.pointer("/details/coversBashDone"))
+                .and_then(Value::as_bool);
             if item.message != text
                 || item.preview.as_deref() != Some(preview.as_str())
                 || delivers_agent_message != carried
+                || current_covers_bash_done != Some(covers_bash_done)
             {
                 rerender_inbox_notice(
                     item,
@@ -990,6 +999,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
                     batch.len(),
                     wakes_cell,
                     covers_cell_done,
+                    covers_bash_done,
                     delivers_agent_message,
                 );
                 item.preview = Some(preview.clone());
@@ -1018,7 +1028,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         {
             // A reminder stays wakeable input and is nobody's pending
             // cell delivery.
-            if rerender_inbox_notice(item, &reminder, count, true, false, false) {
+            if rerender_inbox_notice(item, &reminder, count, true, false, false, false) {
                 changed = true;
             }
         }
@@ -1076,6 +1086,7 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
+        batch_covers_bash_done(&batch),
         batch_delivers_agent_message(
             &batch,
             arrival_delivers_agent_message(item),
@@ -1202,6 +1213,7 @@ pub(crate) fn admit_inbox_reminder(
         count,
         true,
         false,
+        false,
         // The reminder's wake classification reads the live inbox (its
         // coverage is the whole waiting set), never this bit.
         false,
@@ -1251,25 +1263,35 @@ pub(crate) fn admit_inbox_reminder(
 /// stale twin would deliver an old count — while the twin's sender, class,
 /// and admission timestamp keep the row's identity (the re-render only
 /// re-syncs content). Returns whether the text changed.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn rerender_inbox_notice(
     item: &mut QueuedItem,
     text: &str,
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
+    covers_bash_done: bool,
     delivers_agent_message: bool,
 ) -> bool {
-    if item.message == text && arrival_delivers_agent_message(item) == delivers_agent_message {
+    let current_covers_bash_done = item
+        .custom_message
+        .as_ref()
+        .and_then(|row| row.pointer("/details/coversBashDone"))
+        .and_then(Value::as_bool);
+    if item.message == text
+        && arrival_delivers_agent_message(item) == delivers_agent_message
+        && current_covers_bash_done == Some(covers_bash_done)
+    {
         return false;
     }
     item.message = text.to_string();
     if let Some(row) = item.custom_message.as_mut() {
         if let Some(object) = row.as_object_mut() {
             object.insert("content".to_string(), json!(text));
-            // The count, the wake eligibility, and the cell-delivery bit
-            // re-render with the row: a trimmed batch can lose (or keep)
-            // its only wakeable input, and it keeps covering whatever cell
-            // completions remain.
+            // The count, the wake eligibility, and the completion-coverage
+            // bits re-render with the row: a trimmed batch can lose (or keep)
+            // its only wakeable input, and it keeps covering whatever cell or
+            // bash completions remain.
             if let Some(details) = object.get_mut("details").and_then(Value::as_object_mut) {
                 details.insert("count".to_string(), json!(count));
                 details.insert("wakesCell".to_string(), json!(wakes_cell));
@@ -1278,6 +1300,7 @@ fn rerender_inbox_notice(
                     json!(delivers_agent_message),
                 );
                 details.insert("coversCellDone".to_string(), json!(covers_cell_done));
+                details.insert("coversBashDone".to_string(), json!(covers_bash_done));
             }
         }
     }
@@ -1300,6 +1323,15 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
     batch
         .iter()
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
+}
+
+/// Whether an arrivals batch contains a bash completion: the covered
+/// bash command's pending delivery rides the inbox arrival row, so the
+/// quiescence observation counts it until the row delivers.
+fn batch_covers_bash_done(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> bool {
+    batch
+        .iter()
+        .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_BASH_DONE)
 }
 
 /// Withdraw one queued bash completion notice: the kernel read the finished
@@ -1438,7 +1470,9 @@ fn is_bash_completion_notice_for(
     let Some(row) = item.custom_message.as_ref() else {
         return false;
     };
-    if !is_bash_completion_row(row) {
+    if row.get("customType").and_then(Value::as_str)
+        != Some(pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE)
+    {
         return false;
     }
     let details = row.get("details").unwrap_or(&Value::Null);
@@ -1446,11 +1480,25 @@ fn is_bash_completion_notice_for(
         && details.get("command").and_then(Value::as_str) == Some(notice.command.as_str())
 }
 
-/// Whether one queued row is an admitted `[bash-done]` notice: completed
-/// bash work whose wake is still pending delivery.
+/// Whether one queued row is a bash completion still pending delivery:
+/// a full `[bash-done]` row, or the coalesced inbox arrival row whose
+/// covered batch contains a bash completion (the stored
+/// `details.coversBashDone` bit).
 fn is_bash_completion_row(row: &Value) -> bool {
-    row.get("customType").and_then(Value::as_str)
-        == Some(pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE)
+    let custom_type = row
+        .get("customType")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if custom_type == pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE {
+        return true;
+    }
+    custom_type == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+        && row.pointer("/details/class").and_then(Value::as_str)
+            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
+        && row
+            .pointer("/details/coversBashDone")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
 }
 
 /// Whether one queued steering row is wakeable input for a running cell:

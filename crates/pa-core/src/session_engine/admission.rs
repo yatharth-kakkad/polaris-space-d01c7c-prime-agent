@@ -171,6 +171,28 @@ impl AgentSession {
     /// Classify a prompt as a session command without admitting it (the same
     /// expansion-plus-grammar parse `prompt` applies). Pre-turn compaction
     /// arms stay off the session-command path (TS never reaches `_prepareForCommit`).
+    /// Build the hidden `<live-plan>` grounding row for coordinator user turns
+    /// when a plan is active (never emitted on children or planless sessions).
+    async fn live_plan_context_row(
+        &self,
+        from_earlier_turn: bool,
+    ) -> Option<pa_agent::types::AgentMessage> {
+        let driver = self.plan_driver.as_ref()?;
+        let guard = driver.lock().await;
+        if !guard.is_coordinator() {
+            return None;
+        }
+        let plan = guard.current()?;
+        if plan.items.is_empty() {
+            return None;
+        }
+        Some(crate::plan::live_plan_context_prompt_row(
+            &plan,
+            from_earlier_turn,
+            crate::autonomous::now_millis(),
+        ))
+    }
+
     pub fn classify_session_command(&self, text: &str) -> Option<SessionSlashCommand> {
         let normalized = crate::skills::expand_prompt_template(text, &self.prompt_templates);
         parse_session_command(&self.slash_commands, &normalized)
@@ -267,7 +289,11 @@ impl AgentSession {
             // one batch — the same rows the idle branch admits — so the
             // accepted rows a busy session already persisted reach the
             // agent instead of dropping with the queueing branch.
-            let mut batch = vec![user_prompt_message(&normalized, &images)];
+            let mut batch: Vec<pa_agent::types::AgentMessage> = Vec::new();
+            if let Some(plan_row) = self.live_plan_context_row(false).await {
+                batch.push(plan_row);
+            }
+            batch.push(user_prompt_message(&normalized, &images));
             batch.extend(self.normalized_batch_rows(&options.batch, expand));
             match options.streaming_behavior {
                 Some(StreamingBehavior::Steer) => self.agent.steer(batch),
@@ -297,6 +323,9 @@ impl AgentSession {
             aux_rows.push(digest_row);
         }
         aux_rows.extend(self.take_next_turn_rows().await);
+        if let Some(plan_row) = self.live_plan_context_row(true).await {
+            aux_rows.push(plan_row);
+        }
         let mut prompt_messages = aux_rows.clone();
         prompt_messages.push(user_prompt_message(&normalized, &images));
         // Each batched action contributes its user row after the

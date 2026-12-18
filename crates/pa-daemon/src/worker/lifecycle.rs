@@ -598,6 +598,7 @@ impl Worker {
         self.work_notify.notify_one();
         if let Some(engine) = self.agent_engine.as_ref() {
             engine.retry_owed_goal_continuation();
+            engine.retry_owed_autonomous_continuation();
         }
     }
 

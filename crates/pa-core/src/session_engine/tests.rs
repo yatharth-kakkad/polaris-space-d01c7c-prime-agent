@@ -1849,3 +1849,89 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
         .collect();
     assert_eq!(rows, vec![serde_json::to_value(bill).unwrap()]);
 }
+
+#[tokio::test]
+async fn coordinator_prompt_delivers_hidden_live_plan_context_only_when_plan_is_active() {
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    provider.push_text_turn("turn 1");
+    provider.push_text_turn("turn 2");
+    provider.push_text_turn("turn 3");
+    let options = AgentOptions {
+        initial_state: AgentInitialState {
+            model: Some(test_model()),
+            ..Default::default()
+        },
+        stream_fn: Some(provider.stream_fn()),
+        ..Default::default()
+    };
+    let agent = Agent::new(options);
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = AgentSession::new(
+        Arc::new(agent),
+        SessionManager::in_memory(tmp.path()),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let driver = Arc::new(tokio::sync::Mutex::new(crate::plan::PlanDriver::new(true)));
+    session.set_plan_driver(Arc::clone(&driver));
+
+    // Without an active plan, no live_plan_context row is emitted.
+    session
+        .prompt("first turn without plan", PromptOptions::default())
+        .await
+        .expect("prompt without plan");
+    let before_rows: Vec<serde_json::Value> = session
+        .entries()
+        .await
+        .into_iter()
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .filter(|entry| entry["customType"] == crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE)
+        .collect();
+    assert!(before_rows.is_empty());
+
+    // Once a plan is active on the coordinator, the next user turn carries a
+    // hidden (display: false) <live-plan> row ahead of the user prompt.
+    driver
+        .lock()
+        .await
+        .apply(
+            &serde_json::json!({ "items": ["Audit root cause", "Ship fix", "Verify"] }),
+            pa_types::plan::PlanUpdatedBy::Agent,
+            None,
+        )
+        .expect("plan write");
+
+    session
+        .prompt("second turn with active plan", PromptOptions::default())
+        .await
+        .expect("prompt with active plan");
+    let after_rows: Vec<serde_json::Value> = session
+        .entries()
+        .await
+        .into_iter()
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .filter(|entry| entry["customType"] == crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE)
+        .collect();
+    assert_eq!(after_rows.len(), 1);
+    assert_eq!(after_rows[0]["display"], serde_json::json!(false));
+    let content = after_rows[0]["content"].as_str().expect("text content");
+    assert!(content.contains("<live-plan revision=\"1\" updated-by=\"agent\">"));
+    assert!(content.contains("1. [in_progress] Audit root cause"));
+    assert!(content.contains("2. [pending] Ship fix"));
+
+    // Child sessions (is_coordinator == false) must not emit coordinator <live-plan> rows.
+    driver.lock().await.set_coordinator(false);
+    session
+        .prompt("child turn", PromptOptions::default())
+        .await
+        .expect("child prompt");
+    let child_rows: Vec<serde_json::Value> = session
+        .entries()
+        .await
+        .into_iter()
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .filter(|entry| entry["customType"] == crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE)
+        .collect();
+    assert_eq!(child_rows.len(), 1);
+}
