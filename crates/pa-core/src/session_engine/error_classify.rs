@@ -157,6 +157,8 @@ const CODE_SUBTYPES: &[(&str, &str)] = &[
     ("refusal", "refusal"),
     ("content_filter", "refusal"),
     ("safety", "refusal"),
+    ("prohibited_content", "refusal"),
+    ("blocklist", "refusal"),
     ("malformed_response", "malformed_response"),
     ("stream_drop", "stream_drop"),
     ("context_length_exceeded", "context_limit"),
@@ -558,6 +560,23 @@ mod tests {
         }
         // The SDK timeout disclosure (no status) is the transport family.
         assert!(classify("Request timed out.").is_model_transport());
+    }
+
+    #[test]
+    fn gemini_prompt_blocks_are_non_retryable() {
+        for (reason, expected_subtype) in [
+            ("PROHIBITED_CONTENT", "refusal"),
+            ("SAFETY", "refusal"),
+            ("BLOCKLIST", "refusal"),
+            ("IMAGE_SAFETY", "refusal"),
+            ("OTHER", "unknown"),
+        ] {
+            let message = format!("Gemini blocked the prompt ({reason})");
+            let classification = classify(&message);
+            assert_eq!(classification.subtype, expected_subtype, "{message}");
+            assert!(!classification.retryable, "{message}");
+            assert!(!classification.is_model_transport(), "{message}");
+        }
     }
 
     #[test]

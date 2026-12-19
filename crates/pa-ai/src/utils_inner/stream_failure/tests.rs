@@ -413,3 +413,18 @@ fn http_bodies_keep_their_message_in_every_shape() {
         StreamFailureKind::ServerError
     );
 }
+
+#[test]
+fn gemini_prompt_block_classifies_as_safety_for_any_reason() {
+    for message in [
+        "Gemini blocked the prompt (PROHIBITED_CONTENT)",
+        "Gemini blocked the prompt (SAFETY)",
+        "Gemini blocked the prompt (BLOCKLIST)",
+        "Gemini blocked the prompt (IMAGE_SAFETY)",
+        "Gemini blocked the prompt (OTHER)",
+        "Gemini blocked the prompt (OTHER): internal policy check",
+    ] {
+        let info = extract_stream_failure_info(&ProviderError::Message(message.to_string()));
+        assert_eq!(info.kind, StreamFailureKind::Safety, "{message}");
+    }
+}

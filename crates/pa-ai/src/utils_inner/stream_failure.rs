@@ -535,6 +535,9 @@ pub fn classify_stream_failure(
     if status == Some(402) {
         return StreamFailureKind::PaymentRequired;
     }
+    if type_lower.starts_with("gemini blocked the prompt") {
+        return StreamFailureKind::Safety;
+    }
     // An exhausted quota or balance is a payment failure even as a 429 (OpenAI's
     // `insufficient_quota`) or mid-stream (`credit_balance_exhausted`): it never succeeds on retry.
     let payment =

@@ -275,6 +275,31 @@ impl GoogleStreamState {
             calculate_cost(model, &mut output.usage, None);
         }
 
+        if let Some(prompt_feedback) = chunk.get("promptFeedback") {
+            if let Some(reason) = prompt_feedback
+                .get("blockReason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED")
+            {
+                let has_output = output.content.iter().any(|block| match block {
+                    AssistantContent::Text(text) => !text.text.is_empty(),
+                    AssistantContent::ToolCall(_) => true,
+                    AssistantContent::Thinking(_) => false,
+                });
+                if !has_output {
+                    let detail = prompt_feedback
+                        .get("blockReasonMessage")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|message| !message.is_empty())
+                        .map(|message| format!(": {message}"))
+                        .unwrap_or_default();
+                    return Err(format!("Gemini blocked the prompt ({reason}){detail}"));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -412,5 +437,127 @@ mod tests {
             .unwrap();
         assert_eq!(output.usage.input, 119);
         assert_eq!(output.usage.cache_read, 30);
+    }
+
+    #[test]
+    fn prompt_feedback_block_reason_returns_error() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-3-pro-preview", "name": "Gemini", "provider": "google",
+            "api": "google-generative-ai", "baseUrl": "https://unused.invalid",
+            "reasoning": true, "input": ["text"], "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        for reason in [
+            "PROHIBITED_CONTENT",
+            "SAFETY",
+            "BLOCKLIST",
+            "IMAGE_SAFETY",
+            "OTHER",
+        ] {
+            let (writer, _stream) = create_assistant_message_event_stream();
+            let mut state = GoogleStreamState::new();
+            let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+
+            let err = state
+                .handle_chunk(
+                    &json!({
+                        "responseId": "resp_blocked",
+                        "promptFeedback": { "blockReason": reason }
+                    }),
+                    &model,
+                    &mut output,
+                    &writer,
+                )
+                .expect_err("expected prompt block error");
+            assert_eq!(err, format!("Gemini blocked the prompt ({reason})"));
+            assert_eq!(output.response_id.as_deref(), Some("resp_blocked"));
+        }
+
+        // Includes optional blockReasonMessage when present.
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let err = state
+            .handle_chunk(
+                &json!({
+                    "responseId": "resp_msg",
+                    "candidates": [],
+                    "promptFeedback": {
+                        "blockReason": "PROHIBITED_CONTENT",
+                        "blockReasonMessage": "Prompt violates usage policy."
+                    }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .expect_err("expected prompt block error with detail");
+        assert_eq!(
+            err,
+            "Gemini blocked the prompt (PROHIBITED_CONTENT): Prompt violates usage policy."
+        );
+    }
+
+    #[test]
+    fn prompt_feedback_unspecified_or_with_candidate_output_is_ignored() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-3-pro-preview", "name": "Gemini", "provider": "google",
+            "api": "google-generative-ai", "baseUrl": "https://unused.invalid",
+            "reasoning": true, "input": ["text"], "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        // BLOCK_REASON_UNSPECIFIED is ignored.
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        state
+            .handle_chunk(
+                &json!({
+                    "promptFeedback": { "blockReason": "BLOCK_REASON_UNSPECIFIED" }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+
+        // Candidate text present: do not fail.
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [{ "content": { "parts": [{ "text": "Hello" }] } }],
+                    "promptFeedback": { "blockReason": "OTHER" }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        assert_eq!(output.content.len(), 1);
+
+        // Candidate tool call present: do not fail.
+        let (writer, _stream) = create_assistant_message_event_stream();
+        let mut state = GoogleStreamState::new();
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        state
+            .handle_chunk(
+                &json!({
+                    "candidates": [{
+                        "content": {
+                            "parts": [{ "functionCall": { "name": "bash", "args": {} } }]
+                        }
+                    }],
+                    "promptFeedback": { "blockReason": "SAFETY" }
+                }),
+                &model,
+                &mut output,
+                &writer,
+            )
+            .unwrap();
+        assert_eq!(output.content.len(), 1);
     }
 }

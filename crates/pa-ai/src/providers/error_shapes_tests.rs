@@ -204,6 +204,28 @@ data: {"type":"error","error":{"type":"billing_error","message":"Your credit bal
             "server_error",
             "The model is overloaded",
         ),
+        // Gemini prompt block: HTTP 200 SSE chunk with promptFeedback.blockReason and no
+        // candidates. Was ignored and finished as an empty stop.
+        (
+            "google-generative-ai",
+            "google",
+            200,
+            &[
+                r#"data: {"responseId":"resp_1","promptFeedback":{"blockReason":"PROHIBITED_CONTENT"}}"#,
+            ],
+            "safety",
+            "Gemini blocked the prompt (PROHIBITED_CONTENT)",
+        ),
+        (
+            "google-generative-ai",
+            "google",
+            200,
+            &[
+                r#"data: {"responseId":"resp_2","promptFeedback":{"blockReason":"OTHER","blockReasonMessage":"Input rejected by policy"}}"#,
+            ],
+            "safety",
+            "Gemini blocked the prompt (OTHER): Input rejected by policy",
+        ),
         // Gemini HTTP 429: the message and status reach the user (was "(ApiError, 429)" only).
         (
             "google-generative-ai",
