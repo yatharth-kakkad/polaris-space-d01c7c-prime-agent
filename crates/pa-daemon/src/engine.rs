@@ -378,6 +378,15 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    /// Live background work whose completion wakes this session:
+    /// non-persistent background `bash(...)` jobs plus detached or
+    /// auto-backgrounded Python cells. Persistent shells are excluded —
+    /// they may run indefinitely (a server), so they must not hold a
+    /// "working" status open; their exit still notifies the session.
+    fn has_background_wake_work(&self) -> bool {
+        false
+    }
+
     /// Apply a live model switch (the daemon `set_model` command, TS
     /// `session.setModel`): the selection merges over the current one and
     /// a built session's agent and provider stream follow the new model on
