@@ -142,6 +142,7 @@ impl Supervisor {
             scope,
             limit,
             cursor,
+            rest,
             ..
         } = command
         else {
@@ -206,6 +207,10 @@ impl Supervisor {
             }
         };
         let scope_current = scope.as_str() == Some("current");
+        let include_children = rest
+            .get("includeChildren")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         // The catalog streams WHILE the scan runs: the frames ride the SAME channel the final
         // response travels, so the stream stays ordered; the fold runs on the blocking pool,
         // so a grown store never head-of-lines a runtime worker.
@@ -235,10 +240,16 @@ impl Supervisor {
                     count_factory_specs(info, &mut factory_specs);
                 }
                 // A family that ran without this supervisor (print mode, an
-                // older build) reconciles before its row is stamped.
-                match usage.reconcile_family(&info.path) {
-                    Ok(sessions) => moved.extend(sessions),
-                    Err(error) => eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}"),
+                // older build) reconciles before its row is stamped. Root-only
+                // catalog listings skip the multi-thousand-child ledger walk so
+                // initial sidebar loads stay sub-second.
+                if include_children {
+                    match usage.reconcile_family(&info.path) {
+                        Ok(sessions) => moved.extend(sessions),
+                        Err(error) => {
+                            eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}")
+                        }
+                    }
                 }
                 let row = saved_session_row(info, &persistent_shells, &factory_specs, &usage);
                 let mut item = json!({
@@ -315,80 +326,93 @@ impl Supervisor {
         if scope_current {
             infos.retain(|info| info.cwd == cwd);
         }
-        // The saved catalog scan never visits session-artifacts, where RLM children
-        // persist: merge the passive ledger walk so a passivated descendant stays
-        // catalog-visible.
-        let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
-            .iter()
-            .map(|info| crate::rlm_roster::RosterWalkRoot {
-                session_file: info.path.clone(),
-                active_session_id: None,
-            })
-            .collect();
-        for resident in self.registry.list().await {
-            let descriptor = resident.descriptor.lock().await;
-            if let Some(session_file) = &descriptor.session_file {
-                roots.push(crate::rlm_roster::RosterWalkRoot {
-                    session_file: crate::lease::canonical_session_path(Path::new(session_file)),
-                    active_session_id: Some(descriptor.root_active_session_id.clone()),
-                });
+        if include_children {
+            // The saved catalog scan never visits session-artifacts, where RLM children
+            // persist: merge the passive ledger walk so a passivated descendant stays
+            // catalog-visible. Run the disk walk on the blocking pool so it never
+            // stalls the async supervisor loop.
+            let mut roots: Vec<crate::rlm_roster::RosterWalkRoot> = infos
+                .iter()
+                .map(|info| crate::rlm_roster::RosterWalkRoot {
+                    session_file: info.path.clone(),
+                    active_session_id: None,
+                })
+                .collect();
+            for resident in self.registry.list().await {
+                let descriptor = resident.descriptor.lock().await;
+                if let Some(session_file) = &descriptor.session_file {
+                    roots.push(crate::rlm_roster::RosterWalkRoot {
+                        session_file: crate::lease::canonical_session_path(Path::new(session_file)),
+                        active_session_id: Some(descriptor.root_active_session_id.clone()),
+                    });
+                }
             }
-        }
-        let ledger = match self.rlm_spawn_ledger_for(session_dir.as_deref()).await {
-            Ok(ledger) => ledger,
-            Err(error) => {
-                return vec![response_line(&response_failure(
-                    Some(command_id),
-                    "list_saved_sessions",
-                    &error.to_string(),
-                    None,
-                ))];
-            }
-        };
-        let passive = match crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots) {
-            Ok(children) => children,
-            Err(error) => {
-                self.log_line(&format!(
-                    "Could not merge passive RLM descendants: {error:#}"
-                ));
-                Vec::new()
-            }
-        };
-        // The passive ledger children stream too (items only, no progress - the
-        // saved phase above owns the progress counts).
-        let mut merged: Vec<_> = passive
-            .iter()
-            .map(crate::rlm_roster::passive_child_info)
-            .filter(|info| !scope_current || info.cwd == cwd)
-            .collect();
-        if factory_lane {
-            match stored_factory_specs(merged.clone()).await {
-                Ok(specs) => factory_specs.extend(specs),
+            let ledger = match self.rlm_spawn_ledger_for(session_dir.as_deref()).await {
+                Ok(ledger) => ledger,
                 Err(error) => {
                     return vec![response_line(&response_failure(
                         Some(command_id),
                         "list_saved_sessions",
-                        &format!("{error:#}"),
+                        &error.to_string(),
                         None,
-                    ))]
+                    ))];
+                }
+            };
+            let passive = match tokio::task::spawn_blocking(move || {
+                crate::rlm_roster::walk_passive_rlm_children(&ledger, &roots)
+            })
+            .await
+            {
+                Ok(Ok(children)) => children,
+                Ok(Err(error)) => {
+                    self.log_line(&format!(
+                        "Could not merge passive RLM descendants: {error:#}"
+                    ));
+                    Vec::new()
+                }
+                Err(error) => {
+                    self.log_line(&format!(
+                        "Could not merge passive RLM descendants: {error:#}"
+                    ));
+                    Vec::new()
+                }
+            };
+            // The passive ledger children stream too (items only, no progress - the
+            // saved phase above owns the progress counts).
+            let mut merged: Vec<_> = passive
+                .iter()
+                .map(crate::rlm_roster::passive_child_info)
+                .filter(|info| !scope_current || info.cwd == cwd)
+                .collect();
+            if factory_lane {
+                match stored_factory_specs(merged.clone()).await {
+                    Ok(specs) => factory_specs.extend(specs),
+                    Err(error) => {
+                        return vec![response_line(&response_failure(
+                            Some(command_id),
+                            "list_saved_sessions",
+                            &format!("{error:#}"),
+                            None,
+                        ))]
+                    }
                 }
             }
-        }
-        for info in &merged {
-            let row =
-                saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger);
-            let mut item = json!({
-                "id": command_id,
-                "type": "session_list_item",
-                "command": "list_saved_sessions",
-                "session": row,
-            });
-            if let Some(active_session_id) = active_session_id {
-                item["activeSessionId"] = json!(active_session_id);
+            for info in &merged {
+                let row =
+                    saved_session_row(info, &persistent_shells, &factory_specs, &self.usage_ledger);
+                let mut item = json!({
+                    "id": command_id,
+                    "type": "session_list_item",
+                    "command": "list_saved_sessions",
+                    "session": row,
+                });
+                if let Some(active_session_id) = active_session_id {
+                    item["activeSessionId"] = json!(active_session_id);
+                }
+                let _ = stream.send((vec![Outbound::Line(item)], false)).await;
             }
-            let _ = stream.send((vec![Outbound::Line(item)], false)).await;
+            infos.append(&mut merged);
         }
-        infos.append(&mut merged);
         // The scan's completion marker: the progress counts DIRECTORY entries while rows
         // only stream for valid files, so the last progress can land short of the total; a
         // consumer waiting for `loaded == total` observes completion on the final frame.

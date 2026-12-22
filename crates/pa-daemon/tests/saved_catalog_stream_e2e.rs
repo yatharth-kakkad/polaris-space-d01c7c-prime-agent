@@ -384,3 +384,95 @@ fn a_paged_catalog_folds_the_newest_page_and_the_cursor_reaches_the_oldest() {
     );
     assert_eq!(sidecar_count(&sessions_dir), FILES);
 }
+
+#[test]
+fn include_children_false_skips_passive_rlm_children_while_default_includes_them() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let agent_dir = dir.path().join("agent");
+    let sessions_dir = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let parent_path = sessions_dir.join("parent-root.jsonl");
+    write_fixture(
+        &sessions_dir,
+        "parent-root",
+        "root chat",
+        1,
+        SystemTime::now(),
+    );
+    let child_dir = agent_dir.join("session-artifacts/parent-root/sub-1");
+    std::fs::create_dir_all(&child_dir).expect("child dir");
+    let child_path = child_dir.join("child-sub.jsonl");
+    std::fs::write(
+        &child_path,
+        format!(
+            "{}
+{}
+",
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "child-sub",
+                "timestamp": "2026-04-01T00:00:00.000Z",
+                "cwd": "/tmp",
+                "rlmDepth": 1,
+                "parentSessionPath": parent_path.to_string_lossy(),
+                "rlmChildId": "sub-1",
+            }),
+            serde_json::json!({
+                "type": "session_info",
+                "id": "n1",
+                "parentId": null,
+                "timestamp": "2026-04-01T00:00:01.000Z",
+                "name": "worker child",
+            }),
+        ),
+    )
+    .expect("write child");
+
+    let ledger = pa_daemon::rlm_ledger::RlmSpawnLedger::new(&agent_dir, &sessions_dir, |_| {});
+    ledger
+        .append_spawn(&pa_daemon::rlm_ledger::RlmSpawnInput {
+            child_id: "sub-1".to_string(),
+            parent: parent_path.to_string_lossy().to_string(),
+            child: child_path.to_string_lossy().to_string(),
+            depth: 1,
+            name: "worker child".to_string(),
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+            subagent_effort: None,
+        })
+        .expect("record spawn");
+
+    let socket = dir.path().join("daemon.sock");
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let mut client = Client::connect(&socket);
+
+    let root_only = list_saved(
+        &mut client,
+        "r1",
+        &serde_json::json!({
+            "type": "list_saved_sessions",
+            "cwd": "/tmp",
+            "includeChildren": false,
+        }),
+    );
+    let root_rows = root_only["sessions"].as_array().expect("sessions");
+    assert_eq!(root_rows.len(), 1, "expected only root row: {root_only}");
+    assert_eq!(root_rows[0]["id"], "parent-root");
+
+    let with_children = list_saved(
+        &mut client,
+        "r2",
+        &serde_json::json!({
+            "type": "list_saved_sessions",
+            "cwd": "/tmp",
+        }),
+    );
+    let all_rows = with_children["sessions"].as_array().expect("sessions");
+    assert_eq!(
+        all_rows.len(),
+        2,
+        "default must still include passive RLM child: {with_children}"
+    );
+}
