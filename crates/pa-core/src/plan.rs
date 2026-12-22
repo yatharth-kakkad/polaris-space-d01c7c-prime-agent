@@ -571,10 +571,15 @@ impl PlanDriver {
             }
             "advance" | "done" | "start" | "move_to" | "skip" | "append" | "insert" | "edit"
             | "remove" => {
-                let existing = self
-                    .plan
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("There is no plan yet; write or set one first."))?;
+                let existing = self.plan.as_ref().ok_or_else(|| {
+                    if matches!(op, "append" | "insert") {
+                        anyhow!(
+                            "No active plan to {op} to (the previous plan may have finished and been cleared); call rlm.plan.write([...]) to start a new plan."
+                        )
+                    } else {
+                        anyhow!("There is no plan yet; write or set one first.")
+                    }
+                })?;
                 let mut drafts = items_to_drafts(&existing.items);
                 match op {
                     "advance" => {
@@ -684,6 +689,12 @@ impl PlanDriver {
                         }
                     }
                     "append" => {
+                        if !drafts.is_empty() && drafts.iter().all(|item| item.status.is_terminal())
+                        {
+                            bail!(
+                                "The previous plan is already finished; call rlm.plan.write([...]) to start a fresh plan instead of appending to a completed one."
+                            );
+                        }
                         let added = normalize_steps(
                             obj.and_then(|map| map.get("items")).unwrap_or(&Value::Null),
                             drafts.len(),
@@ -691,6 +702,12 @@ impl PlanDriver {
                         drafts.extend(added);
                     }
                     "insert" => {
+                        if !drafts.is_empty() && drafts.iter().all(|item| item.status.is_terminal())
+                        {
+                            bail!(
+                                "The previous plan is already finished; call rlm.plan.write([...]) to start a fresh plan instead of inserting into a completed one."
+                            );
+                        }
                         let numbers = obj
                             .and_then(|map| map.get("steps"))
                             .and_then(Value::as_array)
@@ -1197,5 +1214,97 @@ mod tests {
         let done_ctx = format_live_plan_context(&completed, true);
         assert!(done_ctx.contains("status=\"all-completed\""));
         assert!(done_ctx.contains("All 3 previous steps are finished."));
+    }
+
+    #[test]
+    fn append_and_insert_reject_completed_or_cleared_plans() {
+        let mut driver = PlanDriver::new(true);
+
+        // Cleared / absent plan gives a clear hint to start a new plan.
+        let empty_err = driver
+            .apply(
+                &json!({ "op": "append", "items": [{ "content": "New step" }] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(empty_err.contains("No active plan to append to"));
+        assert!(empty_err.contains("rlm.plan.write"));
+
+        // Active unfinished plan still accepts append and insert normally.
+        driver
+            .apply(
+                &json!({
+                    "items": [
+                        { "content": "Step 1", "status": "completed" },
+                        { "content": "Step 2", "status": "in_progress" }
+                    ]
+                }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+        let appended = driver
+            .apply(
+                &json!({ "op": "append", "items": [{ "content": "Step 3" }] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .unwrap();
+        assert_eq!(appended.items.len(), 3);
+
+        // Once every step is terminal (completed or skipped), append and insert are rejected.
+        driver
+            .apply(
+                &json!({ "op": "done", "steps": [2] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+        driver
+            .apply(
+                &json!({ "op": "skip", "steps": [3], "reason": "not needed" }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap();
+
+        let append_err = driver
+            .apply(
+                &json!({ "op": "append", "items": [{ "content": "Next task" }] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(append_err.contains("already finished"));
+        assert!(append_err.contains("rlm.plan.write"));
+
+        let insert_err = driver
+            .apply(
+                &json!({ "op": "insert", "steps": [4], "items": [{ "content": "Next task" }] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(insert_err.contains("already finished"));
+        assert!(insert_err.contains("rlm.plan.write"));
+
+        // Writing a fresh plan still works cleanly.
+        let fresh = driver
+            .apply(
+                &json!({ "op": "write", "items": [{ "content": "Fresh plan step" }] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .unwrap();
+        assert_eq!(fresh.items.len(), 1);
+        assert_eq!(fresh.items[0].content, "Fresh plan step");
     }
 }
