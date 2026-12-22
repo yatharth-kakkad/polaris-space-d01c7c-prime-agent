@@ -240,6 +240,9 @@ pub struct Worker {
     /// Whole-session replacements are one serialized critical section:
     /// the swap must move the worker onto the replacement as one unit.
     pub(crate) replacement_gate: tokio::sync::Mutex<()>,
+    /// One-shot gate for best-effort auto-titling of an unnamed root chat on
+    /// its first user prompt (at most one attempt per worker).
+    pub(crate) auto_title_attempted: std::sync::atomic::AtomicBool,
 }
 
 /// The kernel cron wiring the worker hands its session engine: the shared
@@ -1109,6 +1112,7 @@ impl Worker {
             experiment_board_driver,
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
+            auto_title_attempted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

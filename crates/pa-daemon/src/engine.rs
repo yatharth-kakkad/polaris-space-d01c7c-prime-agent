@@ -603,6 +603,17 @@ pub trait SessionEngine: Send + Sync {
         let _ = global;
         Ok(json!({ "maxDepth": max_depth, "source": "chat", "globalSaved": false }))
     }
+
+    /// Generate a concise title for a newly-started unnamed root chat from its
+    /// first user prompt (best-effort; returns `None` on failure or when
+    /// unsupported). The default returns `None` so offline/scripted test
+    /// engines never issue network calls.
+    fn generate_auto_title<'a>(
+        &'a self,
+        _prompt: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        Box::pin(async { None })
+    }
 }
 
 #[cfg(test)]

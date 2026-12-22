@@ -93,7 +93,7 @@ impl Worker {
         }
         let (done_tx, done_rx) = oneshot::channel();
         let mut started = None;
-        let (snapshot, queued_behind_work) = {
+        let (snapshot, queued_behind_work, auto_title_target) = {
             let mut core = self.core.lock().unwrap();
             // TS commits before accepting the prompt into its action queue.
             // Hold the queue lock across this transition and enqueue so a
@@ -108,6 +108,28 @@ impl Worker {
                     );
                 }
             }
+            let auto_title_target = if custom_message.is_none()
+                && pa_core::session_engine::auto_title::should_auto_title_prompt(message)
+                && core.rlm_depth == 0
+                && core.store.as_ref().is_some_and(|store| {
+                    store.session_name().is_none() && store.message_count() == 0
+                })
+                && self
+                    .auto_title_attempted
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    )
+                    .is_ok()
+            {
+                core.store
+                    .as_ref()
+                    .map(|store| (core.generation.clone(), store.session_id().to_string()))
+            } else {
+                None
+            };
             // An idle session runs the prompt immediately: the lane is the
             // work hand-off, not a queue, so the projection did not change
             // (TS prompt admission with queueIfBusy=false never queues).
@@ -170,8 +192,11 @@ impl Worker {
                 Lane::FollowUp => enqueue_priority(&mut core.follow_up, item),
             }
             let snapshot = Self::snapshot_locked(&core);
-            (snapshot, queued_behind_work)
+            (snapshot, queued_behind_work, auto_title_target)
         };
+        if let Some((expected_generation, expected_session_id)) = auto_title_target {
+            self.spawn_auto_title(message, expected_generation, expected_session_id);
+        }
         // The admission checkpoint: the admitted prompt is undelivered
         // live work until its turn settles.
         self.checkpoint_queue(QueueCheckpoint::Admitted {

@@ -1463,6 +1463,68 @@ impl Worker {
         )
     }
 
+    /// Spawn a fire-and-forget task to generate and apply a concise title for a
+    /// brand-new unnamed root chat from its first user prompt.
+    pub(crate) fn spawn_auto_title(
+        &self,
+        prompt: &str,
+        expected_generation: String,
+        expected_session_id: String,
+    ) {
+        let prompt = prompt.to_string();
+        let core = std::sync::Arc::clone(&self.core);
+        let engine = std::sync::Arc::clone(&self.engine);
+        let events = std::sync::Arc::clone(&self.events);
+        let user_bash = std::sync::Arc::clone(&self.user_bash);
+        let roster_delta_sequence = std::sync::Arc::clone(&self.roster_delta_sequence);
+        let worker_instance_id = self.config.worker_instance_id.clone();
+        tokio::spawn(async move {
+            let Some(raw_title) = engine.generate_auto_title(&prompt).await else {
+                return;
+            };
+            let Some(title) = pa_core::session_engine::auto_title::sanitize_auto_title(&raw_title)
+            else {
+                return;
+            };
+            let (mut core_guard, inputs) =
+                super::summary::SummaryInputs::lock(&core, engine.as_ref(), &user_bash);
+            if core_guard.generation != expected_generation {
+                return;
+            }
+            let eligible = core_guard.store.as_ref().is_some_and(|store| {
+                store.session_id() == expected_session_id && store.session_name().is_none()
+            });
+            if !eligible {
+                return;
+            }
+            if let Some(store) = core_guard.store.as_mut() {
+                if store
+                    .persist_entry("session_info", json!({ "name": title }))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let mut summary = super::summary::session_summary(&core_guard, inputs);
+            let rename_sequence =
+                roster_delta_sequence.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            summary.roster_delta_sequence = Some(rename_sequence);
+            summary.worker_instance_id =
+                (!worker_instance_id.is_empty()).then_some(worker_instance_id);
+            // First-time naming emits `session_info_changed` (which also wakes
+            // the roster feed) and leaves zero `session_renamed` transcript row.
+            super::emit_worker_event_locked(
+                &mut core_guard,
+                &events,
+                serde_json::json!({ "type": "session_info_changed", "name": title }),
+            );
+            drop(core_guard);
+            if let Ok(summary_value) = serde_json::to_value(&summary) {
+                engine.set_session_summary(summary_value);
+            }
+        });
+    }
+
     pub(crate) fn handle_worker_notify_file_shifted(&self, payload: &Value) -> DaemonResponse {
         let Some(changes_value) = payload.get("changes") else {
             return response_failure(

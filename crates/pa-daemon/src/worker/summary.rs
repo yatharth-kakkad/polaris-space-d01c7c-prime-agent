@@ -686,7 +686,7 @@ pub(crate) struct SummaryInputs {
 }
 
 impl SummaryInputs {
-    fn lock<'a>(
+    pub(crate) fn lock<'a>(
         core: &'a Mutex<SessionCore>,
         engine: &dyn SessionEngine,
         user_bash: &crate::user_bash::UserBash,

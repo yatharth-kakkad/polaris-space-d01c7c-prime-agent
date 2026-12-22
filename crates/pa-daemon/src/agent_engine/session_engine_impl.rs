@@ -1689,6 +1689,59 @@ impl SessionEngine for AgentSessionEngine {
             }
         }
     }
+
+    fn generate_auto_title<'a>(
+        &'a self,
+        prompt: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+        if self.config.faux_script.is_some() {
+            return Box::pin(async { None });
+        }
+        let prompt = prompt.to_string();
+        Box::pin(async move {
+            let weak = self
+                .self_weak
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let (model, api_key) = if let Some(engine) = weak.and_then(|weak| weak.upgrade()) {
+                tokio::task::spawn_blocking(move || {
+                    let model = engine.session_model().ok()?;
+                    Some(engine.resolve_request_target(model))
+                })
+                .await
+                .ok()??
+            } else {
+                let model = self.session_model().ok()?;
+                self.resolve_request_target(model)
+            };
+            let auxiliary = pa_core::session_engine::auxiliary_model::AuxiliaryModelContext {
+                cwd: self.cwd(),
+                agent_dir: self.config.agent_dir.clone(),
+            };
+            let session_id = self
+                .own_summary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .and_then(|summary| {
+                    summary
+                        .get("sessionId")
+                        .or_else(|| summary.get("activeSessionId"))
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                })
+                .map(str::to_string);
+            pa_core::session_engine::auto_title::generate_session_title(
+                &prompt,
+                &model,
+                api_key.as_deref(),
+                Some(&auxiliary),
+                session_id.as_deref(),
+            )
+            .await
+        })
+    }
 }
 
 /// The daemon-log line for an injected custom row that failed to parse:

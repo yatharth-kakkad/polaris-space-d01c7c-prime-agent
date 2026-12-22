@@ -1,0 +1,318 @@
+//! Best-effort auto-titling for brand-new unnamed root sessions from their
+//! first user prompt. Runs out-of-band over SSE via the configured
+//! `auxiliaryModel` (falling back to the session model) so it adds zero
+//! latency to user turns and never interferes with Codex WebSockets.
+
+use std::time::Duration;
+
+use pa_types::ai::{
+    minimum_reasoning, AssistantContentBlock, Context, Message, Model, StopReason, UserContent,
+    UserMessage,
+};
+
+use super::auxiliary_model::{
+    resolve_auxiliary_model, session_fallback_with_headers, AuxiliaryModelContext,
+};
+
+const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate a concise 2-6 word title describing the user's request. Reply with only the title in plain text—no quotes, markdown, or trailing punctuation.";
+
+const MAX_TITLE_CHARS: usize = 60;
+const MAX_PROMPT_CHARS: usize = 1_200;
+const AUTO_TITLE_REQUIRED_CONTEXT_TOKENS: u64 = 2_000;
+const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTO_TITLE_MAX_TOKENS: u64 = 48;
+const AUTO_TITLE_REASONING_MAX_TOKENS: u64 = 128;
+
+/// Whether a user prompt is eligible for automatic session titling:
+/// non-empty after trimming and not a slash command (`/help`, `/compact`, …).
+#[must_use]
+pub fn should_auto_title_prompt(message: &str) -> bool {
+    let trimmed = message.trim();
+    !trimmed.is_empty() && !trimmed.starts_with('/')
+}
+
+/// Normalize a raw model-generated title into a short, clean single-line
+/// session name: first non-empty line, markdown/quote/prefix wrappers
+/// stripped, whitespace collapsed, trailing sentence punctuation removed,
+/// and truncated to at most 60 characters on a word boundary.
+#[must_use]
+pub fn sanitize_auto_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut s = first_line;
+    loop {
+        let before = s;
+        s = s.trim();
+        // Strip markdown heading prefixes (`#`, `##`, …) and list bullets (`- `, `* `).
+        if let Some(rest) = s.strip_prefix('#') {
+            s = rest.trim_start_matches('#').trim_start();
+        }
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("> "))
+        {
+            s = rest.trim_start();
+        }
+        // Strip leading `Title:` label (case-insensitive).
+        if s.len() >= 6 && s.is_char_boundary(6) && s[..6].eq_ignore_ascii_case("title:") {
+            s = s[6..].trim();
+        }
+        // Strip matching outer wrappers (bold, quotes, backticks, smart quotes).
+        for (open, close) in [
+            ("**", "**"),
+            ("__", "__"),
+            ("\"", "\""),
+            ("'", "'"),
+            ("`", "`"),
+            ("\u{201c}", "\u{201d}"),
+            ("\u{2018}", "\u{2019}"),
+            ("*", "*"),
+        ] {
+            if s.len() >= open.len() + close.len() {
+                if let Some(inner) = s
+                    .strip_prefix(open)
+                    .and_then(|rest| rest.strip_suffix(close))
+                {
+                    s = inner.trim();
+                }
+            }
+        }
+        // Also strip stray unclosed quotes/backticks (e.g. from token truncation).
+        s = s.trim_matches(['"', '`', '\u{201c}', '\u{201d}']).trim();
+        s = s.trim_end_matches(['.', '!', '?', ':', ';']).trim();
+        if s == before {
+            break;
+        }
+    }
+
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+
+    let truncated = truncate_on_word_boundary(&collapsed, MAX_TITLE_CHARS);
+    let cleaned = truncated
+        .trim()
+        .trim_end_matches(['.', '!', '?', ':', ';', ','])
+        .trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+fn truncate_on_word_boundary(text: &str, max_chars: usize) -> &str {
+    let Some((byte_idx, next_char)) = text.char_indices().nth(max_chars) else {
+        return text;
+    };
+    let prefix = &text[..byte_idx];
+    if next_char.is_whitespace() {
+        return prefix.trim_end();
+    }
+    match prefix.rfind(char::is_whitespace) {
+        Some(ws_idx) if ws_idx > 0 => prefix[..ws_idx].trim_end(),
+        _ => prefix,
+    }
+}
+
+/// Generate a concise session title for `prompt` using the auxiliary model
+/// (or the session model as fallback). Best-effort: returns `None` silently
+/// on any error, timeout, or unusable reply.
+pub async fn generate_session_title(
+    prompt: &str,
+    session_model: &Model,
+    session_api_key: Option<&str>,
+    auxiliary: Option<&AuxiliaryModelContext>,
+    session_id: Option<&str>,
+) -> Option<String> {
+    if !should_auto_title_prompt(prompt) {
+        return None;
+    }
+    let truncated_prompt = truncate_chars(prompt.trim(), MAX_PROMPT_CHARS).to_string();
+
+    let resolved = match auxiliary {
+        Some(context) => {
+            let ctx = context.clone();
+            let model = session_model.clone();
+            let api_key = session_api_key.map(str::to_string);
+            let fallback_api_key = api_key.clone();
+            tokio::task::spawn_blocking(move || {
+                resolve_auxiliary_model(
+                    &ctx,
+                    "session title",
+                    &model,
+                    api_key.as_deref(),
+                    Some(AUTO_TITLE_REQUIRED_CONTEXT_TOKENS),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                session_fallback_with_headers(context, session_model, fallback_api_key)
+            })
+        }
+        None => super::auxiliary_model::ResolvedAuxiliaryModel {
+            model: session_model.clone(),
+            api_key: session_api_key.map(str::to_string),
+            headers: session_model.headers.clone(),
+        },
+    };
+
+    let context = Context {
+        system_prompt: Some(AUTO_TITLE_SYSTEM_PROMPT.to_string()),
+        messages: vec![Message::User(UserMessage {
+            content: UserContent::Text(truncated_prompt),
+            timestamp: 0,
+            rest: serde_json::Map::default(),
+        })],
+        tools: None,
+    };
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let reasoning = minimum_reasoning(&resolved.model);
+    let max_tokens = if reasoning.is_some() {
+        AUTO_TITLE_REASONING_MAX_TOKENS
+    } else {
+        AUTO_TITLE_MAX_TOKENS
+    };
+    let mut stream_options =
+        pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
+            signal: Some(cancel),
+            max_tokens: Some(max_tokens),
+            api_key: resolved.api_key,
+            session_id: session_id.map(str::to_string),
+            // One-off title prompt rides SSE: never interferes with a Codex WebSocket.
+            transport: Some(pa_ai::types::Transport::Sse),
+            headers: resolved
+                .headers
+                .map(|headers| headers.into_iter().collect()),
+            ..Default::default()
+        });
+    stream_options.reasoning = reasoning;
+
+    let response = tokio::time::timeout(
+        AUTO_TITLE_TIMEOUT,
+        pa_ai::complete_simple(&resolved.model, &context, Some(stream_options)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if matches!(
+        response.stop_reason,
+        StopReason::Error | StopReason::Aborted | StopReason::ToolUse
+    ) {
+        return None;
+    }
+
+    let text = response
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    sanitize_auto_title(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_quotes_backticks_and_markdown_prefixes() {
+        assert_eq!(
+            sanitize_auto_title("\"Fix login redirect loop.\""),
+            Some("Fix login redirect loop".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("'Debug OAuth refresh!'"),
+            Some("Debug OAuth refresh".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("`Refactor worker queue?`"),
+            Some("Refactor worker queue".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("### Title: Fix daemon startup race:"),
+            Some("Fix daemon startup race".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("- **Add auto-rename support**;"),
+            Some("Add auto-rename support".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("* Inspect memory footprint..."),
+            Some("Inspect memory footprint".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_takes_first_non_empty_line_and_collapses_whitespace() {
+        let raw = "\n   \n  Fix   build\t\tfailure  \nSecond line ignored\n";
+        assert_eq!(
+            sanitize_auto_title(raw),
+            Some("Fix build failure".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_preserves_internal_apostrophes() {
+        assert_eq!(
+            sanitize_auto_title("Don't break user's session."),
+            Some("Don't break user's session".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_rejects_empty_and_punctuation_only() {
+        assert_eq!(sanitize_auto_title(""), None);
+        assert_eq!(sanitize_auto_title("   \n\t  "), None);
+        assert_eq!(sanitize_auto_title("\"\"..."), None);
+        assert_eq!(sanitize_auto_title("Title:   "), None);
+        assert_eq!(sanitize_auto_title("###   "), None);
+    }
+
+    #[test]
+    fn sanitize_truncates_on_word_boundary_at_60_chars() {
+        let long =
+            "Investigate intermittent timeout when reconnecting to the supervisor socket after sleep";
+        let title = sanitize_auto_title(long).expect("non-empty title");
+        assert!(title.chars().count() <= MAX_TITLE_CHARS);
+        assert_eq!(
+            title,
+            "Investigate intermittent timeout when reconnecting to the"
+        );
+    }
+
+    #[test]
+    fn sanitize_truncates_single_long_token_safely_on_utf8_boundary() {
+        let long_cjk = "あ".repeat(75);
+        let title = sanitize_auto_title(&long_cjk).expect("non-empty title");
+        assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn should_auto_title_skips_slash_commands_and_empty_prompts() {
+        assert!(!should_auto_title_prompt(""));
+        assert!(!should_auto_title_prompt("   \n\t "));
+        assert!(!should_auto_title_prompt("/help"));
+        assert!(!should_auto_title_prompt("  /compact keep summary"));
+        assert!(!should_auto_title_prompt("/goal finish tests"));
+        assert!(should_auto_title_prompt("Fix the failing unit test"));
+        assert!(should_auto_title_prompt(
+            "  Explain crates/pa-daemon/src/worker.rs"
+        ));
+    }
+}
