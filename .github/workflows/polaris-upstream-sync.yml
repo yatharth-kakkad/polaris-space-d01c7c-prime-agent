@@ -298,20 +298,33 @@ jobs:
                   "--label", CONFLICT_LABEL,
                   "--limit", "1",
                   "--json", "number,body",
+                  check=False,
               )
-              existing = json.loads(existing_res.stdout)
+              if existing_res.returncode != 0:
+                  print(
+                      f"::warning::Skipping conflict issue creation/update (Issues may be disabled on {GH_REPO}): "
+                      f"{existing_res.stderr.strip() or existing_res.stdout.strip()}"
+                  )
+                  return
+              existing = json.loads(existing_res.stdout or "[]")
               if existing:
                   number = str(existing[0]["number"])
                   old_body = existing[0].get("body") or ""
                   if marker in old_body:
                       print(f"Conflict issue #{number} already tracks {upstream_tag} @ {polaris_tip[:12]}; skipping duplicate update.")
                       return
-                  gh("issue", "edit", number, "--repo", GH_REPO, "--title", title, "--body", body)
-                  gh(
+                  edit_res = gh("issue", "edit", number, "--repo", GH_REPO, "--title", title, "--body", body, check=False)
+                  if edit_res.returncode != 0:
+                      print(f"::warning::Failed to update conflict issue #{number}: {edit_res.stderr.strip()}")
+                      return
+                  comment_res = gh(
                       "issue", "comment", number,
                       "--repo", GH_REPO,
                       "--body", f"Updated conflict report for `{upstream_tag}` (`{upstream_commit[:12]}`) against `{POLARIS_BRANCH}` `{polaris_tip[:12]}` ({RUN_URL}).",
+                      check=False,
                   )
+                  if comment_res.returncode != 0:
+                      print(f"::warning::Failed to comment on conflict issue #{number}: {comment_res.stderr.strip()}")
                   print(f"Updated existing conflict issue #{number}.")
               else:
                   create_res = gh(
@@ -320,7 +333,14 @@ jobs:
                       "--title", title,
                       "--label", CONFLICT_LABEL,
                       "--body", body,
+                      check=False,
                   )
+                  if create_res.returncode != 0:
+                      print(
+                          f"::warning::Could not open conflict issue (Issues may be disabled on {GH_REPO}): "
+                          f"{create_res.stderr.strip() or create_res.stdout.strip()}"
+                      )
+                      return
                   print(f"Opened conflict issue: {create_res.stdout.strip()}")
 
           # Configure bot committer identity for automated rebase commits.
@@ -1044,7 +1064,10 @@ jobs:
       - name: Close open upstream-sync-conflict issue after clean sync
         run: |
           set -euo pipefail
-          open_issues="$(gh issue list --repo "${GH_REPO}" --state open --label upstream-sync-conflict --json number --jq '.[].number')"
+          if ! open_issues="$(gh issue list --repo "${GH_REPO}" --state open --label upstream-sync-conflict --json number --jq '.[].number' 2>&1)"; then
+            echo "::warning::Skipping conflict issue cleanup (Issues may be disabled on ${GH_REPO}): ${open_issues}"
+            exit 0
+          fi
           for num in ${open_issues}; do
             gh issue close "${num}" \
               --repo "${GH_REPO}" \

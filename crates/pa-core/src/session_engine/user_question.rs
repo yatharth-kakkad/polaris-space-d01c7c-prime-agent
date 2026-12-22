@@ -371,10 +371,13 @@ mod tests {
             fields.class,
             pa_types::inbox_notice::INBOX_CLASS_USER_QUESTION
         );
-        assert_eq!(fields.sender.as_deref(), Some("uq_42"));
+        assert_eq!(fields.sender, None);
         assert!(fields.text.contains("kind=\"user_question_resolved\""));
         assert!(fields.text.contains("staging"));
         assert_eq!(fields.meta["questionId"], "uq_42");
         assert_eq!(fields.meta["dismissed"], false);
+        let inbox = crate::session_engine::inbox::SessionInbox::in_memory();
+        let stored = inbox.push(fields, 1_700_000_000_000);
+        assert_eq!(stored.key(), Some("uq_42"));
     }
 }

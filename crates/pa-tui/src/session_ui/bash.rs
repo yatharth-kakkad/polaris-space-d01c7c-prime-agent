@@ -473,10 +473,9 @@ impl SessionUi {
         // execution indicator, flushed into the transcript when the turn settles.
         self.user_bash_counter += 1;
         let id = format!("user-bash-{}", self.user_bash_counter);
-        let mut card =
+        let card =
             crate::bash_card::BashExecutionCard::new_running(&id, command, exclude_from_context);
-        card.suppress_leading_space = matches!(view.chat.last(), Some(ChatEntry::AgentMessage(_)));
-        if self.turn_active {
+        if self.run_busy() {
             view.pending_bash.push(card);
         } else {
             view.push_entry(ChatEntry::BashExecution(Box::new(card)));

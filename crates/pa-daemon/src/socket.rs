@@ -324,18 +324,6 @@ impl Drop for SupervisorSocketGuard {
         }
     }
 }
-
-/// Restrict the bound socket file to its owner (Unix mode 0o600; Windows
-/// named pipes use ACLs on the pipe object instead).
-///
-/// # Errors
-///
-/// Returns an error if restricting the socket file permissions fails.
-pub fn restrict_socket_path(path: &Path) -> Result<()> {
-    pa_core::platform::perms::restrict_file(path)
-        .map_err(|error| anyhow::anyhow!("restrict daemon socket {}: {error}", path.display()))
-}
-
 /// The bind-capture gap seam (the `PA_DAEMON_EVENT_LOG` seam family): a
 /// replacement landing between the bind and the bind-time identity capture
 /// poisons the captured identity - the exact residual the

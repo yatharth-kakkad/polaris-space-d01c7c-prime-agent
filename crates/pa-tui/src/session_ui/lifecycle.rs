@@ -7,9 +7,9 @@ use super::{
     CompactionAbortNote, CompactionReason, CompactionState, Context, DaemonClient, DaemonCommand,
     DockFold, Duration, GoalView, HashSet, InteractiveOptions, LoaderTokenTracker, Map,
     ModelCatalogUpdate, Overlay, PromptOrder, PromptSubmitNote, ReattachOutcome, RebuildKind,
-    RecoveryKind, ReloadNote, Result, ResyncBash, SessionSelection, SessionUi, ShareNote,
-    TranscriptPageNote, UpdateNote, Value, EXIT_DETACH_TIMEOUT_MS, EXIT_STATS_TIMEOUT_MS,
-    UI_REQUEST_TIMEOUT_MS,
+    RecoveryKind, ReloadNote, Result, ResyncBash, RunEvent, RunState, SessionSelection, SessionUi,
+    ShareNote, TranscriptPageNote, UpdateNote, Value, EXIT_DETACH_TIMEOUT_MS,
+    EXIT_STATS_TIMEOUT_MS, UI_REQUEST_TIMEOUT_MS,
 };
 
 impl SessionUi {
@@ -64,6 +64,8 @@ impl SessionUi {
             attach_cursor_present: false,
             session_name: None,
             cwd: options.cwd.clone(),
+            session_cwd: options.cwd.clone(),
+            resume_changed: false,
             session_dir: options.session_dir.clone(),
             script_path: options.script_path.clone(),
             model_selection: options.model_selection.clone(),
@@ -113,13 +115,11 @@ impl SessionUi {
             queue_selection: crate::queued::QueueSelection::default(),
             context: None,
             list_rows: Vec::new(),
-            turn_active: false,
-            run_open: false,
+            run_state: RunState::Idle,
+            pending_run_streaming: None,
             run_outcome: crate::program_status::Status::Done,
             outcome_after_compaction: None,
             settled: None,
-            turn_ends_seen: 0,
-            last_prompt_turn_end: 0,
             steering_mode: "all".to_string(),
             streaming_index: None,
             working_tokens: LoaderTokenTracker::default(),
@@ -422,7 +422,6 @@ impl SessionUi {
                 .unwrap_or(false),
         );
         let reconstructed = reconstruct(&attach);
-        let mounted_session_changes = previous != attach.active_session_id;
         self.active_session_id = attach.active_session_id;
         // Retire the superseded id's subscription now, addressed by the captured previous id (the
         // detach must target the OLD address, not the newly adopted one).
@@ -451,13 +450,8 @@ impl SessionUi {
         self.session_name.clone_from(&reconstructed.session_name);
         self.service_tier.clone_from(&reconstructed.service_tier);
         self.pending_model_fallback_message = reconstructed.model_fallback_message;
-        self.session_file = attach
-            .snapshot
-            .get("state")
-            .and_then(|state| state.get("sessionFile"))
-            .and_then(Value::as_str)
-            .filter(|file| !file.is_empty())
-            .map(str::to_string);
+        self.sync_resume_target(state);
+        self.resume_changed = true;
         // The subagent summary follows the fresh session's family; the focus
         // returns to the editor.
         self.roster.clear();
@@ -529,18 +523,9 @@ impl SessionUi {
             .and_then(|state| state.get("isStreaming"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        self.turn_active = streaming;
-        self.run_open = streaming;
+        self.pending_run_streaming = Some(streaming);
         self.run_outcome = crate::program_status::Status::Done;
         self.streaming_index = None;
-        // The turn-end watermark restarts only when the mounted session CHANGES: an end owed by the
-        // detached session's stream must not pin the watermark (without the reset a later prompt's
-        // ack would re-arm `turn_active` against an end count that can never catch up); a
-        // SAME-SESSION rebind keeps the counters, or in-flight acks orphan the same way.
-        if mounted_session_changes {
-            self.turn_ends_seen = 0;
-            self.last_prompt_turn_end = 0;
-        }
         // The stash state follows the stable id of the session now rendered: the initial attach and
         // every in-place switch rebind through here.
         let stash_session_id = self.session_id.clone();
@@ -783,16 +768,8 @@ impl SessionUi {
                 }
             }
         }
-        // An attached turn that survived the re-attach keeps its loader; the re-mounted loader
-        // anchors at the LAST HUMAN PROMPT (the operator's 2026-09-28 rule).
-        if self.turn_active {
-            let anchor = self
-                .loader_anchor_ms
-                .and_then(Self::loader_anchor_instant)
-                .unwrap_or_else(std::time::Instant::now);
-            self.start_loader_at(view, anchor);
-        } else {
-            view.working = None;
+        if let Some(streaming) = self.pending_run_streaming.take() {
+            self.apply_run_event(RunEvent::Attached { streaming }, view);
         }
         view.follow();
         // An open `/heartbeats` picker follows the rebuilt session's catalog — otherwise a rebind
@@ -804,6 +781,23 @@ impl SessionUi {
         // suppresses it, every rebuild into an empty chat keeps it.
         view.splash_suppressed = !view.chat.is_empty();
         self.dirty = true;
+    }
+
+    pub(super) fn sync_resume_target(&mut self, state: Option<&Value>) {
+        let file = state
+            .and_then(|s| s.get("sessionFile"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cwd = state
+            .and_then(|s| s.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map_or(self.cwd.as_path(), std::path::Path::new);
+        if file != self.session_file.as_deref() || cwd != self.session_cwd {
+            self.session_file = file.map(str::to_owned);
+            self.session_cwd = cwd.to_owned();
+            self.resume_changed = true;
+        }
     }
 
     /// Refresh context usage from `get_session_stats`: tokens, context window,
@@ -1490,6 +1484,34 @@ mod backfill_tests {
         .expect("mock session open completes within ten seconds");
     }
 
+    #[tokio::test]
+    async fn resume_follows_replacements_in_the_attached_worker_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("resume.sock");
+        let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+        assert!(session.resume_changed);
+        assert!(session.session_file.is_none());
+        session.resume_changed = false;
+        let update = |id, file| {
+            json!({"agentId":id, "summary":{
+                "activeSessionId": id, "cwd": "/work", "sessionFile":file
+            }})
+        };
+        session.apply_roster_update(vec![update("other", "/other.jsonl")], vec![], false);
+        assert!(!session.resume_changed);
+        let id = session.active_session_id.clone();
+        for file in ["/original.jsonl", "/fork.jsonl"] {
+            let row = update(&id, file);
+            session.apply_roster_update(vec![row.clone()], vec![], false);
+            assert!(std::mem::take(&mut session.resume_changed));
+            assert_eq!(session.session_file.as_deref(), Some(file));
+            assert_eq!(session.session_cwd, std::path::Path::new("/work"));
+            session.apply_roster_update(vec![row], vec![], false);
+            assert!(!session.resume_changed);
+        }
+        server.abort();
+    }
+
     /// Every successful attach clears an expired re-attach window's failure: the flag is
     /// per-connection, so a recovered connection must not keep refusing submits.
     #[tokio::test]
@@ -1743,5 +1765,65 @@ mod backfill_tests {
         })
         .await
         .expect("failed set_theme test completes within ten seconds");
+    }
+
+    #[tokio::test]
+    async fn program_status_preserves_run_states_and_reports_blocking_overlays() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("status.sock");
+            let (mut session, server) = mock_session(&socket, mpsc::unbounded_channel().0).await;
+            let mut view = AgentView::new(crate::theme::Theme::builtin(
+                "prime",
+                crate::theme::ColorMode::TrueColor,
+            ));
+
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Idle
+            );
+
+            session.run_state = RunState::Running;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Working
+            );
+
+            let mut panel = crate::auth_panel::AuthPanel::new("Login");
+            panel.show_auth_url("https://example.com/".into(), None);
+            view.overlay = Some(Overlay::AuthPanel(panel));
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Blocked(crate::program_status::BlockedKind::Auth)
+            );
+            view.overlay = None;
+            session.run_state = RunState::Idle;
+            session.settled = Some(crate::program_status::Status::Done);
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
+            );
+
+            view.overlay = Some(Overlay::Confirm {
+                panel: crate::confirm::ConfirmPanel::yes_no("Import session", "Replace current?"),
+                pending: crate::session_ui::PendingConfirm::Update,
+            });
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Blocked(
+                    crate::program_status::BlockedKind::Permission
+                )
+            );
+            view.overlay = None;
+            assert_eq!(
+                session.program_status(&view),
+                crate::program_status::Status::Done
+            );
+
+            drop(session);
+            server.abort();
+        })
+        .await
+        .expect("program_status test completes within ten seconds");
     }
 }
