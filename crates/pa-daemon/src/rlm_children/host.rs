@@ -430,6 +430,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 turn.running.then_some(turn.completed)
             };
             tokio::spawn(async move {
+                let _waiter_guard = super::WaiterGuard::enter(&watcher_this.active_waiters);
                 if refine_child {
                     wait_for_prompt_state(&watcher_record, PromptWait::Release, None).await;
                 } else if let Some(generation) = spawning_turn {
@@ -798,6 +799,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
+            let _waiter_guard = super::WaiterGuard::enter(&this.active_waiters);
             // Resolve targets outside the registry lock: `resolve_record`
             // takes it too, and the tokio mutex is not re-entrant.
             let mut records: Vec<Arc<Mutex<ChildRecord>>> = if targets.is_empty() {

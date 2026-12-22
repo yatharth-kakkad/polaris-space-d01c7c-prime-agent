@@ -69,6 +69,15 @@ fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) 
             roster_delta_sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         });
     crate::roster_activity::spawn_roster_activity_watch(&events, roster_pushes.clone());
+    let side_questions = Arc::new(crate::side_question::SideQuestionManager::new(
+        Arc::clone(&engine),
+        Arc::clone(&events),
+        "feed-session".to_string(),
+    ));
+    let user_questions = Arc::new(crate::user_questions::UserQuestionManager::new(
+        "feed-session".to_string(),
+        Arc::clone(&events),
+    ));
     TurnRunner {
         recovery: Arc::new(Mutex::new(None)),
         core,
@@ -81,6 +90,8 @@ fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) 
         active_session_id: "feed-session".to_string(),
         roster_pushes,
         user_bash: std::sync::Arc::new(crate::user_bash::UserBash::new()),
+        user_questions,
+        side_questions,
         passivation: crate::worker::turn::PassivationContext {
             agent_dir: std::path::PathBuf::from("/tmp"),
             link: Arc::new(crate::supervisor_link::SupervisorLink::new(

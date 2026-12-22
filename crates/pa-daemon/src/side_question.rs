@@ -47,6 +47,27 @@ impl SideQuestionManager {
         }
     }
 
+    /// Whether any side question run is currently in flight on this session.
+    pub(crate) fn has_active_runs(&self) -> bool {
+        !self.runs.lock().unwrap().is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_run(&self, id: &str) {
+        self.runs.lock().unwrap().insert(
+            id.to_string(),
+            SideQuestionRun {
+                client_id: "test-client".to_string(),
+                abort: pa_agent::abort::AbortController::new(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_test_run(&self, id: &str) {
+        self.runs.lock().unwrap().remove(id);
+    }
+
     /// `start_side_question`: one run per client per session; the response
     /// acknowledges before the run answers, results stream as `side_question_event` frames.
     pub(crate) fn start(&self, payload: &Value) -> DaemonResponse {

@@ -27,6 +27,10 @@ pub(super) struct TurnRunner {
     pub(super) roster_pushes: crate::roster_activity::RosterPushQueue,
     /// The idle passivation's live-bash gate.
     pub(super) user_bash: std::sync::Arc<crate::user_bash::UserBash>,
+    /// The idle passivation's pending user-question (`rlm.ask`) gate.
+    pub(super) user_questions: std::sync::Arc<crate::user_questions::UserQuestionManager>,
+    /// The idle passivation's active side-question gate.
+    pub(super) side_questions: std::sync::Arc<crate::side_question::SideQuestionManager>,
     pub(super) passivation: PassivationContext,
     /// The shared pane-reporter slot (the Worker's `herdr` field): the
     /// runner reads it at every boundary so a create-time rebind is always
@@ -286,10 +290,11 @@ impl TurnRunner {
     /// fresh-snapshot fence — so this window only decides whether to
     /// arm.
     pub(super) fn idle_passivation_window(&self) -> Option<std::time::Duration> {
-        let (attached, compacting, shutdown, queued, last_activity, cwd) = {
+        let (evictable_clients, persisted, compacting, shutdown, queued, last_activity, cwd) = {
             let core = self.core.lock().unwrap();
             (
-                core.attached_client_ids.is_empty(),
+                core.eviction_blocking_client_ids.is_empty(),
+                core.store.is_some(),
                 core.compacting,
                 core.shutdown_requested,
                 // Queued work lives only on this resident worker, so
@@ -306,12 +311,15 @@ impl TurnRunner {
                 core.cwd.clone(),
             )
         };
-        if !attached || compacting || shutdown || queued {
+        if !evictable_clients || !persisted || compacting || shutdown || queued {
             return None;
         }
-        // A live background bash keeps the worker resident (a snapshot
-        // cannot resurrect a live process).
-        if self.user_bash.is_running() {
+        // A live background bash, pending user question, or active side question
+        // keeps the worker resident (revival cannot restore live in-memory state).
+        if self.user_bash.is_running()
+            || !self.user_questions.list().is_empty()
+            || self.side_questions.has_active_runs()
+        {
             return None;
         }
         let settings =
@@ -331,10 +339,11 @@ impl TurnRunner {
     /// Re-check the gates on a fresh snapshot, then ask the supervisor
     /// for the graceful stop. A failed request leaves the worker resident.
     pub(super) async fn maybe_request_idle_passivation(&self) {
-        let (attached, compacting, shutdown, queued, last_activity, cwd) = {
+        let (evictable_clients, persisted, compacting, shutdown, queued, last_activity, cwd) = {
             let core = self.core.lock().unwrap();
             (
-                core.attached_client_ids.is_empty(),
+                core.eviction_blocking_client_ids.is_empty(),
+                core.store.is_some(),
                 core.compacting,
                 core.shutdown_requested,
                 !core.steering.is_empty()
@@ -349,10 +358,13 @@ impl TurnRunner {
         };
         // Any state change since the window armed cancels the
         // passivation.
-        if !attached || compacting || shutdown || queued {
+        if !evictable_clients || !persisted || compacting || shutdown || queued {
             return;
         }
-        if self.user_bash.is_running() {
+        if self.user_bash.is_running()
+            || !self.user_questions.list().is_empty()
+            || self.side_questions.has_active_runs()
+        {
             return;
         }
         let settings =
@@ -373,11 +385,11 @@ impl TurnRunner {
         // The post-await revalidation (the fresh bots' race findings):
         // the engine gate's await opened a window - a bash admitted, a
         // prompt parked in a lane, a replay prefix restored, a manual
-        // compaction started, a CLIENT ATTACHED, or the worker's own
-        // graceful SHUTDOWN starting during it must all cancel the stop
-        // (the shutdown would cancel the compaction and disconnect the
-        // new client; a stop ask under a running shutdown races the
-        // worker's own exit). The shutdown arm is stricter than TS:
+        // compaction started, a CLIENT ATTACHED, a user/side question started,
+        // or the worker's own graceful SHUTDOWN starting during it must all
+        // cancel the stop (the shutdown would cancel the compaction and
+        // disconnect the new client; a stop ask under a running shutdown races
+        // the worker's own exit). The shutdown arm is stricter than TS:
         // daemon-mode.ts `passivateSession` checks `shuttingDown` only
         // BEFORE its fresh-snapshot await, not after it. The bash that
         // started in the window keeps the worker resident exactly like
@@ -388,7 +400,8 @@ impl TurnRunner {
                 || core.shutdown_requested
                 || core.queued_input_suspended
                 || core.recovery_review_required
-                || !core.attached_client_ids.is_empty()
+                || core.store.is_none()
+                || !core.eviction_blocking_client_ids.is_empty()
                 || !core.steering.is_empty()
                 || !core.follow_up.is_empty()
                 || !core.pending_next_turn.is_empty()
@@ -399,7 +412,10 @@ impl TurnRunner {
         if self.input_pauses.paused() {
             return;
         }
-        if self.user_bash.is_running() {
+        if self.user_bash.is_running()
+            || !self.user_questions.list().is_empty()
+            || self.side_questions.has_active_runs()
+        {
             return;
         }
         let command = serde_json::json!({

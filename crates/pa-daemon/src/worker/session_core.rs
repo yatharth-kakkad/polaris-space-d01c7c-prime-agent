@@ -21,6 +21,9 @@ pub(crate) struct SessionCore {
     pub(crate) busy: bool,
     pub(crate) created: bool,
     pub(crate) attached_client_ids: Vec<String>,
+    /// Attached clients that did not opt into `idle_evict_attached`: while non-empty,
+    /// idle session hibernation is blocked (keeps TUI sessions resident).
+    pub(crate) eviction_blocking_client_ids: std::collections::HashSet<String>,
     pub(crate) abort_requested: bool,
     /// Explicit cancellation of this picked delivery; graceful shutdown is excluded.
     pub(crate) turn_cancelled: bool,
@@ -195,6 +198,7 @@ impl SessionCore {
             busy: false,
             created: true,
             attached_client_ids: Vec::new(),
+            eviction_blocking_client_ids: std::collections::HashSet::new(),
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,

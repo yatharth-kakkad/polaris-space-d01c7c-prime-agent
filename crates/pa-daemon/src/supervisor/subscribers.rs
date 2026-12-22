@@ -148,6 +148,12 @@ impl SessionSubscribers {
         }
     }
 
+    /// Prune all subscriber entries for a retired/passivated session id so
+    /// attached clients do not leave dangling entries behind.
+    pub(crate) fn remove_session(&self, active_session_id: &str) {
+        self.sessions.lock().unwrap().remove(active_session_id);
+    }
+
     /// Move one connection's subscription between session ids atomically
     /// (the rebind seam): a publisher never observes the connection under
     /// both ids or neither.
@@ -345,5 +351,18 @@ mod tests {
         client.detach_all(&registry);
         assert_eq!(registry.publish("b", &frame("late")).delivered, 0);
         assert!(drained(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_session_prunes_only_the_retired_session() {
+        let registry = SessionSubscribers::new();
+        let (tx, mut rx) = queue(8);
+        let client = ClientSubscriptions::new("polaris".into(), tx);
+        client.attach(&registry, "passivated");
+        client.attach(&registry, "still-live");
+        registry.remove_session("passivated");
+        assert_eq!(registry.publish("passivated", &frame("gone")).delivered, 0);
+        assert_eq!(registry.publish("still-live", &frame("alive")).delivered, 1);
+        assert_eq!(drained(&mut rx).len(), 1);
     }
 }

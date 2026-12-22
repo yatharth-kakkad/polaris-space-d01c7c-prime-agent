@@ -429,6 +429,9 @@ async fn idle_passivation_window_arms_only_for_idle_unattached_sessions() {
     {
         let mut core = runner.core.lock().unwrap();
         core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = Some(crate::session_store::SessionFile::create(
+            &core.cwd, None, 0,
+        ));
         core.last_activity_ms = crate::util::now_ms();
     }
     let window = runner.idle_passivation_window();
@@ -440,9 +443,26 @@ async fn idle_passivation_window_arms_only_for_idle_unattached_sessions() {
         "the remaining window must be the threshold minus the elapsed idle"
     );
 
-    // An attached client cancels the window.
-    runner.core.lock().unwrap().attached_client_ids = vec!["client-1".to_string()];
+    // A client attached WITHOUT `idle_evict_attached` cancels the window.
+    {
+        let mut core = runner.core.lock().unwrap();
+        core.attached_client_ids = vec!["client-1".to_string()];
+        core.eviction_blocking_client_ids
+            .insert("client-1".to_string());
+    }
     assert!(runner.idle_passivation_window().is_none());
+    // A client attached WITH `idle_evict_attached` (present in `attached_client_ids`
+    // but absent from `eviction_blocking_client_ids`) allows passivation.
+    runner
+        .core
+        .lock()
+        .unwrap()
+        .eviction_blocking_client_ids
+        .clear();
+    assert!(
+        runner.idle_passivation_window().is_some(),
+        "an idle_evict_attached client must allow the window to arm"
+    );
     runner.core.lock().unwrap().attached_client_ids = Vec::new();
 
     // An idle clock that already crossed the threshold arms a zero window.
@@ -475,6 +495,9 @@ async fn idle_passivation_refuses_while_the_lanes_hold_undelivered_input() {
         let mut core = runner.core.lock().unwrap();
         core.rlm_depth = 1;
         core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = Some(crate::session_store::SessionFile::create(
+            &core.cwd, None, 1,
+        ));
         // The idle clock long crossed the 1-minute threshold: without
         // the queued arm this window would fire immediately.
         core.last_activity_ms = crate::util::now_ms().saturating_sub(120_000);
@@ -546,11 +569,108 @@ async fn idle_passivation_fire_rechecks_the_fresh_state_and_reports_the_threshol
         let mut core = runner.core.lock().unwrap();
         core.rlm_depth = 1;
         core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = Some(crate::session_store::SessionFile::create(
+            &core.cwd, None, 1,
+        ));
         core.last_activity_ms = crate::util::now_ms().saturating_sub(120_000);
     }
     // The fence: an attached client arrived during the window.
-    runner.core.lock().unwrap().attached_client_ids = vec!["client-1".to_string()];
+    {
+        let mut core = runner.core.lock().unwrap();
+        core.attached_client_ids = vec!["client-1".to_string()];
+        core.eviction_blocking_client_ids
+            .insert("client-1".to_string());
+    }
     runner.maybe_request_idle_passivation().await;
     // No local stop occurred (the dead-socket link answers errors
     // best-effort).
+}
+
+#[tokio::test]
+async fn idle_passivation_refuses_unpersisted_no_session_workers() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    passivation_settings(&agent_dir, &serde_json::json!(1));
+    let engine = Arc::new(ScriptedEngine::default());
+    let mut runner = burst_runner(Arc::clone(&engine) as Arc<dyn SessionEngine>);
+    runner.passivation.agent_dir = agent_dir;
+    {
+        let mut core = runner.core.lock().unwrap();
+        core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = None;
+        core.last_activity_ms = crate::util::now_ms().saturating_sub(120_000);
+    }
+    assert!(
+        runner.idle_passivation_window().is_none(),
+        "an unpersisted noSession worker must never arm idle passivation"
+    );
+    runner.core.lock().unwrap().store = Some(crate::session_store::SessionFile::create(
+        &dir.path().to_string_lossy(),
+        None,
+        0,
+    ));
+    assert!(
+        runner.idle_passivation_window().is_some(),
+        "a persisted worker arms idle passivation"
+    );
+}
+
+#[tokio::test]
+async fn idle_passivation_refuses_while_user_question_or_side_question_is_active() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    passivation_settings(&agent_dir, &serde_json::json!(1));
+    let engine = Arc::new(ScriptedEngine::default());
+    let mut runner = burst_runner(Arc::clone(&engine) as Arc<dyn SessionEngine>);
+    runner.passivation.agent_dir = agent_dir;
+    {
+        let mut core = runner.core.lock().unwrap();
+        core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = Some(crate::session_store::SessionFile::create(
+            &core.cwd, None, 0,
+        ));
+        core.last_activity_ms = crate::util::now_ms().saturating_sub(120_000);
+    }
+    assert!(runner.idle_passivation_window().is_some());
+
+    // Pending `rlm.ask` user question blocks passivation.
+    let _pending_ask = runner
+        .user_questions
+        .ask(pa_types::user_question::UserQuestionRequest {
+            title: "Confirm".to_string(),
+            questions: vec![pa_types::user_question::UserQuestion {
+                id: "q1".to_string(),
+                prompt: "Continue?".to_string(),
+                options: vec![pa_types::user_question::UserQuestionOption {
+                    id: "yes".to_string(),
+                    label: "Yes".to_string(),
+                    description: None,
+                }],
+                multi_select: false,
+                allow_other: false,
+                placeholder: None,
+            }],
+            timeout_ms: None,
+        });
+    assert!(
+        runner.idle_passivation_window().is_none(),
+        "a pending user question must block idle passivation"
+    );
+    runner.user_questions.cancel_all("done");
+    assert!(
+        runner.idle_passivation_window().is_some(),
+        "clearing user questions re-arms idle passivation"
+    );
+
+    // Active side question blocks passivation.
+    runner.side_questions.insert_test_run("sq-1");
+    assert!(
+        runner.idle_passivation_window().is_none(),
+        "an active side question must block idle passivation"
+    );
+    runner.side_questions.remove_test_run("sq-1");
+    assert!(
+        runner.idle_passivation_window().is_some(),
+        "clearing side questions re-arms idle passivation"
+    );
 }

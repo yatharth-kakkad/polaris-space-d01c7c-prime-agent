@@ -466,7 +466,7 @@ impl ClientSettings for ThemeStubSettings {
         Ok(())
     }
     fn idle_eviction_minutes(&self) -> String {
-        "90".to_string()
+        "30".to_string()
     }
     fn set_idle_eviction_minutes(&self, _value: &str) -> Result<()> {
         Ok(())

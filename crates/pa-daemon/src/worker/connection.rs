@@ -900,17 +900,30 @@ impl Worker {
         // passivation's unattached gate closes forever. A routed attach
         // without a connection token (the supervisor's shape) owns its
         // lifecycle on the routed detach path, so its retain stands.
+        let client_capabilities = echoed_client_capabilities
+            .clone()
+            .unwrap_or_else(|| capabilities.clone());
+        let allows_idle_evict = client_capabilities
+            .iter()
+            .any(|cap| cap == "idle_evict_attached");
         let retained = match payload.get("connectionToken").and_then(Value::as_str) {
             Some(token) => self.register_session_attach(token, &client_id),
             None => true,
         };
-        if retained && !core.attached_client_ids.iter().any(|id| id == &client_id) {
-            core.attached_client_ids.push(client_id.clone());
-        }
+        let released_eviction_blocker = if retained {
+            if !core.attached_client_ids.iter().any(|id| id == &client_id) {
+                core.attached_client_ids.push(client_id.clone());
+            }
+            if allows_idle_evict {
+                core.eviction_blocking_client_ids.remove(&client_id)
+            } else {
+                core.eviction_blocking_client_ids.insert(client_id.clone());
+                false
+            }
+        } else {
+            false
+        };
         let summary = self.summary_locked(&core, summary_inputs);
-        let client_capabilities = echoed_client_capabilities
-            .clone()
-            .unwrap_or_else(|| capabilities.clone());
         let windowed = crate::snapshot_stream::wants_windowed(&client_capabilities);
         let (mut messages, history_before_entry_id, last_user_prompt_ms) = match core.store.as_ref()
         {
@@ -944,6 +957,9 @@ impl Worker {
         let generation = core.generation.clone();
         let active_session_id = core.active_session_id.clone();
         drop(core);
+        if released_eviction_blocker {
+            self.work_notify.notify_one();
+        }
         let replay =
             create_daemon_replay_info(resume_cursor.as_ref(), last_event_sequence, &generation);
         let cursor = json!({ "generation": generation, "sequence": last_event_sequence });
@@ -1100,6 +1116,7 @@ impl Worker {
                 .any(|other| other.iter().any(|entry| entry == id));
             if !held_elsewhere {
                 core.attached_client_ids.retain(|entry| entry != id);
+                core.eviction_blocking_client_ids.remove(id);
             }
         }
         drop(core);
@@ -1135,6 +1152,7 @@ impl Worker {
             .any(|other| other.iter().any(|entry| entry == &client_id));
         if !held_elsewhere {
             core.attached_client_ids.retain(|id| id != &client_id);
+            core.eviction_blocking_client_ids.remove(&client_id);
         }
         drop(core);
         // The notify re-arms the runner's idle-passivation window now

@@ -471,6 +471,8 @@ struct SupervisorChildSessionsInner {
     /// roster pushes.
     running: tokio::sync::watch::Sender<bool>,
     active_count: std::sync::atomic::AtomicUsize,
+    /// Active collect/watch waiters currently running against this child registry.
+    active_waiters: Arc<std::sync::atomic::AtomicUsize>,
     /// The quiescence barrier's wake (TS `waitForRlmQuiescence`,
     /// agent-session.ts): `notify_waiters` fires once per settled child
     /// run - every settle site funnels through the settle hook below -
@@ -497,6 +499,23 @@ struct SupervisorChildSessionsInner {
 impl Drop for SupervisorChildSessionsInner {
     fn drop(&mut self) {
         self.outcome_queue.close();
+    }
+}
+
+/// RAII guard for active `collect` and child-settle watchers on
+/// [`SupervisorChildSessions`].
+pub(crate) struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl WaiterGuard {
+    pub(super) fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -701,6 +720,7 @@ impl SupervisorChildSessions {
                 refine_terminal_hook: std::sync::Mutex::new(None),
                 running: tokio::sync::watch::Sender::new(false),
                 active_count: std::sync::atomic::AtomicUsize::new(0),
+                active_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 settle_notify: tokio::sync::Notify::new(),
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
@@ -858,6 +878,21 @@ impl SupervisorChildSessions {
         self.inner
             .active_count
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether any `collect` or child-settle watcher is actively waiting on
+    /// this registry.
+    #[must_use]
+    pub fn has_active_waiters(&self) -> bool {
+        self.inner
+            .active_waiters
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_test_waiter(&self) -> WaiterGuard {
+        WaiterGuard::enter(&self.inner.active_waiters)
     }
 
     /// A feed that changes whenever [`Self::has_running_children`] flips.

@@ -617,6 +617,7 @@ impl SupervisorChildSessionsInner {
     /// (the failure row or the no-reply notice) when the child has not replied since its task;
     /// the watcher stops as soon as the record is removed.
     pub(super) async fn watch_child_settle(&self, record: &Arc<Mutex<ChildRecord>>) {
+        let _waiter_guard = super::WaiterGuard::enter(&self.active_waiters);
         let mut unreachable_polls: u32 = 0;
         loop {
             // The parent closed with this child running: the child dies

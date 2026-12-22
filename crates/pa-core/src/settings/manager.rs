@@ -14,7 +14,7 @@ use super::types::{
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
-pub const DEFAULT_IDLE_EVICTION_MINUTES: u64 = 90;
+pub const DEFAULT_IDLE_EVICTION_MINUTES: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct SettingsError {
@@ -945,7 +945,7 @@ impl SettingsManager {
     }
 
     /// `number | "off" | "none"` -> finite minutes or Off; malformed falls
-    /// back to the default (90).
+    /// back to the default (30).
     #[must_use]
     pub fn get_idle_eviction(&self) -> IdleEviction {
         match &self.global.idle_eviction_minutes {
@@ -1459,11 +1459,9 @@ mod tests {
 
     #[test]
     fn idle_eviction_semantics() {
+        assert_eq!(DEFAULT_IDLE_EVICTION_MINUTES, 30);
         let mut manager = SettingsManager::in_memory(&Settings::default());
-        assert_eq!(
-            manager.get_idle_eviction(),
-            IdleEviction::Minutes(DEFAULT_IDLE_EVICTION_MINUTES)
-        );
+        assert_eq!(manager.get_idle_eviction(), IdleEviction::Minutes(30));
         manager.global.idle_eviction_minutes = Some(serde_json::json!("off"));
         assert_eq!(manager.get_idle_eviction(), IdleEviction::Off);
         manager.global.idle_eviction_minutes = Some(serde_json::json!(0));

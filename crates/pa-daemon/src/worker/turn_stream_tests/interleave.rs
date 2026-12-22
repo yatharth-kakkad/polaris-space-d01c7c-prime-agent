@@ -295,6 +295,9 @@ fn interleave_runner(
     {
         let mut core = runner.core.lock().unwrap();
         core.cwd = dir.path().to_string_lossy().to_string();
+        core.store = Some(crate::session_store::SessionFile::create(
+            &core.cwd, None, 0,
+        ));
         // The idle clock crossed the 1-minute threshold two minutes ago:
         // the fresh-snapshot fence and the fresh-clock gate both pass, and
         // the 120s margin dwarfs any test-time jitter.
@@ -410,11 +413,12 @@ async fn a_client_attaching_at_the_gate_cancels_the_stop() {
     let gate = Arc::new(GateHoldEngine::new());
     let (runner, dir) = interleave_runner(&gate, &probe);
     let seam = drive_the_fire_to_the_gate(runner, dir, &gate).await;
-    seam.core
-        .lock()
-        .unwrap()
-        .attached_client_ids
-        .push("late-client".to_string());
+    {
+        let mut core = seam.core.lock().unwrap();
+        core.attached_client_ids.push("late-client".to_string());
+        core.eviction_blocking_client_ids
+            .insert("late-client".to_string());
+    }
     release_the_gate_and_settle(&gate, seam.fired).await;
     assert!(
         probe.asks().is_empty(),
@@ -943,5 +947,81 @@ async fn the_released_token_set_caps_at_8192() {
     assert!(
         !worker.register_session_attach("cap-8192", "late-client"),
         "a late registration on the overflowing token is rejected"
+    );
+}
+
+#[tokio::test]
+async fn attach_tracks_idle_evict_attached_capability_for_eviction_blocking() {
+    let (worker, _dir) = interleave_worker().await;
+
+    // Default (TUI-like) attach without `idle_evict_attached` blocks passivation.
+    let resp = worker.handle_attach(&json!({
+        "clientId": "tui-client",
+        "capabilities": ["attach_snapshot", "event_sequence"],
+    }));
+    assert!(resp.success);
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(core.attached_client_ids.iter().any(|id| id == "tui-client"));
+        assert!(core.eviction_blocking_client_ids.contains("tui-client"));
+    }
+
+    // Routed Polaris-like attach with `idle_evict_attached` in `clientCapabilities`
+    // attaches without blocking passivation.
+    let resp = worker.handle_attach(&json!({
+        "clientId": "polaris-client",
+        "capabilities": ["attach_snapshot", "event_sequence", "slim_attach"],
+        "clientCapabilities": ["attach_snapshot", "event_sequence", "idle_evict_attached"],
+    }));
+    assert!(resp.success);
+    {
+        let core = worker.core.lock().unwrap();
+        assert!(core
+            .attached_client_ids
+            .iter()
+            .any(|id| id == "polaris-client"));
+        assert!(!core.eviction_blocking_client_ids.contains("polaris-client"));
+        assert!(core.eviction_blocking_client_ids.contains("tui-client"));
+    }
+
+    // Re-attaching the previously blocking client WITH `idle_evict_attached`
+    // removes it from `eviction_blocking_client_ids`.
+    let resp = worker.handle_attach(&json!({
+        "clientId": "tui-client",
+        "capabilities": ["attach_snapshot", "event_sequence", "idle_evict_attached"],
+    }));
+    assert!(resp.success);
+    assert!(
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .eviction_blocking_client_ids
+            .is_empty(),
+        "re-attaching with idle_evict_attached clears the eviction block"
+    );
+
+    // Direct attach without `idle_evict_attached` blocks again, and detach clears it.
+    let resp = worker.handle_attach(&json!({
+        "clientId": "tui-2",
+        "connectionToken": "conn-tui-2",
+        "capabilities": ["attach_snapshot"],
+    }));
+    assert!(resp.success);
+    assert!(worker
+        .core
+        .lock()
+        .unwrap()
+        .eviction_blocking_client_ids
+        .contains("tui-2"));
+    worker.release_session_attachments("conn-tui-2", true);
+    assert!(
+        !worker
+            .core
+            .lock()
+            .unwrap()
+            .eviction_blocking_client_ids
+            .contains("tui-2"),
+        "disconnect clears eviction_blocking_client_ids"
     );
 }

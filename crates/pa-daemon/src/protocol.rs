@@ -340,6 +340,7 @@ pub fn supported_client_capabilities() -> &'static [&'static str] {
         "client_owned_sessions",
         "elide_snapshot_images",
         "windowed_snapshot",
+        "idle_evict_attached",
     ]
 }
 
@@ -1276,6 +1277,14 @@ mod tests {
         }
         assert!(default_server_capabilities().contains(&"factory_activity".to_string()));
         assert!(default_server_capabilities().contains(&"worker_recovery_review".to_string()));
+        assert!(default_server_capabilities().contains(&"idle_evict_attached".to_string()));
+        assert_eq!(
+            normalize_client_capabilities(&[
+                "idle_evict_attached".to_string(),
+                "unknown_cap".to_string(),
+            ]),
+            vec!["idle_evict_attached".to_string()],
+        );
     }
 
     #[test]

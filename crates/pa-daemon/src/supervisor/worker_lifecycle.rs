@@ -698,15 +698,26 @@ impl Supervisor {
                 None,
             );
         };
-        // The owner gate (TS `canEvictWorker`'s `hasOwnerClient` arm): a
-        // client-owned worker never passivates itself.
-        if resident.descriptor.lock().await.owner_client_id.is_some() {
-            return response_failure(
-                Some(command_id),
-                type_name,
-                "Idle passivation is refused for a client-owned worker",
-                None,
-            );
+        // The owner and persistence gates: a client-owned worker or an
+        // unpersisted `noSession: true` worker never passivates itself.
+        {
+            let descriptor = resident.descriptor.lock().await;
+            if descriptor.owner_client_id.is_some() {
+                return response_failure(
+                    Some(command_id),
+                    type_name,
+                    "Idle passivation is refused for a client-owned worker",
+                    None,
+                );
+            }
+            if descriptor.create_command.no_session == Some(true) {
+                return response_failure(
+                    Some(command_id),
+                    type_name,
+                    "Idle passivation is refused for an unpersisted session",
+                    None,
+                );
+            }
         }
         // The supervisor-side settings re-read (the fence): the same
         // `idleEvictionMinutes` surface the worker read.
@@ -811,12 +822,23 @@ impl Supervisor {
         self.retire_worker_after_stop(resident, false).await;
         // A client-owned (ephemeral) worker's scheduled jobs die with the
         // registration (TS `cancelEphemeralWorkerScheduledJobs`).
-        let ephemeral = resident.descriptor.lock().await.owner_client_id.is_some();
+        let (ephemeral, root_active_session_id) = {
+            let descriptor = resident.descriptor.lock().await;
+            (
+                descriptor.owner_client_id.is_some(),
+                descriptor.root_active_session_id.clone(),
+            )
+        };
         if ephemeral {
             self.finalize_owned_stop(resident).await;
         }
         self.registry.remove(&resident.worker_id).await;
         self.registry.forget(&resident.worker_id).await;
+        self.session_subscribers.remove_session(&resident.worker_id);
+        if root_active_session_id != resident.worker_id {
+            self.session_subscribers
+                .remove_session(&root_active_session_id);
+        }
         // The residency change lands in the scheduled-jobs invalidation (TS
         // `broadcastHeartbeatsChanged`): the stopped session's durable jobs are passive
         // from here on, so a snapshot from while it was live must not be served again.

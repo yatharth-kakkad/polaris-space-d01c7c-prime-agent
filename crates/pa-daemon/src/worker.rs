@@ -178,7 +178,7 @@ pub struct Worker {
     /// one refresh plus one queued re-arm per burst.
     pub(crate) model_catalog_refresh_gate: std::sync::Arc<crate::model_catalog::RefreshGate>,
     pub(crate) recovery: Arc<Mutex<Option<WorkerRecoveryJournal>>>,
-    side_questions: crate::side_question::SideQuestionManager,
+    side_questions: Arc<crate::side_question::SideQuestionManager>,
     pub(crate) user_questions: Arc<crate::user_questions::UserQuestionManager>,
     /// Single-use peer-transport grants (worker memory only).
     pub(crate) peer_grants: PeerGrantStore,
@@ -327,6 +327,7 @@ impl Worker {
             busy: false,
             created: false,
             attached_client_ids: Vec::new(),
+            eviction_blocking_client_ids: std::collections::HashSet::new(),
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
@@ -929,6 +930,15 @@ impl Worker {
                 crate::roster_activity::spawn_child_outcome_republish_watch(registration, children);
             }
         }
+        let side_questions = Arc::new(crate::side_question::SideQuestionManager::new(
+            std::sync::Arc::clone(&engine),
+            events.clone(),
+            config.active_session_id.clone(),
+        ));
+        let user_questions = Arc::new(crate::user_questions::UserQuestionManager::new(
+            config.active_session_id.clone(),
+            events.clone(),
+        ));
         // The turn runner drives the engine's queued prompts; every engine
         // needs it — a refinement or decision child without a runner never
         // dequeues its first prompt.
@@ -944,6 +954,8 @@ impl Worker {
             active_session_id,
             roster_pushes: roster_pushes.clone(),
             user_bash: std::sync::Arc::clone(&user_bash),
+            user_questions: Arc::clone(&user_questions),
+            side_questions: Arc::clone(&side_questions),
             passivation,
             herdr: std::sync::Arc::clone(&herdr_slot),
             inbox_arrivals: std::sync::Arc::clone(&inbox_arrivals),
@@ -952,15 +964,6 @@ impl Worker {
         tokio::spawn(async move {
             runner.run().await;
         });
-        let side_questions = crate::side_question::SideQuestionManager::new(
-            std::sync::Arc::clone(&engine),
-            events.clone(),
-            config.active_session_id.clone(),
-        );
-        let user_questions = Arc::new(crate::user_questions::UserQuestionManager::new(
-            config.active_session_id.clone(),
-            events.clone(),
-        ));
         if let Some(concrete) = agent_engine.as_ref() {
             let questions_for_host = Arc::clone(&user_questions);
             concrete.set_user_question_handler(Arc::new(move |request| {

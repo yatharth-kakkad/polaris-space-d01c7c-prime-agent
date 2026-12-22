@@ -28,6 +28,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         busy: false,
         created: false,
         attached_client_ids: Vec::new(),
+        eviction_blocking_client_ids: std::collections::HashSet::new(),
         abort_requested: false,
         turn_cancelled: false,
         turn_completed: false,
@@ -68,18 +69,30 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         running_admission_ids: std::collections::HashSet::new(),
         tool_use_count: 0,
     }));
+    let events = Arc::new(EventPump::new());
+    let side_questions = Arc::new(crate::side_question::SideQuestionManager::new(
+        Arc::clone(&engine),
+        Arc::clone(&events),
+        "burst-session".to_string(),
+    ));
+    let user_questions = Arc::new(crate::user_questions::UserQuestionManager::new(
+        "burst-session".to_string(),
+        Arc::clone(&events),
+    ));
     TurnRunner {
         core,
         input_pauses: crate::session_input_pause::InputPauseTable::new(),
         prompt_admissions: crate::prompt_admission::WorkerAdmissions::new(),
         work_notify: Arc::new(crate::worker::WorkNotify::new(Arc::default())),
         idle_notify: Arc::new(Notify::new()),
-        events: Arc::new(EventPump::new()),
+        events,
         engine,
         recovery: Arc::new(Mutex::new(None)),
         active_session_id: "burst-session".to_string(),
         roster_pushes: crate::roster_activity::RosterPushQueue::disabled(),
         user_bash: std::sync::Arc::new(crate::user_bash::UserBash::new()),
+        user_questions,
+        side_questions,
         passivation: crate::worker::turn::PassivationContext {
             agent_dir: std::path::PathBuf::from("/tmp"),
             link: std::sync::Arc::new(crate::supervisor_link::SupervisorLink::new(

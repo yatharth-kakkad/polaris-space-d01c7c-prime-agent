@@ -23,10 +23,10 @@ impl SessionEngine for AgentSessionEngine {
         }
     }
 
-    /// The whole-worker idle passivation gate: the settled gates plus an empty RLM
-    /// child registry (rationale on the trait method). The kernel release does NOT
-    /// carry the registry rule: releasing a kernel keeps the worker (and its registry)
-    /// resident.
+    /// The whole-worker idle passivation gate: the settled gates, no unread
+    /// durable `agent_inbox` items, no active in-memory `skill_triggers`, and no
+    /// active collect/watch waiters on `SupervisorChildSessions` (settled children
+    /// are rediscovered from the spawn ledger on revival).
     fn can_passivate_worker(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
@@ -34,8 +34,14 @@ impl SessionEngine for AgentSessionEngine {
             if !self.settled_passivation_gates_pass().await {
                 return false;
             }
+            if self.inbox().is_some_and(|inbox| !inbox.is_empty()) {
+                return false;
+            }
+            if !self.list_skill_triggers().is_empty() {
+                return false;
+            }
             match self.children.clone() {
-                Some(children) => children.child_identities().await.is_empty(),
+                Some(children) => !children.has_active_waiters(),
                 None => true,
             }
         })

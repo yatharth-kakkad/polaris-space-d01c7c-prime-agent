@@ -281,14 +281,13 @@ fn release_settled_child_kernel_defers_to_scheduled_jobs_and_fires_the_release_p
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// The whole-worker idle passivation gate accepts exactly when the
-/// kernel release would fire under the shared settled gates, plus the
-/// worker-only registry rule: a child record keeps the worker resident
-/// (a revival rebuilds only settled ledger rows; the passivation stop
-/// closes every row) while the kernel release still fires — releasing
-/// a kernel keeps the worker and its registry resident.
+/// The whole-worker idle passivation gate accepts when the shared settled
+/// gates pass, no active collect/watch waiters hold the child registry, no
+/// unread durable `agent_inbox` items remain, and no active in-memory
+/// `skill_triggers` exist. Settled children do not block root passivation
+/// (they are rediscovered from the spawn ledger on revival).
 #[test]
-fn can_passivate_worker_mirrors_the_release_gates_and_adds_the_registry_rule() {
+fn can_passivate_worker_enforces_settled_waiter_inbox_and_trigger_gates() {
     let _faux = FAUX_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -356,10 +355,9 @@ fn can_passivate_worker_mirrors_the_release_gates_and_adds_the_registry_rule() {
         .registered_jobs_probe
         .lock()
         .expect("registered jobs probe lock") = None;
-    // A settled child record keeps the worker resident (a revival
-    // rebuilds only settled ledger rows; the passivation stop closes
-    // every row) while the kernel release still fires: the registry
-    // rule is whole-worker only.
+    // An unsettled child blocks passivation; once settled (and with no active
+    // collect/watch waiters), the root can passivate (settled children are
+    // rediscovered from the spawn ledger on revival).
     let children = engine.children.clone().expect("children registry");
     engine.runtime.block_on(async {
         children
@@ -370,11 +368,125 @@ fn can_passivate_worker_mirrors_the_release_gates_and_adds_the_registry_rule() {
                 session_name: "worker-1".to_string(),
             })
             .await;
+    });
+    assert!(
+        !engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)),
+        "an unsettled child must block passivation"
+    );
+    engine.runtime.block_on(async {
         children.settle_test_child("child-session").await;
     });
-    assert!(!engine
+    assert!(
+        engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)),
+        "a root session with only settled children must be allowed to passivate"
+    );
+    // An active collect/watch waiter still blocks passivation until it drops.
+    let waiter = children.enter_test_waiter();
+    assert!(
+        !engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)),
+        "an active collect/watch waiter must block passivation"
+    );
+    drop(waiter);
+    assert!(engine
         .runtime
         .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)));
+
+    // Unread durable `agent_inbox` items block passivation until drained.
+    let inbox = std::sync::Arc::new(pa_core::session_engine::inbox::SessionInbox::in_memory());
+    inbox.push(
+        pa_core::session_engine::inbox::InboxNotice {
+            class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+            sender: Some("worker-1".to_string()),
+            text: "unread message".to_string(),
+            meta: serde_json::Map::new(),
+        },
+        crate::util::now_ms(),
+    );
+    engine.set_inbox(std::sync::Arc::clone(&inbox));
+    assert!(
+        !engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)),
+        "unread durable inbox items must block passivation"
+    );
+    let _ = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter::default());
+    assert!(
+        engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(&*engine)),
+        "draining inbox unblocks passivation"
+    );
+
+    // Active in-memory `skill_triggers` block passivation until deactivated
+    // (seeded via create resources into a built session's provisioner without
+    // cold-booting a Python kernel).
+    let trigger_pkg = dir.path().join("src").join("handoff");
+    std::fs::create_dir_all(&trigger_pkg).expect("create trigger pkg");
+    std::fs::write(trigger_pkg.join("__init__.py"), "").expect("write trigger __init__.py");
+    let trigger_engine = std::sync::Arc::new(
+        AgentSessionEngine::new(AgentEngineConfig {
+            cwd: dir.path().to_path_buf(),
+            agent_dir: dir.path().join("agent"),
+            provider: None,
+            model: None,
+            api_key: None,
+            thinking: None,
+            session_dir: None,
+            session_file: None,
+            faux_script: Some(serde_json::json!({ "responses": [] }).to_string()),
+            supervisor_link: None,
+            telemetry_disabled: None,
+            cron_store: None,
+            queued_steering_probe: None,
+        })
+        .unwrap(),
+    );
+    trigger_engine
+        .create_resources
+        .write()
+        .unwrap()
+        .skill_triggers
+        .push(pa_types::skill_triggers::SkillTriggerSpec {
+            trigger_id: "handoff".to_string(),
+            import_name: "handoff".to_string(),
+            package_path: dir.path().to_string_lossy().to_string(),
+            mode: pa_types::skill_triggers::SkillTriggerMode::Session,
+            inherit_children: false,
+        });
+    trigger_engine
+        .ensure_core_session(&trigger_engine.resolve_model().expect("faux model"))
+        .expect("trigger session build");
+    assert_eq!(trigger_engine.list_skill_triggers().len(), 1);
+    assert!(
+        !trigger_engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(
+                &*trigger_engine
+            )),
+        "active skill triggers must block passivation"
+    );
+    trigger_engine.runtime.block_on(async {
+        let removed = trigger_engine
+            .deactivate_skill_trigger("handoff")
+            .await
+            .expect("deactivate skill trigger");
+        assert!(removed);
+    });
+    assert!(
+        trigger_engine
+            .runtime
+            .block_on(crate::engine::SessionEngine::can_passivate_worker(
+                &*trigger_engine
+            )),
+        "deactivating skill triggers unblocks passivation"
+    );
+
     engine
         .runtime
         .block_on(engine.release_settled_child_kernel());

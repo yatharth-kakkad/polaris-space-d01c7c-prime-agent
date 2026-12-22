@@ -2084,7 +2084,11 @@ async fn idle_passivation_refuses_a_client_owned_worker() {
         owner_client_id: None,
         ..descriptor.clone()
     };
-    let resident = ResidentWorker::new("w-owned".to_string(), descriptor, dir.path().join("w.d"));
+    let resident = ResidentWorker::new(
+        "w-owned".to_string(),
+        descriptor.clone(),
+        dir.path().join("w.d"),
+    );
     supervisor.registry.insert(resident).await;
     let response = supervisor
         .handle_worker_idle_passivation("c1", "worker_idle_passivation", "owned-token", Some(1))
@@ -2116,6 +2120,57 @@ async fn idle_passivation_refuses_a_client_owned_worker() {
         resident.descriptor.lock().await.stop_requested_at.is_none(),
         "the deferred ask left no stop tombstone on the live worker"
     );
+    // Unpersisted `noSession: true` workers are refused by the supervisor too.
+    let no_session_desc = pa_types::daemon::DaemonWorkerDescriptor {
+        worker_id: "w-nosession".to_string(),
+        root_active_session_id: "w-nosession".to_string(),
+        authentication_token: "nosession-token".to_string(),
+        owner_client_id: None,
+        create_command: pa_types::daemon::DurableDaemonCreateCommand {
+            session_path: None,
+            no_session: Some(true),
+            rest: Map::default(),
+        },
+        ..descriptor.clone()
+    };
+    let no_session_resident = ResidentWorker::new(
+        "w-nosession".to_string(),
+        no_session_desc,
+        dir.path().join("w-nosession.d"),
+    );
+    supervisor.registry.insert(no_session_resident).await;
+    let no_session_resp = supervisor
+        .handle_worker_idle_passivation(
+            "c-nosess",
+            "worker_idle_passivation",
+            "nosession-token",
+            None,
+        )
+        .await;
+    assert!(!no_session_resp.success);
+    assert!(
+        no_session_resp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("unpersisted session"),
+        "noSession worker passivation must be refused: {no_session_resp:?}"
+    );
+    assert!(supervisor.registry.get("w-nosession").await.is_some());
+
+    // Attached subscribers for a passivated worker are pruned when stop_worker_releasing retires it.
+    let (sub_tx, _sub_rx) = tokio::sync::mpsc::channel(8);
+    let sub_client =
+        crate::supervisor::subscribers::ClientSubscriptions::new("polaris-tab".into(), sub_tx);
+    sub_client.attach(&supervisor.session_subscribers, "w-idle");
+    assert_eq!(
+        supervisor
+            .session_subscribers
+            .publish("w-idle", &Arc::new(json!({ "type": "ping" })))
+            .delivered,
+        1
+    );
+
     drop(in_flight);
     supervisor
         .handle_worker_idle_passivation("c4", "worker_idle_passivation", "idle-token", None)
@@ -2123,6 +2178,14 @@ async fn idle_passivation_refuses_a_client_owned_worker() {
     assert!(
         supervisor.registry.get("w-idle").await.is_none(),
         "the drained worker's ask stops it"
+    );
+    assert_eq!(
+        supervisor
+            .session_subscribers
+            .publish("w-idle", &Arc::new(json!({ "type": "after-passivate" })))
+            .delivered,
+        0,
+        "passivating the worker must prune dangling session_subscribers entries"
     );
 }
 

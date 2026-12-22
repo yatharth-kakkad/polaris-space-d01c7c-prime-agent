@@ -74,11 +74,10 @@ pub trait SessionEngine: Send + Sync {
     /// Whether the whole-worker idle passivation gates pass (the
     /// `idleEvictionMinutes` consumer re-checks them before asking the
     /// supervisor for the graceful stop): the engine's settled gates
-    /// plus an empty RLM child registry. The registry rule holds
-    /// because a revival rebuilds the registry from the spawn ledger as
-    /// settled rows only — live run state (answer previews, collect
-    /// envelopes, in-flight watchers) does not come back, so the stop
-    /// would still discard state the revival cannot restore. The
+    /// (no unsettled RLM work, no live background work, no armed scheduled
+    /// jobs), no unread durable `agent_inbox` items, no active in-memory
+    /// `skill_triggers`, and no active RLM collect/watch waiters (settled
+    /// children are rediscovered from the spawn ledger on revival). The
     /// default `false` keeps scripted harness engines and kernel-less
     /// embeddings resident — the same conservative arm as the release
     /// default.
