@@ -7,6 +7,7 @@ mod accept_loop;
 mod adoption;
 mod clients;
 mod factory_overview;
+mod file_shifts;
 mod known_sessions;
 mod launch_budget;
 mod notes;
@@ -155,6 +156,8 @@ pub struct Supervisor {
     /// one `daemon event` summary per window instead of one event each.
     daemon_event_counts: std::sync::Mutex<notes::DaemonEventCounts>,
     pub(crate) registry: SessionRegistry,
+    /// Inverted index mapping workspace file paths to resident reader workers.
+    pub(crate) file_shifts: std::sync::Mutex<file_shifts::FileShiftIndex>,
     /// Worker outbound frames, with their client routing. The payload is shared (`Arc`):
     /// a per-receiver deep `Value` clone would multiply the heap by the connection
     /// count on every event.
@@ -303,6 +306,7 @@ impl Supervisor {
             telemetry: std::sync::Mutex::new(None),
             daemon_event_counts: std::sync::Mutex::default(),
             registry: SessionRegistry::new(),
+            file_shifts: std::sync::Mutex::new(file_shifts::FileShiftIndex::new()),
             events,
             session_subscribers: subscribers::SessionSubscribers::new(),
             client_connections: std::sync::Mutex::new(std::collections::HashMap::new()),

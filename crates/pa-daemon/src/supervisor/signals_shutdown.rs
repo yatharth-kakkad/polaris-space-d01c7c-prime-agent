@@ -281,6 +281,10 @@ impl Supervisor {
         }
 
         self.registry.clear().await;
+        self.file_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // The workers are all stopped now, so the accept loop may exit; the gate alone
         // is not enough — an inbound connection could fall the loop out mid-stop.
         self.accept_exit.store(true, Ordering::SeqCst);

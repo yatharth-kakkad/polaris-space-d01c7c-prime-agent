@@ -14,13 +14,16 @@ import os
 import stat
 import sys
 import sysconfig
+import tempfile
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from typing import Any
 
 FILE_ACTIVITY_DISPLAY_MIME = "application/vnd.prime-agent.file-activity+json"
 ACTIVITY_DEBOUNCE_SECONDS = 0.5
 MAX_ACTIVITY_ITEMS = 64
+MAX_EMITTED_READS = 512
 
 _O_ACCMODE = getattr(os, "O_ACCMODE", os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
 _O_TRUNC = getattr(os, "O_TRUNC", 0)
@@ -33,12 +36,29 @@ _IGNORED_SEGMENTS = (
     f"{os.sep}dist-packages{os.sep}",
     f"{os.sep}__pycache__{os.sep}",
 )
+_CROSS_SESSION_IGNORED_POSIX_PREFIXES = ("/tmp/", "/private/tmp/", "/var/folders/")
+_CROSS_SESSION_IGNORED_SEGMENTS = (
+    f"{os.sep}.git{os.sep}",
+    f"{os.sep}node_modules{os.sep}",
+    f"{os.sep}target{os.sep}",
+    f"{os.sep}.venv{os.sep}",
+    f"{os.sep}venv{os.sep}",
+    f"{os.sep}.cargo{os.sep}",
+    f"{os.sep}dist{os.sep}",
+    f"{os.sep}build{os.sep}",
+    f"{os.sep}.next{os.sep}",
+    f"{os.sep}.pytest_cache{os.sep}",
+    f"{os.sep}.mypy_cache{os.sep}",
+    f"{os.sep}.ruff_cache{os.sep}",
+)
 
 _lock = threading.Lock()
 _hook_registered = False
 _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
 _pending_write_paths: dict[str, None] = {}
+_pending_read_paths: dict[str, None] = {}
+_emitted_reads: OrderedDict[str, tuple[int, int]] = OrderedDict()
 _pending_cwds: dict[str, None] = {}
 _activity_timer: threading.Timer | None = None
 _activity_debounce_s: float = ACTIVITY_DEBOUNCE_SECONDS
@@ -48,6 +68,7 @@ _suppress_depth: contextvars.ContextVar[int] = contextvars.ContextVar(
     default=0,
 )
 _ignored_prefixes: tuple[str, ...] | None = None
+_cross_session_ignored_cache: tuple[tuple[str | None, ...], tuple[str, ...]] | None = None
 
 
 def _canonical_key(path: str | os.PathLike[str]) -> str:
@@ -133,6 +154,20 @@ def _record_write_path_locked(canonical: str) -> None:
     _arm_activity_timer_locked()
 
 
+def _record_read_path_locked(canonical: str, snapshot: tuple[int, int]) -> None:
+    if _emitted_reads.get(canonical) == snapshot:
+        _emitted_reads.move_to_end(canonical)
+        return
+    if canonical not in _pending_read_paths and len(_pending_read_paths) >= MAX_ACTIVITY_ITEMS:
+        return
+    _emitted_reads[canonical] = snapshot
+    _emitted_reads.move_to_end(canonical)
+    while len(_emitted_reads) > MAX_EMITTED_READS:
+        _emitted_reads.popitem(last=False)
+    _pending_read_paths[canonical] = None
+    _arm_activity_timer_locked()
+
+
 def _record_cwd_locked(canonical: str) -> None:
     if canonical in _pending_cwds:
         return
@@ -149,16 +184,21 @@ def _flush_activity() -> None:
         _activity_timer = None
         paths = list(_pending_write_paths.keys())
         cwds = list(_pending_cwds.keys())
+        reads = list(_pending_read_paths.keys())
         _pending_write_paths.clear()
         _pending_cwds.clear()
+        _pending_read_paths.clear()
         emitter = _activity_emitter or _default_emit_activity
     if timer is not None and timer is not threading.current_thread():
         timer.cancel()
-    if not paths and not cwds:
+    if not paths and not cwds and not reads:
         return
+    payload: dict[str, Any] = {"paths": paths, "cwds": cwds}
+    if reads:
+        payload["reads"] = reads
     with suppress():
         try:
-            emitter({"paths": paths, "cwds": cwds})
+            emitter(payload)
         except Exception:
             pass
 
@@ -221,6 +261,56 @@ def _is_ignored_canonical(canonical: str) -> bool:
     return canonical.startswith(_get_ignored_prefixes())
 
 
+def _get_cross_session_ignored_prefixes() -> tuple[str, ...]:
+    global _cross_session_ignored_cache
+    env_key = (
+        os.environ.get("HOME"),
+        os.environ.get("USERPROFILE"),
+        os.environ.get("TMPDIR"),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+        os.environ.get("PRIME_AGENT_DIR"),
+        os.environ.get("PI_CODING_AGENT_DIR"),
+        tempfile.tempdir,
+    )
+    cached = _cross_session_ignored_cache
+    if cached is not None and cached[0] == env_key:
+        return cached[1]
+    candidates: list[str] = []
+    try:
+        candidates.append(tempfile.gettempdir())
+    except Exception:
+        pass
+    try:
+        home_prime = os.path.expanduser("~/.prime")
+        if home_prime and home_prime != "~/.prime":
+            candidates.append(home_prime)
+    except Exception:
+        pass
+    for var in ("PRIME_AGENT_DIR", "PI_CODING_AGENT_DIR"):
+        val = os.environ.get(var)
+        if val:
+            candidates.append(val)
+    prefixes: set[str] = set()
+    for candidate in candidates:
+        for variant in (candidate, os.path.realpath(candidate)):
+            norm = os.path.normcase(variant).rstrip(os.sep)
+            if norm:
+                prefixes.add(norm + os.sep)
+    result = tuple(sorted(prefixes))
+    _cross_session_ignored_cache = (env_key, result)
+    return result
+
+
+def _is_cross_session_ignored(canonical: str) -> bool:
+    if os.name == "posix" and canonical.startswith(_CROSS_SESSION_IGNORED_POSIX_PREFIXES):
+        return True
+    for seg in _CROSS_SESSION_IGNORED_SEGMENTS:
+        if seg in canonical:
+            return True
+    return canonical.startswith(_get_cross_session_ignored_prefixes())
+
+
 def _stat_snapshot(canonical: str) -> tuple[int, int] | None:
     try:
         st = os.stat(canonical)
@@ -258,9 +348,12 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     snapshot = _stat_snapshot(canonical) if is_read else None
     if snapshot is None and not is_write:
         return
+    track_read = snapshot is not None and not is_write and not _is_cross_session_ignored(canonical)
     with _lock:
         if snapshot is not None:
             _read_snapshots[canonical] = snapshot
+            if track_read:
+                _record_read_path_locked(canonical, snapshot)
         if is_write:
             _record_write_path_locked(canonical)
 
@@ -286,6 +379,8 @@ def disable(*, clear: bool = True) -> None:
         if clear:
             _read_snapshots.clear()
             _pending_write_paths.clear()
+            _pending_read_paths.clear()
+            _emitted_reads.clear()
             _pending_cwds.clear()
     if timer is not None:
         timer.cancel()
@@ -299,6 +394,8 @@ def reset() -> None:
         _activity_timer = None
         _read_snapshots.clear()
         _pending_write_paths.clear()
+        _pending_read_paths.clear()
+        _emitted_reads.clear()
         _pending_cwds.clear()
     if timer is not None:
         timer.cancel()

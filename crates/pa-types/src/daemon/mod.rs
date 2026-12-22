@@ -134,7 +134,7 @@ pub use worker::{
     DaemonPeerCommand, DaemonUpdateRestartManifest, DaemonUpdateRestartQueue,
     DaemonUpdateRestartSession, DaemonWorkerCommand, DaemonWorkerDescriptor,
     DaemonWorkerFrameHeader, DaemonWorkerLifecycle, DaemonWorkerPeerGrant,
-    DaemonWorkerRosterOutbound, DurableDaemonCreateCommand, PayloadEncoding,
+    DaemonWorkerRosterOutbound, DurableDaemonCreateCommand, ExternalFileChange, PayloadEncoding,
     DAEMON_UPDATE_RESTART_FORMAT_VERSION,
 };
 

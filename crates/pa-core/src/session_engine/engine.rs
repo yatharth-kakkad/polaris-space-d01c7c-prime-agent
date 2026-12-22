@@ -109,6 +109,8 @@ pub struct SessionEngineConfig {
     pub on_file_activity: Option<crate::kernel::shared::FileActivityCallback>,
     /// Optional externally shared plan driver (used by daemon workers).
     pub plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
+    /// Optional externally shared pending cross-session file-shift buffer (used by daemon workers).
+    pub pending_file_shifts: Option<Arc<std::sync::Mutex<super::file_shifts::PendingFileShifts>>>,
     /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
     pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
     /// Optional externally shared experiment board driver (used by daemon workers).
@@ -910,6 +912,45 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         None => timing_stream_fn,
     };
     let loop_guard = loop_guard_enabled.then(super::loop_guard::LoopGuard::new);
+    let pending_file_shifts = config.pending_file_shifts.clone();
+    let after_tool_call: Option<pa_agent::agent_loop::AfterToolCallFn> =
+        match (loop_guard.clone(), pending_file_shifts.clone()) {
+            (None, None) => None,
+            (Some(guard), None) => Some(guard.after_tool_call_hook()),
+            (guard, Some(shifts)) => Some(std::sync::Arc::new(
+                move |context: pa_agent::types::AfterToolCallContext, _signal| {
+                    let guard = guard.clone();
+                    let shifts = std::sync::Arc::clone(&shifts);
+                    Box::pin(async move {
+                        let mut result = guard
+                            .as_ref()
+                            .and_then(|guard| guard.on_after_tool_call(&context));
+                        let note = shifts
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take_tool_result_note();
+                        if let Some(note) = note {
+                            let base_content = result
+                                .as_ref()
+                                .and_then(|res| res.content.as_deref())
+                                .unwrap_or(&context.result.content);
+                            let merged =
+                                super::file_shifts::append_tool_result_note(base_content, &note);
+                            match &mut result {
+                                Some(res) => res.content = Some(merged),
+                                None => {
+                                    result = Some(pa_agent::types::AfterToolCallResult {
+                                        content: Some(merged),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                        Ok(result)
+                    })
+                },
+            )),
+        };
     let agent = Agent::new(AgentOptions {
         // Every request in the session carries this identity: providers key prompt caching
         // (`prompt_cache_key`), session headers, and WebSocket/`previous_response_id` reuse on it
@@ -939,9 +980,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         before_tool_call: loop_guard
             .as_ref()
             .map(super::loop_guard::LoopGuard::before_tool_call_hook),
-        after_tool_call: loop_guard
-            .as_ref()
-            .map(super::loop_guard::LoopGuard::after_tool_call_hook),
+        after_tool_call,
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
@@ -1045,6 +1084,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         wiring.runtime.experiment_board_driver(),
     ));
     session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
+    if let Some(pending_file_shifts) = pending_file_shifts {
+        session.set_pending_file_shifts(pending_file_shifts);
+    }
     // Keep the context descriptor even while disabled, so re-enabling can load it.
     session.harness_digest = Some(digest_context);
     session.refinement_settings = Some(refinement_settings);

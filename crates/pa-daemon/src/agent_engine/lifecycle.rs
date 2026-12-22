@@ -224,6 +224,7 @@ impl AgentSessionEngine {
             progress_note_emit: std::sync::Mutex::new(None),
             user_question_handler: std::sync::Mutex::new(None),
             plan_driver: std::sync::Mutex::new(None),
+            pending_file_shifts: std::sync::Mutex::new(None),
             plan_mutation_hook: std::sync::Mutex::new(None),
             experiment_board_driver: std::sync::Mutex::new(None),
             experiment_board_mutation_hook: std::sync::Mutex::new(None),
@@ -383,6 +384,23 @@ impl AgentSessionEngine {
         driver: std::sync::Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>,
     ) {
         *self.plan_driver.lock().expect("plan driver lock") = Some(driver);
+    }
+
+    /// Installs the worker's shared pending file-shift buffer, threaded into every session build.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the pending file-shifts slot's mutex is poisoned.
+    pub fn set_pending_file_shifts(
+        &self,
+        shifts: std::sync::Arc<
+            std::sync::Mutex<pa_core::session_engine::file_shifts::PendingFileShifts>,
+        >,
+    ) {
+        *self
+            .pending_file_shifts
+            .lock()
+            .expect("pending file shifts lock") = Some(shifts);
     }
 
     /// Installs the worker's plan mutation hook, invoked after kernel plan updates.
@@ -1447,6 +1465,11 @@ impl AgentSessionEngine {
             .expect("file activity callback lock")
             .clone();
         let plan_driver = self.plan_driver.lock().expect("plan driver lock").clone();
+        let pending_file_shifts = self
+            .pending_file_shifts
+            .lock()
+            .expect("pending file shifts lock")
+            .clone();
         let plan_mutation_hook = self
             .plan_mutation_hook
             .lock()
@@ -1526,6 +1549,7 @@ impl AgentSessionEngine {
             on_background_work_settled,
             on_file_activity,
             plan_driver,
+            pending_file_shifts,
             plan_mutation_hook,
             experiment_board_driver,
             experiment_board_mutation_hook,

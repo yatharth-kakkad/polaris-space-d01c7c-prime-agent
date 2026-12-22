@@ -193,6 +193,7 @@ pub(crate) async fn build_faux_engine_with(
             on_background_work_settled: Some(bash_wake),
             on_file_activity: None,
             plan_driver: None,
+            pending_file_shifts: None,
             plan_mutation_hook: None,
             experiment_board_driver: None,
             experiment_board_mutation_hook: None,

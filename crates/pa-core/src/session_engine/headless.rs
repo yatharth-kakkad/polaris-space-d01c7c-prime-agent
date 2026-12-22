@@ -131,7 +131,8 @@ pub fn select_headless_terminal_result(messages: &[AgentMessage]) -> HeadlessTer
                 REFINEMENT_OUTCOME_CUSTOM_TYPE
                 | REFINEMENT_NOTICE_CUSTOM_TYPE
                 | HARNESS_DIGEST_CUSTOM_TYPE
-                | crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE => {
+                | crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE
+                | super::file_shifts::EXTERNAL_FILE_CHANGE_CUSTOM_TYPE => {
                     index -= 1;
                 }
                 _ => break,
@@ -250,6 +251,7 @@ fn recover_preceding_substantive_assistant(
                         | REFINEMENT_NOTICE_CUSTOM_TYPE
                         | HARNESS_DIGEST_CUSTOM_TYPE
                         | crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE
+                        | super::file_shifts::EXTERNAL_FILE_CHANGE_CUSTOM_TYPE
                 ) => {}
             AgentMessage::Custom(_) => break,
             AgentMessage::ToolResult(_) => {

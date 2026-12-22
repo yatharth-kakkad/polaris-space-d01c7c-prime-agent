@@ -186,6 +186,7 @@ async fn file_activity_and_subagent_lifecycle_events_broadcast() {
         KernelFileActivity {
             paths: vec!["/repo/src/lib.rs".to_string()],
             cwds: vec!["/repo".to_string()],
+            read_paths: vec![],
         },
     );
     let file_events = drain_outbound(&mut rx, "session_file_activity");

@@ -72,6 +72,7 @@ async fn scripted_engine(
         on_background_work_settled: None,
         on_file_activity: None,
         plan_driver: None,
+        pending_file_shifts: None,
         plan_mutation_hook: None,
         experiment_board_driver: None,
         experiment_board_mutation_hook: None,

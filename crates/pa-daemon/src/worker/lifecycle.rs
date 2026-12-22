@@ -385,6 +385,10 @@ impl Worker {
                 persisted_experiment_board,
             )
         };
+        self.pending_file_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let plan_changed = {
             let mut plan_driver = self.plan_driver.lock().await;
             let before = plan_driver.current();

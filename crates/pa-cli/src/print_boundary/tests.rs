@@ -142,6 +142,7 @@ async fn faux_engine_with_telemetry(
         prewarm_ipython_kernel: None,
         on_background_work_settled: None,
         on_file_activity: None,
+        pending_file_shifts: None,
         plan_driver: None,
         plan_mutation_hook: None,
         experiment_board_driver: None,

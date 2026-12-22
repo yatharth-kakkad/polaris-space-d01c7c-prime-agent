@@ -435,13 +435,13 @@ pub(crate) fn broadcast_experiment_board_changed(
     }
 }
 
-/// Broadcast coalesced kernel file-write / cwd activity as `session_file_activity`.
+/// Broadcast coalesced kernel file-write / file-read / cwd activity as `session_file_activity`.
 pub(crate) fn broadcast_session_file_activity(
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<EventPump>,
     activity: pa_core::kernel::shared::KernelFileActivity,
 ) {
-    if activity.paths.is_empty() && activity.cwds.is_empty() {
+    if activity.paths.is_empty() && activity.cwds.is_empty() && activity.read_paths.is_empty() {
         return;
     }
     let payload = {
@@ -458,6 +458,7 @@ pub(crate) fn broadcast_session_file_activity(
             session_id,
             paths: activity.paths,
             cwds: activity.cwds,
+            read_paths: activity.read_paths,
             rest: Map::default(),
         };
         serde_json::to_vec(&outbound).unwrap_or_default()

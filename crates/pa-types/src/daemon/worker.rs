@@ -201,6 +201,25 @@ pub enum DaemonWorkerCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    WorkerNotifyFileShifted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        changes: Vec<ExternalFileChange>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+}
+
+/// One workspace file modified by another live session, forwarded to sessions that previously read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalFileChange {
+    pub path: String,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub editor_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_name: Option<String>,
 }
 
 /// The subset of `create` persisted in the durable worker descriptor.
@@ -319,6 +338,9 @@ mod tests {
         );
         rt::<DaemonWorkerCommand>(
             r#"{"type":"worker_auth","token":"t","supervisorGeneration":"g","supervisorPid":1,"supervisorSocketPath":"/s"}"#,
+        );
+        rt::<DaemonWorkerCommand>(
+            r#"{"type":"worker_notify_file_shifted","changes":[{"path":"/repo/src/lib.rs","mtimeNs":123456789,"size":42,"editorSessionId":"sess-a","editorName":"worker-a"}]}"#,
         );
         rt::<DaemonWorkerDescriptor>(
             r#"{"version":2,"workerId":"w","pid":9,"socketPath":"/w.sock","recoveryJournalPath":"/j","supervisorSocketPath":"/s","authenticationToken":"t","rootActiveSessionId":"a","createdAt":"c","updatedAt":"u","lifecycle":"ready","createCommand":{"sessionPath":"/p"},"consecutiveFailures":0}"#,

@@ -130,6 +130,7 @@ impl Worker {
             "get_rlm_max_depth_status" => self.handle_get_rlm_max_depth_status(),
             "get_available_models" => self.handle_get_available_models(),
             "worker_deliver_message" => self.handle_worker_deliver_message(payload),
+            "worker_notify_file_shifted" => self.handle_worker_notify_file_shifted(payload),
             "update_snapshot" => self.handle_update_snapshot(),
             "kill" => self.handle_kill(payload).await,
             "shutdown" => self.handle_shutdown(payload).await,
@@ -1460,6 +1461,34 @@ impl Worker {
             command,
             Some(serde_json::to_value(&summary).unwrap_or(Value::Null)),
         )
+    }
+
+    pub(crate) fn handle_worker_notify_file_shifted(&self, payload: &Value) -> DaemonResponse {
+        let Some(changes_value) = payload.get("changes") else {
+            return response_failure(
+                None,
+                "worker_notify_file_shifted",
+                "Missing changes array",
+                None,
+            );
+        };
+        let changes: Vec<pa_types::daemon::ExternalFileChange> =
+            match serde_json::from_value(changes_value.clone()) {
+                Ok(changes) => changes,
+                Err(error) => {
+                    return response_failure(
+                        None,
+                        "worker_notify_file_shifted",
+                        &format!("Invalid changes payload: {error}"),
+                        None,
+                    );
+                }
+            };
+        self.pending_file_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_external_changes(changes);
+        response_success(None, "worker_notify_file_shifted", None)
     }
 }
 

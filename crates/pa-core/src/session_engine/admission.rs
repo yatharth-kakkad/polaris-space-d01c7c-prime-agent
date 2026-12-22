@@ -55,7 +55,10 @@ impl AgentSession {
         if let Some(digest_row) = &digest_row {
             prompt_messages.push(digest_row.clone());
         }
-        let next_turn_rows = self.take_next_turn_rows_raw();
+        let mut next_turn_rows = self.take_next_turn_rows_raw();
+        if let Some(shift_row) = self.take_file_shift_custom_message() {
+            next_turn_rows.push(shift_row);
+        }
         prompt_messages.extend(
             next_turn_rows.iter().filter_map(|row| {
                 session_message_to_loop(&SessionAgentMessage::Custom(row.clone()))
@@ -193,6 +196,22 @@ impl AgentSession {
         ))
     }
 
+    fn take_file_shift_custom_message(&self) -> Option<pa_types::session::CustomMessage> {
+        let shifts = self.pending_file_shifts.as_ref()?;
+        shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_custom_message(crate::autonomous::now_millis())
+    }
+
+    fn file_shift_context_row(&self) -> Option<pa_agent::types::AgentMessage> {
+        let shifts = self.pending_file_shifts.as_ref()?;
+        shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_context_row(crate::autonomous::now_millis())
+    }
+
     pub fn classify_session_command(&self, text: &str) -> Option<SessionSlashCommand> {
         let normalized = crate::skills::expand_prompt_template(text, &self.prompt_templates);
         parse_session_command(&self.slash_commands, &normalized)
@@ -293,6 +312,9 @@ impl AgentSession {
             if let Some(plan_row) = self.live_plan_context_row(false).await {
                 batch.push(plan_row);
             }
+            if let Some(shift_row) = self.file_shift_context_row() {
+                batch.push(shift_row);
+            }
             batch.push(user_prompt_message(&normalized, &images));
             batch.extend(self.normalized_batch_rows(&options.batch, expand));
             match options.streaming_behavior {
@@ -325,6 +347,9 @@ impl AgentSession {
         aux_rows.extend(self.take_next_turn_rows().await);
         if let Some(plan_row) = self.live_plan_context_row(true).await {
             aux_rows.push(plan_row);
+        }
+        if let Some(shift_row) = self.file_shift_context_row() {
+            aux_rows.push(shift_row);
         }
         let mut prompt_messages = aux_rows.clone();
         prompt_messages.push(user_prompt_message(&normalized, &images));

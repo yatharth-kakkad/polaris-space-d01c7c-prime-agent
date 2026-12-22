@@ -232,6 +232,8 @@ pub struct Worker {
     /// its session-model restore — duplicating creation-prefix rows and
     /// overwriting the initialized core state.
     pub(crate) plan_driver: Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>,
+    pub(crate) pending_file_shifts:
+        Arc<std::sync::Mutex<pa_core::session_engine::file_shifts::PendingFileShifts>>,
     pub(crate) experiment_board_driver:
         Arc<tokio::sync::Mutex<pa_core::experiment_board::ExperimentBoardDriver>>,
     create_gate: tokio::sync::Mutex<()>,
@@ -862,14 +864,12 @@ impl Worker {
                         );
                     });
                 concrete.set_progress_note_emit(note_emit);
-                let file_core = Arc::clone(&core);
-                let file_events = Arc::clone(&events);
-                concrete.set_file_activity_callback(Arc::new(move |activity| {
-                    broadcast_session_file_activity(&file_core, &file_events, activity);
-                }));
             }
             (engine, agent_engine)
         };
+        let pending_file_shifts = Arc::new(std::sync::Mutex::new(
+            pa_core::session_engine::file_shifts::PendingFileShifts::new(),
+        ));
         let plan_driver = Arc::new(tokio::sync::Mutex::new(pa_core::plan::PlanDriver::new(
             true,
         )));
@@ -877,6 +877,17 @@ impl Worker {
             pa_core::experiment_board::ExperimentBoardDriver::new(true),
         ));
         if let Some(concrete) = agent_engine.as_ref() {
+            concrete.set_pending_file_shifts(Arc::clone(&pending_file_shifts));
+            let file_core = Arc::clone(&core);
+            let file_events = Arc::clone(&events);
+            let file_shifts = Arc::clone(&pending_file_shifts);
+            concrete.set_file_activity_callback(Arc::new(move |activity| {
+                file_shifts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_self_activity(&activity.paths, &activity.read_paths);
+                broadcast_session_file_activity(&file_core, &file_events, activity);
+            }));
             concrete.set_plan_driver(Arc::clone(&plan_driver));
             let plan_core = Arc::clone(&core);
             let plan_events = Arc::clone(&events);
@@ -1094,6 +1105,7 @@ impl Worker {
             herdr: std::sync::Arc::clone(&herdr_slot),
             herdr_generation: std::sync::Arc::clone(&herdr_generation),
             plan_driver,
+            pending_file_shifts,
             experiment_board_driver,
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),

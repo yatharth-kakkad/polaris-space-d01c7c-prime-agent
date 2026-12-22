@@ -303,6 +303,13 @@ pub struct AgentSessionEngine {
         std::sync::Mutex<Option<pa_core::session_engine::user_question::UserQuestionHandler>>,
     plan_driver:
         std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>>>,
+    pending_file_shifts: std::sync::Mutex<
+        Option<
+            std::sync::Arc<
+                std::sync::Mutex<pa_core::session_engine::file_shifts::PendingFileShifts>,
+            >,
+        >,
+    >,
     plan_mutation_hook:
         std::sync::Mutex<Option<pa_core::session_engine::runtime::PlanMutationHook>>,
     experiment_board_driver: std::sync::Mutex<

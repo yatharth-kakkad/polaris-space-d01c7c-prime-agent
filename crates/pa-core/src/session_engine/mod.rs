@@ -17,6 +17,7 @@ pub mod decision_api;
 pub mod engine;
 pub mod error_classify;
 pub mod factory_host;
+pub mod file_shifts;
 pub mod fork_notice;
 pub mod goal_boundary;
 pub mod goal_continuation;
@@ -222,6 +223,7 @@ pub struct AgentSession {
     /// Shared session plan driver (wired by `SessionEngine`) for
     /// zero-overhead compaction continuity when an unfinished plan is active.
     plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
+    pending_file_shifts: Option<Arc<std::sync::Mutex<file_shifts::PendingFileShifts>>>,
 }
 
 impl AgentSession {
@@ -297,6 +299,7 @@ impl AgentSession {
             usage_store,
             experiment_board_driver: None,
             plan_driver: None,
+            pending_file_shifts: None,
         };
         this.ensure_harness_digest_context().await?;
         Ok(this)
@@ -330,6 +333,14 @@ impl AgentSession {
     /// Bind the session's shared plan driver for compaction continuity.
     pub fn set_plan_driver(&mut self, driver: Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>) {
         self.plan_driver = Some(driver);
+    }
+
+    /// Bind the session's shared pending cross-session file-shift buffer.
+    pub fn set_pending_file_shifts(
+        &mut self,
+        shifts: Arc<std::sync::Mutex<file_shifts::PendingFileShifts>>,
+    ) {
+        self.pending_file_shifts = Some(shifts);
     }
 
     /// Record one provider-retry episode's durable disclosure row (the ONE

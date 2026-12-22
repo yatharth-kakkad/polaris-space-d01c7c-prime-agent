@@ -288,6 +288,10 @@ impl Supervisor {
                 resident.transition(WorkerTransition::GiveUp);
                 self.registry.remove(&resident.worker_id).await;
                 self.registry.forget(&resident.worker_id).await;
+                self.file_shifts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_worker(&resident.worker_id);
                 // The residency change lands in the scheduled-jobs invalidation (TS
                 // `broadcastHeartbeatsChanged`): the dead worker's durable jobs are passive
                 // from here on, so a snapshot from while it was live must not be served again.
@@ -920,12 +924,18 @@ impl Supervisor {
                             .fetch_add(1, Ordering::Relaxed);
                         let _ =
                             events.send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
+                    } else if outbound_type == "session_file_activity" {
+                        if reader_supervisor
+                            .handle_session_file_activity(&reader_resident, &payload)
+                        {
+                            let _ = events
+                                .send((ClientRouting::Broadcast, std::sync::Arc::new(payload)));
+                        }
                     } else if matches!(
                         outbound_type.as_str(),
                         "model_catalog_changed"
                             | "plan_changed"
                             | "experiment_board_changed"
-                            | "session_file_activity"
                             | "subagent_spawned"
                             | "subagent_collected"
                     ) {

@@ -406,6 +406,10 @@ impl Supervisor {
             Ok(child) => child,
             Err(error) => {
                 self.registry.remove(&worker_id).await;
+                self.file_shifts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_worker(&worker_id);
                 // The half-launched worker's descriptor dies with the launch: a restart must
                 // not adopt it and replay its durable create after the client was told
                 // the create failed.
@@ -417,6 +421,10 @@ impl Supervisor {
             let mut child = child;
             let _ = child.kill().await;
             self.registry.remove(&worker_id).await;
+            self.file_shifts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_worker(&worker_id);
             let _ = std::fs::remove_file(&descriptor_path);
             return Err(anyhow!("Supervisor is shutting down"));
         }
@@ -424,6 +432,10 @@ impl Supervisor {
             let mut child = child;
             let _ = child.kill().await;
             self.registry.remove(&worker_id).await;
+            self.file_shifts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_worker(&worker_id);
             let _ = std::fs::remove_file(&descriptor_path);
             return Err(error);
         }
@@ -448,6 +460,10 @@ impl Supervisor {
                 // would keep the session file while a retry mints a second worker over it.
                 let _ = child.kill().await;
                 self.registry.remove(&worker_id).await;
+                self.file_shifts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove_worker(&worker_id);
                 // A failed kill is not proof of death; preserve the journal
                 // even though the existing create-failure path retires metadata.
                 let _ = std::fs::remove_file(&descriptor_path);
@@ -458,6 +474,10 @@ impl Supervisor {
             let _ = child.kill().await;
             let _ = std::fs::remove_file(&descriptor_path);
             self.registry.remove(&worker_id).await;
+            self.file_shifts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove_worker(&worker_id);
             // A typed worker rejection relays verbatim (the typed text is the user-facing
             // refusal); the wrap stays for untyped failures.
             return Err(match response.error_info {
@@ -834,6 +854,10 @@ impl Supervisor {
         }
         self.registry.remove(&resident.worker_id).await;
         self.registry.forget(&resident.worker_id).await;
+        self.file_shifts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove_worker(&resident.worker_id);
         self.session_subscribers.remove_session(&resident.worker_id);
         if root_active_session_id != resident.worker_id {
             self.session_subscribers

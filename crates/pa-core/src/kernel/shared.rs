@@ -141,11 +141,12 @@ pub type StreamCallback = Arc<dyn Fn(&str, StreamName) + Send + Sync>;
 /// resume.
 pub type BackgroundWorkSettledCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Coalesced file-write paths and bash command cwds observed inside the kernel.
+/// Coalesced file-write paths, file-read paths, and bash command cwds observed inside the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelFileActivity {
     pub paths: Vec<String>,
     pub cwds: Vec<String>,
+    pub read_paths: Vec<String>,
 }
 
 /// Callback receiving coalesced kernel file-write / cwd activity batches.
@@ -596,10 +597,15 @@ pub fn parse_file_activity_display(payload: &Value) -> Option<KernelFileActivity
     };
     let paths = extract("paths");
     let cwds = extract("cwds");
-    if paths.is_empty() && cwds.is_empty() {
+    let read_paths = extract("reads");
+    if paths.is_empty() && cwds.is_empty() && read_paths.is_empty() {
         return None;
     }
-    Some(KernelFileActivity { paths, cwds })
+    Some(KernelFileActivity {
+        paths,
+        cwds,
+        read_paths,
+    })
 }
 
 /// Parse an [`AGENT_MESSAGE_DISPLAY_MIME`] payload, tolerating malformed input.
@@ -660,5 +666,40 @@ mod tests {
             woken.is_ok(),
             "the hold release must wake the enabled notified waiter"
         );
+    }
+
+    #[test]
+    fn parse_file_activity_display_parses_optional_reads_and_caps_lists() {
+        assert!(parse_file_activity_display(&serde_json::json!({})).is_none());
+        assert!(parse_file_activity_display(&serde_json::json!({
+            "paths": [],
+            "cwds": [],
+            "reads": []
+        }))
+        .is_none());
+
+        let pure_reads = parse_file_activity_display(&serde_json::json!({
+            "paths": [],
+            "cwds": [],
+            "reads": ["/repo/a.rs", "/repo/a.rs", "", "/repo/b.rs"]
+        }))
+        .expect("pure reads should parse");
+        assert!(pure_reads.paths.is_empty());
+        assert!(pure_reads.cwds.is_empty());
+        assert_eq!(pure_reads.read_paths, vec!["/repo/a.rs", "/repo/b.rs"]);
+
+        let legacy_no_reads = parse_file_activity_display(&serde_json::json!({
+            "paths": ["/repo/w.rs"],
+            "cwds": ["/repo"]
+        }))
+        .expect("legacy payload without reads should parse");
+        assert_eq!(legacy_no_reads.paths, vec!["/repo/w.rs"]);
+        assert_eq!(legacy_no_reads.cwds, vec!["/repo"]);
+        assert!(legacy_no_reads.read_paths.is_empty());
+
+        let many: Vec<String> = (0..100).map(|i| format!("/repo/f{i}.rs")).collect();
+        let capped = parse_file_activity_display(&serde_json::json!({ "reads": many }))
+            .expect("capped reads should parse");
+        assert_eq!(capped.read_paths.len(), MAX_FILE_ACTIVITY_ITEMS);
     }
 }

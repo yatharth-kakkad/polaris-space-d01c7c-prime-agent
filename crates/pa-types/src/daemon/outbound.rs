@@ -328,12 +328,14 @@ pub enum DaemonOutbound {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Coalesced file-write paths and bash command working directories observed in a session kernel.
+    /// Coalesced file-write paths, file-read paths, and bash command working directories observed in a session kernel.
     SessionFileActivity {
         active_session_id: String,
         session_id: String,
         paths: Vec<String>,
         cwds: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        read_paths: Vec<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },
