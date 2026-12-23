@@ -627,6 +627,9 @@ jobs:
           cd prime-agent-runtime
           uv run --python 3.11 python -m unittest discover -s test
 
+      - name: Run Polaris release verifier regression tests
+        run: python3 -m unittest scripts/release/test_verify_polaris_release.py
+
   build-linux-x64:
     name: build-linux-x64 (optional)
     needs: [sync-upstream, verify]
@@ -1052,6 +1055,8 @@ jobs:
             assets+=("${dec}")
           done
           shopt -u nullglob
+
+          python3 scripts/release/verify_polaris_release.py             --release-dir release-out             --expected-version "${RELEASE_VERSION}"
 
           gh release create "${RELEASE_TAG}" \
             --repo "${GH_REPO}" \
