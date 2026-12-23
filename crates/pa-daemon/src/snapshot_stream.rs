@@ -12,6 +12,10 @@ use serde_json::{json, Value};
 /// product default (`SNAPSHOT_TARGET_CHUNK_BYTES`).
 pub(crate) const SNAPSHOT_TARGET_CHUNK_BYTES: usize = 512 * 1024;
 
+/// Byte budget for inline `image`/`video` payloads across `user` messages in a
+/// snapshot before oldest-first elision kicks in.
+pub(crate) const USER_SNAPSHOT_MEDIA_BUDGET_BYTES: usize = 6 * 1024 * 1024;
+
 /// Stream identity announced in the attach response and carried by every
 /// snapshot event (`snapshotStream` on the wire).
 #[derive(Debug, Clone)]
@@ -71,7 +75,17 @@ pub(crate) fn wants_image_elision(capabilities: &[String]) -> bool {
 /// (TS mounts `Image` components with `fallbackOnly`), so an image-heavy session
 /// stops shipping megabytes of base64 per attach; the store keeps the payload.
 /// A `toolResult` video block is elided the same way, with `elidedBytes` only.
+/// Inline `user` image/video blocks stay verbatim while their combined payload
+/// fits within [`USER_SNAPSHOT_MEDIA_BUDGET_BYTES`]; above that budget, `user`
+/// media blocks are elided oldest-first until remaining user media fits.
 pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
+    elide_snapshot_image_payloads_with_user_budget(messages, USER_SNAPSHOT_MEDIA_BUDGET_BYTES);
+}
+
+pub(crate) fn elide_snapshot_image_payloads_with_user_budget(
+    messages: &mut [Value],
+    user_media_budget: usize,
+) {
     for message in messages.iter_mut() {
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
             continue;
@@ -80,38 +94,88 @@ pub(crate) fn elide_snapshot_image_payloads(messages: &mut [Value]) {
             continue;
         };
         for block in content.iter_mut() {
-            let is_image = block.get("type").and_then(Value::as_str) == Some("image");
-            let is_video = block.get("type").and_then(Value::as_str) == Some("video");
-            // The immutable reads (payload length, the bounded-prefix dimension parse) end
-            // here; the marker writes below borrow the block mutably.
-            let (payload_chars, dimensions) = match (
-                is_image,
-                block.get("data").and_then(Value::as_str),
-                block.get("mimeType").and_then(Value::as_str),
-            ) {
-                (true, Some(data), Some(mime)) if !data.is_empty() => (
-                    data.len(),
-                    pa_core::get_image_dimensions_prefix(
-                        data,
-                        mime,
-                        pa_core::IMAGE_DIMENSIONS_PREFIX_BYTES,
-                    ),
-                ),
-                // A video has no pixel dimensions to keep: the size alone marks the elision.
-                (false, Some(data), Some(_)) if is_video && !data.is_empty() => (data.len(), None),
-                _ => continue,
-            };
-            let Some(object) = block.as_object_mut() else {
-                continue;
-            };
-            object.insert("elidedBytes".to_string(), json!(payload_chars));
-            if let Some(dimensions) = dimensions {
-                object.insert("widthPx".to_string(), json!(dimensions.width_px));
-                object.insert("heightPx".to_string(), json!(dimensions.height_px));
-            }
-            object.insert("data".to_string(), json!(""));
+            elide_media_block(block);
         }
     }
+
+    let mut remaining_user_media_bytes: usize = messages
+        .iter()
+        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flat_map(|content| content.iter())
+        .map(inline_media_payload_len)
+        .sum();
+
+    if remaining_user_media_bytes <= user_media_budget {
+        return;
+    }
+
+    for message in messages.iter_mut() {
+        if remaining_user_media_bytes <= user_media_budget {
+            break;
+        }
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(content) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in content.iter_mut() {
+            if remaining_user_media_bytes <= user_media_budget {
+                break;
+            }
+            let elided = elide_media_block(block);
+            remaining_user_media_bytes = remaining_user_media_bytes.saturating_sub(elided);
+        }
+    }
+}
+
+fn inline_media_payload_len(block: &Value) -> usize {
+    let is_media = matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "video")
+    );
+    if !is_media || block.get("mimeType").and_then(Value::as_str).is_none() {
+        return 0;
+    }
+    block
+        .get("data")
+        .and_then(Value::as_str)
+        .map_or(0, str::len)
+}
+
+fn elide_media_block(block: &mut Value) -> usize {
+    let is_image = block.get("type").and_then(Value::as_str) == Some("image");
+    let is_video = block.get("type").and_then(Value::as_str) == Some("video");
+    // The immutable reads (payload length, the bounded-prefix dimension parse) end
+    // here; the marker writes below borrow the block mutably.
+    let (payload_chars, dimensions) = match (
+        is_image,
+        block.get("data").and_then(Value::as_str),
+        block.get("mimeType").and_then(Value::as_str),
+    ) {
+        (true, Some(data), Some(mime)) if !data.is_empty() => (
+            data.len(),
+            pa_core::get_image_dimensions_prefix(
+                data,
+                mime,
+                pa_core::IMAGE_DIMENSIONS_PREFIX_BYTES,
+            ),
+        ),
+        // A video has no pixel dimensions to keep: the size alone marks the elision.
+        (false, Some(data), Some(_)) if is_video && !data.is_empty() => (data.len(), None),
+        _ => return 0,
+    };
+    let Some(object) = block.as_object_mut() else {
+        return 0;
+    };
+    object.insert("elidedBytes".to_string(), json!(payload_chars));
+    if let Some(dimensions) = dimensions {
+        object.insert("widthPx".to_string(), json!(dimensions.width_px));
+        object.insert("heightPx".to_string(), json!(dimensions.height_px));
+    }
+    object.insert("data".to_string(), json!(""));
+    payload_chars
 }
 
 /// Snapshot id: `<activeSessionId>-<generation>-<sequence>` derived from
@@ -452,6 +516,80 @@ mod tests {
         elide_snapshot_image_payloads(&mut elided);
         assert_eq!(elided[0]["content"][1]["data"], json!(""));
         assert!(elided[0]["content"][1].get("elidedBytes").is_none());
+    }
+
+    fn user_screenshot(text: &str, payload: &str, timestamp: u64) -> Value {
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": text },
+                { "type": "image", "data": payload, "mimeType": "image/png" }
+            ],
+            "timestamp": timestamp
+        })
+    }
+
+    #[test]
+    fn elision_evicts_oldest_user_screenshots_when_over_budget() {
+        let oldest = format!("{}{}", tiny_png(1280, 720), "A".repeat(400));
+        let middle = format!("{}{}", tiny_png(1920, 1080), "B".repeat(400));
+        let recent = format!("{}{}", tiny_png(2560, 1440), "C".repeat(400));
+        let newest = format!("{}{}", tiny_png(3024, 1964), "D".repeat(400));
+        let budget = recent.len() + newest.len();
+
+        let recent_msg = user_screenshot("third shot", &recent, 4);
+        let newest_msg = user_screenshot("fourth shot", &newest, 5);
+        let assistant_msg = json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "noted" }],
+            "timestamp": 2
+        });
+        let mut messages = vec![
+            user_screenshot("first shot", &oldest, 1),
+            assistant_msg.clone(),
+            user_screenshot("second shot", &middle, 3),
+            recent_msg.clone(),
+            newest_msg.clone(),
+        ];
+
+        elide_snapshot_image_payloads_with_user_budget(&mut messages, budget);
+
+        let first_block = &messages[0]["content"][1];
+        assert_eq!(first_block["data"], json!(""));
+        assert_eq!(first_block["elidedBytes"], json!(oldest.len()));
+        assert_eq!(first_block["widthPx"], json!(1280));
+        assert_eq!(first_block["heightPx"], json!(720));
+        assert_eq!(first_block["mimeType"], json!("image/png"));
+        assert_eq!(messages[0]["content"][0]["text"], json!("first shot"));
+
+        let second_block = &messages[2]["content"][1];
+        assert_eq!(second_block["data"], json!(""));
+        assert_eq!(second_block["elidedBytes"], json!(middle.len()));
+        assert_eq!(second_block["widthPx"], json!(1920));
+        assert_eq!(second_block["heightPx"], json!(1080));
+        assert_eq!(second_block["mimeType"], json!("image/png"));
+        assert_eq!(messages[2]["content"][0]["text"], json!("second shot"));
+
+        // Interleaved assistant message and newest screenshots within budget stay verbatim.
+        assert_eq!(messages[1], assistant_msg);
+        assert_eq!(messages[3], recent_msg);
+        assert_eq!(messages[4], newest_msg);
+    }
+
+    #[test]
+    fn elision_evicts_single_user_screenshot_exceeding_budget() {
+        let oversized = format!("{}{}", tiny_png(2880, 1800), "Z".repeat(1024));
+        let mut messages = vec![user_screenshot("huge retina shot", &oversized, 1)];
+
+        elide_snapshot_image_payloads_with_user_budget(&mut messages, 512);
+
+        let block = &messages[0]["content"][1];
+        assert_eq!(block["data"], json!(""));
+        assert_eq!(block["elidedBytes"], json!(oversized.len()));
+        assert_eq!(block["widthPx"], json!(2880));
+        assert_eq!(block["heightPx"], json!(1800));
+        assert_eq!(block["mimeType"], json!("image/png"));
+        assert_eq!(messages[0]["content"][0]["text"], json!("huge retina shot"));
     }
 
     #[test]
