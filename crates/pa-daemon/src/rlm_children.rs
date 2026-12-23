@@ -1745,3 +1745,6 @@ mod spawn_name_reservation_tests;
 
 #[cfg(test)]
 mod subagent_effort_tests;
+
+#[cfg(test)]
+mod subagent_routing_tests;

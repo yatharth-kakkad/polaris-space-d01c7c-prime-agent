@@ -364,6 +364,54 @@ pub const MIN_PYTHON_MAX_OUTPUT_CHARS: usize = 1_024;
 /// Maximum allowed value for `pythonMaxOutputChars` (1 MiB).
 pub const MAX_PYTHON_MAX_OUTPUT_CHARS: usize = 1_048_576;
 
+/// Default wall-clock budget for opt-in subagent tier routing (ms).
+pub const DEFAULT_SUBAGENT_ROUTING_TIMEOUT_MS: u64 = 3_000;
+
+/// Minimum clamped wall-clock budget for opt-in subagent tier routing (ms).
+pub const MIN_SUBAGENT_ROUTING_TIMEOUT_MS: u64 = 500;
+
+/// Maximum clamped wall-clock budget for opt-in subagent tier routing (ms).
+pub const MAX_SUBAGENT_ROUTING_TIMEOUT_MS: u64 = 15_000;
+
+/// Candidate model selectors per complexity tier for `subagentRouting`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentRoutingTiers {
+    #[serde(default)]
+    pub high: Vec<String>,
+    #[serde(default)]
+    pub mid: Vec<String>,
+    #[serde(default)]
+    pub low: Vec<String>,
+}
+
+/// Opt-in task-aware model routing for `rlm.spawn` when no explicit `model` is passed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentRoutingSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(rename = "routerModel", default, skip_serializing_if = "Option::is_none")]
+    pub router_model: Option<String>,
+    #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub tiers: SubagentRoutingTiers,
+}
+
+impl SubagentRoutingSettings {
+    /// Effective timeout in milliseconds, defaulting to `3000` and clamped to `500..=15_000`.
+    #[must_use]
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or(DEFAULT_SUBAGENT_ROUTING_TIMEOUT_MS)
+            .clamp(
+                MIN_SUBAGENT_ROUTING_TIMEOUT_MS,
+                MAX_SUBAGENT_ROUTING_TIMEOUT_MS,
+            )
+    }
+}
+
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -373,6 +421,8 @@ pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub subagent_default_model: Option<String>,
+    #[serde(rename = "subagentRouting", default, skip_serializing_if = "Option::is_none")]
+    pub subagent_routing: Option<SubagentRoutingSettings>,
     pub update_channel: Option<UpdateChannel>,
     pub recent_models: Option<Vec<String>>,
     pub auxiliary_model: Option<String>,

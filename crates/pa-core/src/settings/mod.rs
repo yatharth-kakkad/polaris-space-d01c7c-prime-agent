@@ -17,5 +17,7 @@ pub use storage::{
 };
 pub use types::{
     AgentInboxMode, AutoRefineSettings, AutonomousSettings, CompactionSettings, QueueModeSetting,
-    Settings, ThinkingLevelSetting, TransportSetting, UpdateChannel, WebSearchProvider,
+    Settings, SubagentRoutingSettings, SubagentRoutingTiers, ThinkingLevelSetting,
+    TransportSetting, UpdateChannel, WebSearchProvider, DEFAULT_SUBAGENT_ROUTING_TIMEOUT_MS,
+    MAX_SUBAGENT_ROUTING_TIMEOUT_MS, MIN_SUBAGENT_ROUTING_TIMEOUT_MS,
 };

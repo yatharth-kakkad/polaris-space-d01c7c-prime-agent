@@ -226,25 +226,94 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             .await?
                     }
                     RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
-                        let subagent_override = (request.kind == RlmSpawnKind::Subagent)
-                            .then(|| {
-                                this.subagent_model
+                        if request.kind == RlmSpawnKind::Subagent && request.model.is_none() {
+                            let routing_cwd = cwd.clone();
+                            let routing_agent_dir = this.agent_dir.clone();
+                            let routing_cfg = tokio::task::spawn_blocking(move || {
+                                pa_core::settings::SettingsManager::create(
+                                    &routing_cwd,
+                                    &routing_agent_dir,
+                                )
+                                .get_subagent_routing()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|cfg| cfg.enabled);
+
+                            if let Some(routing) = routing_cfg {
+                                let routed = pa_core::session_engine::subagent_router::route_subagent_model(
+                                    &cwd,
+                                    &this.agent_dir,
+                                    &request.prompt,
+                                    identity.model.as_deref(),
+                                    &routing,
+                                    identity.session_id.as_deref(),
+                                )
+                                .await;
+                                if let Some(decision) = routed {
+                                    let selector = format!(
+                                        "{}/{}",
+                                        decision.model.provider, decision.model.id
+                                    );
+                                    match resolve_child_model_allowlisted(
+                                        &this,
+                                        Some(&selector),
+                                        "spawn",
+                                        "subagent",
+                                    )
+                                    .await
+                                    {
+                                        Ok(resolved) => resolved,
+                                        Err(_) => {
+                                            resolve_child_model_allowlisted(
+                                                &this, None, "spawn", "subagent",
+                                            )
+                                            .await?
+                                        }
+                                    }
+                                } else {
+                                    // Fail-open fallback: inherit the parent model.
+                                    resolve_child_model_allowlisted(
+                                        &this, None, "spawn", "subagent",
+                                    )
+                                    .await?
+                                }
+                            } else {
+                                let subagent_override = this
+                                    .subagent_model
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone()
-                            })
-                            .flatten();
-                        let requested_ref = request
-                            .model
-                            .as_deref()
-                            .or(subagent_override.as_deref());
-                        resolve_child_model_allowlisted(
-                            &this,
-                            requested_ref,
-                            "spawn",
-                            "subagent",
-                        )
-                        .await?
+                                    .clone();
+                                resolve_child_model_allowlisted(
+                                    &this,
+                                    subagent_override.as_deref(),
+                                    "spawn",
+                                    "subagent",
+                                )
+                                .await?
+                            }
+                        } else {
+                            let subagent_override = (request.kind == RlmSpawnKind::Subagent)
+                                .then(|| {
+                                    this.subagent_model
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .clone()
+                                })
+                                .flatten();
+                            let requested_ref = request
+                                .model
+                                .as_deref()
+                                .or(subagent_override.as_deref());
+                            resolve_child_model_allowlisted(
+                                &this,
+                                requested_ref,
+                                "spawn",
+                                "subagent",
+                            )
+                            .await?
+                        }
                     }
                 };
                 let clamped_thinking = clamp_child_thinking(

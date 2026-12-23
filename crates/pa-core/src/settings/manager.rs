@@ -10,7 +10,8 @@ use super::load::from_value_lenient;
 use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
-    QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting, UpdateChannel,
+    QueueModeSetting, Settings, SubagentRoutingSettings, ThinkingLevelSetting, TransportSetting,
+    UpdateChannel,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -595,6 +596,12 @@ impl SettingsManager {
             .as_ref()
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty())
+    }
+
+    /// Opt-in task-aware tier routing configuration for `rlm.spawn`.
+    #[must_use]
+    pub fn get_subagent_routing(&self) -> Option<SubagentRoutingSettings> {
+        self.merged.subagent_routing.clone()
     }
 
     #[must_use]

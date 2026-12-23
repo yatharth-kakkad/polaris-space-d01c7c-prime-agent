@@ -54,6 +54,7 @@ pub mod skill_problems_notice;
 pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
+pub mod subagent_router;
 pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
