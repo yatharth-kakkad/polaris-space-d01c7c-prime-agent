@@ -629,6 +629,13 @@ fn derive_waiting_status_label(summary: &Value) -> Option<String> {
         return Some("waiting on bash".to_string());
     }
     if summary
+        .get("hasBackgroundWakeWork")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some("background work".to_string());
+    }
+    if summary
         .get("hasRunningSubagents")
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -896,6 +903,25 @@ mod tests {
         assert_eq!(
             waiting_bash.status_label.as_deref(),
             Some("waiting on bash")
+        );
+
+        let waiting_background = roster.write_summary(
+            json!({
+                "sessionId": "s-bg",
+                "activeSessionId": "a-bg",
+                "activity": "working",
+                "isStreaming": false,
+                "isCompacting": false,
+                "isBashRunning": false,
+                "hasBackgroundWakeWork": true,
+                "hasRunningSubagents": false,
+            }),
+            Some("w-bg"),
+            None,
+        );
+        assert_eq!(
+            waiting_background.status_label.as_deref(),
+            Some("background work")
         );
 
         let streaming = roster.write_summary(
