@@ -156,7 +156,7 @@ pub fn format_live_plan_context(plan: &SessionPlan, from_earlier_turn: bool) -> 
             ""
         };
         return format!(
-            "<live-plan revision=\"{}\" status=\"all-completed\"{user_attr}>All {} previous steps are finished. Call `await rlm.plan.write([...])` with a fresh list if this message begins new multi-step work.</live-plan>",
+            "<live-plan revision=\"{}\" status=\"all-completed\"{user_attr}>All {} previous steps are finished. If this message requests any edits, fixes, revisions, or actionable work (even 1-2 steps), call `await rlm.plan.write([...])` first to start a fresh roadmap so progress and notifications track every task.</live-plan>",
             plan.revision,
             plan.items.len()
         );
@@ -204,7 +204,7 @@ pub fn format_live_plan_context(plan: &SessionPlan, from_earlier_turn: bool) -> 
         lines.push(format!("Warning: {warning}"));
     }
     lines.push(
-        "Update this roadmap as each step finishes or scope changes (`await rlm.plan.advance()` / `done(..., start_next=True)` / `append(...)` / `edit(...)` / `skip(...)` / `write([...])`); preserve completed steps on steers and reconcile every step before your final answer.".to_string(),
+        "Mark each step done immediately when that task finishes — never batch completions at the end, since notifications fire per step and on completion (`await rlm.plan.advance()` / `done(..., start_next=True)`); add steps via `append(...)`/`insert(...)` whenever steers arrive (or `edit(...)`/`skip(...)`/`write([...])`), preserve completed steps on steers, and reconcile every step before your final answer.".to_string(),
     );
     lines.push("</live-plan>".to_string());
     lines.join("\n")
@@ -1360,5 +1360,95 @@ mod tests {
             .unwrap();
         assert_eq!(fresh.items.len(), 1);
         assert_eq!(fresh.items[0].content, "Fresh plan step");
+    }
+
+    #[test]
+    fn one_and_two_step_plans_and_all_completed_guidance_work_cleanly() {
+        let mut driver = PlanDriver::new(true);
+
+        // 1-step roadmap works cleanly without any minimum-step restriction.
+        let one_step = driver
+            .apply(
+                &json!({ "op": "write", "items": ["Fix typo in config parser"] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("1-step active plan");
+        assert_eq!(one_step.items.len(), 1);
+        assert_eq!(one_step.items[0].status, PlanStepStatus::InProgress);
+        assert_eq!(one_step.counts.in_progress, 1);
+
+        let one_active_ctx = format_live_plan_context(&one_step, false);
+        assert!(one_active_ctx.contains("1. [in_progress] Fix typo in config parser"));
+        assert!(one_active_ctx.contains("Mark each step done immediately when that task finishes"));
+        assert!(one_active_ctx.contains("notifications fire per step and on completion"));
+        assert!(one_active_ctx.contains("add steps via `append(...)`/`insert(...)` whenever steers arrive"));
+
+        let one_done = driver
+            .apply(
+                &json!({ "op": "done", "steps": [1] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("1-step completed plan");
+        assert_eq!(one_done.counts.completed, 1);
+        assert_eq!(one_done.counts.in_progress, 0);
+
+        let one_done_ctx = format_live_plan_context(&one_done, true);
+        assert!(one_done_ctx.contains("status=\"all-completed\""));
+        assert!(one_done_ctx.contains(
+            "All 1 previous steps are finished. If this message requests any edits, fixes, revisions, or actionable work (even 1-2 steps), call `await rlm.plan.write([...])` first to start a fresh roadmap so progress and notifications track every task."
+        ));
+
+        // 2-step follow-up revision roadmap right after a completed roadmap works cleanly.
+        let two_step = driver
+            .apply(
+                &json!({
+                    "op": "write",
+                    "items": ["Apply requested copy edit", "Run targeted tests"]
+                }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("2-step active plan");
+        assert_eq!(two_step.items.len(), 2);
+        assert_eq!(two_step.items[0].status, PlanStepStatus::InProgress);
+        assert_eq!(two_step.items[1].status, PlanStepStatus::Pending);
+
+        let mid = driver
+            .apply(
+                &json!({ "op": "done", "steps": [1], "startNext": true }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("2-step midpoint plan");
+        assert_eq!(mid.items[0].status, PlanStepStatus::Completed);
+        assert_eq!(mid.items[1].status, PlanStepStatus::InProgress);
+
+        let two_done = driver
+            .apply(
+                &json!({ "op": "done", "steps": [2] }),
+                PlanUpdatedBy::Agent,
+                None,
+            )
+            .unwrap()
+            .plan
+            .expect("2-step completed plan");
+        assert_eq!(two_done.counts.completed, 2);
+        assert_eq!(two_done.counts.in_progress, 0);
+
+        let two_done_ctx = format_live_plan_context(&two_done, true);
+        assert!(two_done_ctx.contains("status=\"all-completed\""));
+        assert!(two_done_ctx.contains("All 2 previous steps are finished."));
+        assert!(two_done_ctx.contains("even 1-2 steps"));
+        assert!(two_done_ctx.contains("await rlm.plan.write([...])"));
     }
 }

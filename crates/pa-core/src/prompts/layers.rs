@@ -154,4 +154,40 @@ mod tests {
             "child usage layer must never expose rlm.ask("
         );
     }
+
+    #[test]
+    fn coordinator_layers_require_roadmap_for_actionable_work_and_child_omits_write_rule() {
+        let coord_core = core_layer(false);
+        assert!(
+            coord_core.contains("1-24 steps"),
+            "coordinator core layer must document 1-24 roadmap steps"
+        );
+        assert!(
+            !coord_core.contains("3-24 steps"),
+            "coordinator core layer must not retain the old 3-24 step minimum"
+        );
+        assert!(
+            coord_core.contains("Mandatory for any actionable work"),
+            "coordinator core layer must mark rlm.plan.* mandatory for actionable work"
+        );
+        assert!(
+            coord_core.contains("notifications fire per step"),
+            "coordinator core layer must explain immediate per-step completion notifications"
+        );
+
+        let coord_usage = usage_layer(false);
+        let child_usage = usage_layer(true);
+        assert!(
+            coord_usage.contains("await rlm.plan.write([...])"),
+            "coordinator usage layer must require maintaining an active roadmap"
+        );
+        assert!(
+            coord_usage.contains("1-24 steps"),
+            "coordinator usage layer must reflect 1-24 steps"
+        );
+        assert!(
+            !child_usage.contains("rlm.plan.write"),
+            "child usage layer must never expose coordinator roadmap write rules"
+        );
+    }
 }
