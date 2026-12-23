@@ -14,14 +14,18 @@ use super::auxiliary_model::{
     resolve_auxiliary_model, session_fallback_with_headers, AuxiliaryModelContext,
 };
 
-const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate a concise 2-6 word title describing the user's request. Reply with only the title in plain text—no quotes, markdown, or trailing punctuation.";
+const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate an ultra-concise 2-4 word chat title (max 36 characters) capturing the core topic. Reply with only the title in plain text—no quotes, markdown, filler words, or trailing punctuation.";
 
-const MAX_TITLE_CHARS: usize = 60;
+const MAX_TITLE_CHARS: usize = 36;
 const MAX_PROMPT_CHARS: usize = 1_200;
 const AUTO_TITLE_REQUIRED_CONTEXT_TOKENS: u64 = 2_000;
-const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(15);
-const AUTO_TITLE_MAX_TOKENS: u64 = 48;
-const AUTO_TITLE_REASONING_MAX_TOKENS: u64 = 128;
+const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTO_TITLE_MAX_TOKENS: u64 = 64;
+/// Reasoning models (e.g. Gemini 4, GPT reasoning, Claude thinking) count
+/// thinking tokens against `max_tokens`/`maxOutputTokens`. A small budget like
+/// 128 gets exhausted by thinking alone and yields zero text blocks.
+const AUTO_TITLE_REASONING_MAX_TOKENS: u64 = 1_024;
+const AUTO_TITLE_REASONING_RETRY_MAX_TOKENS: u64 = 2_048;
 
 /// Whether a user prompt is eligible for automatic session titling:
 /// non-empty after trimming and not a slash command (`/help`, `/compact`, …).
@@ -175,55 +179,71 @@ pub async fn generate_session_title(
         tools: None,
     };
 
-    let cancel = tokio_util::sync::CancellationToken::new();
-    let _cancel_on_drop = cancel.clone().drop_guard();
     let reasoning = minimum_reasoning(&resolved.model);
-    let max_tokens = if reasoning.is_some() {
+    let initial_budget = if reasoning.is_some() {
         AUTO_TITLE_REASONING_MAX_TOKENS
     } else {
         AUTO_TITLE_MAX_TOKENS
     };
-    let mut stream_options =
-        pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
-            signal: Some(cancel),
-            max_tokens: Some(max_tokens),
-            api_key: resolved.api_key,
-            session_id: session_id.map(str::to_string),
-            // One-off title prompt rides SSE: never interferes with a Codex WebSocket.
-            transport: Some(pa_ai::types::Transport::Sse),
-            headers: resolved
-                .headers
-                .map(|headers| headers.into_iter().collect()),
-            ..Default::default()
-        });
-    stream_options.reasoning = reasoning;
+    let budgets: &[u64] = if reasoning.is_some() {
+        &[initial_budget, AUTO_TITLE_REASONING_RETRY_MAX_TOKENS]
+    } else {
+        &[initial_budget]
+    };
 
-    let response = tokio::time::timeout(
-        AUTO_TITLE_TIMEOUT,
-        pa_ai::complete_simple(&resolved.model, &context, Some(stream_options)),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    for &max_tokens in budgets {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let mut stream_options =
+            pa_ai::types::SimpleStreamOptions::from_base(pa_ai::types::StreamOptions {
+                signal: Some(cancel),
+                max_tokens: Some(max_tokens),
+                api_key: resolved.api_key.clone(),
+                session_id: session_id.map(str::to_string),
+                // One-off title prompt rides SSE: never interferes with a Codex WebSocket.
+                transport: Some(pa_ai::types::Transport::Sse),
+                headers: resolved
+                    .headers
+                    .clone()
+                    .map(|headers| headers.into_iter().collect()),
+                ..Default::default()
+            });
+        stream_options.reasoning = reasoning;
 
-    if matches!(
-        response.stop_reason,
-        StopReason::Error | StopReason::Aborted | StopReason::ToolUse
-    ) {
-        return None;
+        let response = tokio::time::timeout(
+            AUTO_TITLE_TIMEOUT,
+            pa_ai::complete_simple(&resolved.model, &context, Some(stream_options)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        if matches!(
+            response.stop_reason,
+            StopReason::Error | StopReason::Aborted | StopReason::ToolUse
+        ) {
+            return None;
+        }
+
+        let text = response
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if let Some(title) = sanitize_auto_title(&text) {
+            return Some(title);
+        }
+        // Only retry if thinking tokens exhausted max_tokens before emitting text.
+        if response.stop_reason != StopReason::Length {
+            return None;
+        }
     }
-
-    let text = response
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    sanitize_auto_title(&text)
+    None
 }
 
 #[cfg(test)]
@@ -285,15 +305,18 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_truncates_on_word_boundary_at_60_chars() {
+    fn sanitize_truncates_on_word_boundary_at_36_chars() {
         let long =
             "Investigate intermittent timeout when reconnecting to the supervisor socket after sleep";
         let title = sanitize_auto_title(long).expect("non-empty title");
         assert!(title.chars().count() <= MAX_TITLE_CHARS);
-        assert_eq!(
-            title,
-            "Investigate intermittent timeout when reconnecting to the"
-        );
+        assert_eq!(title, "Investigate intermittent timeout");
+    }
+
+    #[test]
+    fn reasoning_budget_leaves_headroom_for_thoughts_and_title_text() {
+        assert!(AUTO_TITLE_REASONING_MAX_TOKENS >= 1_024);
+        assert!(AUTO_TITLE_REASONING_RETRY_MAX_TOKENS > AUTO_TITLE_REASONING_MAX_TOKENS);
     }
 
     #[test]
