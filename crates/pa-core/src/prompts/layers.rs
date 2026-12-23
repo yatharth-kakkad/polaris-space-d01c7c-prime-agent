@@ -131,7 +131,6 @@ mod tests {
         assert!(!child_core.contains("rlm.session.set_model("));
         assert!(!child_core.contains("rlm.create_session("));
         assert!(child_core.contains("rlm.plan.show()"));
-        assert!(child_core.contains("rlm.experiments.get()"));
         assert!(child_core.contains("rlm.session.get_model()"));
         assert!(child_core.contains("rlm.skills.list()"));
 
@@ -140,5 +139,19 @@ mod tests {
         assert!(coord_usage.contains("Rules for root agents (depth 0):"));
         assert!(!child_usage.contains("Rules for root agents (depth 0):"));
         assert!(!child_usage.contains("goal.complete()"));
+    }
+
+    #[test]
+    fn coordinator_usage_layer_requires_rlm_ask_and_child_omits_it() {
+        let coord_usage = usage_layer(false);
+        let child_usage = usage_layer(true);
+        assert!(
+            coord_usage.contains("await rlm.ask(...)"),
+            "coordinator usage layer must include the mandatory rlm.ask(...) rule"
+        );
+        assert!(
+            !child_usage.contains("rlm.ask("),
+            "child usage layer must never expose rlm.ask("
+        );
     }
 }

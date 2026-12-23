@@ -312,13 +312,6 @@ pub struct AgentSessionEngine {
     >,
     plan_mutation_hook:
         std::sync::Mutex<Option<pa_core::session_engine::runtime::PlanMutationHook>>,
-    experiment_board_driver: std::sync::Mutex<
-        Option<
-            std::sync::Arc<tokio::sync::Mutex<pa_core::experiment_board::ExperimentBoardDriver>>,
-        >,
-    >,
-    experiment_board_mutation_hook:
-        std::sync::Mutex<Option<pa_core::session_engine::runtime::ExperimentBoardMutationHook>>,
     file_activity_callback: std::sync::Mutex<Option<pa_core::kernel::shared::FileActivityCallback>>,
     /// The worker's roster push queue, fired when background work settles
     /// so the roster refreshes without waiting for a wake turn.

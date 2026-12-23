@@ -102,9 +102,6 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "plan_get"
         | "plan_update"
         | "plan_clear"
-        | "experiment_board_get"
-        | "experiment_board_update"
-        | "experiment_board_clear"
         | "activate_skill_trigger"
         | "deactivate_skill_trigger"
         | "list_skill_triggers" => Session,
@@ -167,7 +164,6 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_tool_definition",
     "user_question_list",
     "plan_get",
-    "experiment_board_get",
     "list_skill_triggers",
 ];
 

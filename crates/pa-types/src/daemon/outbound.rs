@@ -315,19 +315,6 @@ pub enum DaemonOutbound {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Broadcast whenever a session's durable experiment board is written, updated, or cleared.
-    ExperimentBoardChanged {
-        active_session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session_id: Option<String>,
-        #[serde(default)]
-        board: Option<crate::experiment_board::ExperimentBoard>,
-        revision: u64,
-        updated_by: crate::experiment_board::ExperimentUpdatedBy,
-        updated_at: u64,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
     /// Coalesced file-write paths, file-read paths, and bash command working directories observed in a session kernel.
     SessionFileActivity {
         active_session_id: String,

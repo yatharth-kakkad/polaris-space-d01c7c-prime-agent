@@ -217,10 +217,6 @@ pub struct AgentSession {
     /// their `model_usage` rows: the session file unless the host binds
     /// its durable store (the daemon worker's).
     usage_store: std::sync::Arc<dyn usage_store::UsageStore>,
-    /// Shared experiment board driver (wired by `SessionEngine`) for
-    /// zero-overhead compaction continuity when a board is active.
-    experiment_board_driver:
-        Option<Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>>,
     /// Shared session plan driver (wired by `SessionEngine`) for
     /// zero-overhead compaction continuity when an unfinished plan is active.
     plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
@@ -298,7 +294,6 @@ impl AgentSession {
             refinements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refinement_cancel: std::sync::Mutex::default(),
             usage_store,
-            experiment_board_driver: None,
             plan_driver: None,
             pending_file_shifts: None,
         };
@@ -321,14 +316,6 @@ impl AgentSession {
     /// daemon's ACP transport records goal usage into it).
     pub fn shared_persistence(&self) -> Arc<tokio::sync::Mutex<SessionManager>> {
         self.session.clone()
-    }
-
-    /// Bind the session's shared experiment board driver for compaction continuity.
-    pub fn set_experiment_board_driver(
-        &mut self,
-        driver: Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>,
-    ) {
-        self.experiment_board_driver = Some(driver);
     }
 
     /// Bind the session's shared plan driver for compaction continuity.

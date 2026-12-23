@@ -358,7 +358,7 @@ impl Worker {
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.clear_session_closed();
         }
-        let (rlm_depth, summary, child_script, persisted_plan, persisted_experiment_board) = {
+        let (rlm_depth, summary, child_script, persisted_plan) = {
             let (mut core, inputs) = self.summary_inputs();
             // The moved-to file's persisted depth wins (the replacement
             // carries no create-config depth).
@@ -373,16 +373,11 @@ impl Worker {
                 .store
                 .as_ref()
                 .and_then(SessionFile::persisted_plan_state);
-            let persisted_experiment_board = core
-                .store
-                .as_ref()
-                .and_then(SessionFile::persisted_experiment_board_state);
             (
                 rlm_depth,
                 self.summary_locked(&core, inputs),
                 child_script,
                 persisted_plan,
-                persisted_experiment_board,
             )
         };
         self.pending_file_shifts
@@ -412,33 +407,6 @@ impl Worker {
         };
         if let Some(state) = plan_changed {
             super::broadcast_plan_changed(&self.core, &self.events, &state);
-        }
-        let experiment_board_changed = {
-            let mut experiment_board_driver = self.experiment_board_driver.lock().await;
-            let before = experiment_board_driver.current();
-            experiment_board_driver.set_coordinator(rlm_depth == 0);
-            experiment_board_driver
-                .set_session_context(Some(summary.session_id.clone()), Some(summary.cwd.clone()));
-            experiment_board_driver.adopt_persisted(persisted_experiment_board.clone());
-            let after = experiment_board_driver.current();
-            if before == after {
-                None
-            } else {
-                Some(pa_types::experiment_board::PersistedExperimentBoardState {
-                    board: after,
-                    revision: experiment_board_driver.revision(),
-                    updated_at: persisted_experiment_board
-                        .as_ref()
-                        .map_or(0, |state| state.updated_at),
-                    updated_by: persisted_experiment_board.as_ref().map_or(
-                        pa_types::experiment_board::ExperimentUpdatedBy::Agent,
-                        |state| state.updated_by,
-                    ),
-                })
-            }
-        };
-        if let Some(state) = experiment_board_changed {
-            super::broadcast_experiment_board_changed(&self.core, &self.events, &state);
         }
         // No thinking flag rides the rebind (the create command's level is
         // already resolved on the engine), and the TS replacement runtime

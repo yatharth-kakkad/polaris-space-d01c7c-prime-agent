@@ -74,7 +74,6 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "file_activity_events",
             "subagent_lifecycle_events",
             "session_model_control",
-            "native_experiment_board",
         ])
     );
 

@@ -113,11 +113,6 @@ pub struct SessionEngineConfig {
     pub pending_file_shifts: Option<Arc<std::sync::Mutex<super::file_shifts::PendingFileShifts>>>,
     /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
     pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
-    /// Optional externally shared experiment board driver (used by daemon workers).
-    pub experiment_board_driver:
-        Option<Arc<tokio::sync::Mutex<crate::experiment_board::ExperimentBoardDriver>>>,
-    /// Post-mutation hook invoked after kernel `experiment_board_write` / `experiment_board_clear`.
-    pub experiment_board_mutation_hook: Option<super::runtime::ExperimentBoardMutationHook>,
     /// The session's shared cell wake: the embedding fires it to end a
     /// running cell's wait early when a user message or inbox arrival must
     /// reach the session. `None` creates a private, never-fired one (cells
@@ -353,8 +348,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             board_post_hook: config.board_post_hook.clone(),
             plan_driver: config.plan_driver.clone(),
             plan_mutation_hook: config.plan_mutation_hook.clone(),
-            experiment_board_driver: config.experiment_board_driver.clone(),
-            experiment_board_mutation_hook: config.experiment_board_mutation_hook.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
@@ -1080,9 +1073,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     session.set_auto_refine(auto_refine_allowed, auto_refine_gates);
     session.set_agent_dir(config.agent_dir.clone());
     session.set_usage_store(std::sync::Arc::clone(&wiring.usage_store));
-    session.set_experiment_board_driver(std::sync::Arc::clone(
-        wiring.runtime.experiment_board_driver(),
-    ));
     session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
     if let Some(pending_file_shifts) = pending_file_shifts {
         session.set_pending_file_shifts(pending_file_shifts);

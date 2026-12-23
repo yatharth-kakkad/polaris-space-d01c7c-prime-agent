@@ -1431,42 +1431,6 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Fetch the session's active durable experiment board (`experiment_board_get`).
-    ExperimentBoardGet {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// Create or update the session's durable experiment board (`experiment_board_update`).
-    ExperimentBoardUpdate {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        board: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        entry_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        updated_by: Option<String>,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
-    /// Clear the session's durable experiment board (`experiment_board_clear`).
-    ExperimentBoardClear {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        active_session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        updated_by: Option<String>,
-        #[serde(flatten)]
-        rest: JsonMap,
-    },
     /// Inject a Python skill trigger into a specific session's REPL (`activate_skill_trigger`).
     ActivateSkillTrigger {
         #[serde(default, skip_serializing_if = "Option::is_none")]

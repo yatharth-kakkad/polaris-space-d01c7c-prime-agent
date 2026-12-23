@@ -584,7 +584,7 @@ impl Worker {
         let mut interrupted_compaction_persisted = interrupted_compaction_requested;
         // The core lock stays inside this block: everything after it may await,
         // and a std MutexGuard must never ride an await point.
-        let (summary, rlm_depth, persisted_plan, persisted_experiment_board) = {
+        let (summary, rlm_depth, persisted_plan) = {
             let (mut core, inputs) = self.summary_inputs();
             core.cwd = cwd;
             core.steering = steering;
@@ -661,28 +661,16 @@ impl Worker {
                 .store
                 .as_ref()
                 .and_then(SessionFile::persisted_plan_state);
-            let persisted_experiment_board = core
-                .store
-                .as_ref()
-                .and_then(SessionFile::persisted_experiment_board_state);
             (
                 self.summary_locked(&core, inputs),
                 rlm_depth,
                 persisted_plan,
-                persisted_experiment_board,
             )
         };
         {
             let mut plan_driver = self.plan_driver.lock().await;
             plan_driver.set_coordinator(rlm_depth == 0);
             plan_driver.adopt_persisted(persisted_plan);
-        }
-        {
-            let mut experiment_board_driver = self.experiment_board_driver.lock().await;
-            experiment_board_driver.set_coordinator(rlm_depth == 0);
-            experiment_board_driver
-                .set_session_context(Some(summary.session_id.clone()), Some(summary.cwd.clone()));
-            experiment_board_driver.adopt_persisted(persisted_experiment_board);
         }
         // The engine's agent-level queues drain per the same modes the
         // worker lane delivers by.
@@ -895,7 +883,6 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     capabilities.push("native_plan".to_string());
     capabilities.push("file_activity_events".to_string());
     capabilities.push("subagent_lifecycle_events".to_string());
-    capabilities.push("native_experiment_board".to_string());
     capabilities
 }
 

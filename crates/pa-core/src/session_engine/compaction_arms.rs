@@ -332,26 +332,6 @@ impl AgentSession {
                 prepared.entry.harness_digest = None;
                 prepared.entry.harness_state_fingerprint = None;
             }
-            let active_board = match &self.experiment_board_driver {
-                Some(driver) => driver.lock().await.current(),
-                None => self
-                    .session
-                    .lock()
-                    .await
-                    .active_experiment_board_state()
-                    .and_then(|state| state.board),
-            };
-            if let Some(suffix) =
-                crate::session_engine::compact_session::append_active_experiment_board_line(
-                    &mut prepared.result.summary,
-                    active_board.as_ref(),
-                )
-            {
-                prepared.entry.summary.push_str(&suffix);
-                if let Some(sink) = options.summary_delta.as_ref() {
-                    sink(&suffix);
-                }
-            }
             let active_plan = match &self.plan_driver {
                 Some(driver) => driver.lock().await.current(),
                 None => self

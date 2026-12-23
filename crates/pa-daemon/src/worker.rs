@@ -56,12 +56,11 @@ use create::{active_session_id_of, worker_server_capabilities};
 // session_summary/SummaryInputs serve the in-crate test modules only, so allow the unused import.
 #[allow(unused_imports)]
 pub(crate) use summary::{
-    broadcast_custom_row_locked, broadcast_experiment_board_changed, broadcast_plan_changed,
-    broadcast_session_file_activity, broadcast_subagent_lifecycle, compact_action_label,
-    emit_worker_event_locked, emit_worker_event_with,
-    persist_and_broadcast_experiment_board_changed, persist_and_broadcast_plan_changed,
-    persist_and_emit_goal_update, persist_custom_row, push_roster_delta, session_snapshot,
-    session_summary, RosterPushContext, SummaryInputs,
+    broadcast_custom_row_locked, broadcast_plan_changed, broadcast_session_file_activity,
+    broadcast_subagent_lifecycle, compact_action_label, emit_worker_event_locked,
+    emit_worker_event_with, persist_and_broadcast_plan_changed, persist_and_emit_goal_update,
+    persist_custom_row, push_roster_delta, session_snapshot, session_summary, RosterPushContext,
+    SummaryInputs,
 };
 use turn::TurnRunner;
 
@@ -234,8 +233,6 @@ pub struct Worker {
     pub(crate) plan_driver: Arc<tokio::sync::Mutex<pa_core::plan::PlanDriver>>,
     pub(crate) pending_file_shifts:
         Arc<std::sync::Mutex<pa_core::session_engine::file_shifts::PendingFileShifts>>,
-    pub(crate) experiment_board_driver:
-        Arc<tokio::sync::Mutex<pa_core::experiment_board::ExperimentBoardDriver>>,
     create_gate: tokio::sync::Mutex<()>,
     /// Whole-session replacements are one serialized critical section:
     /// the swap must move the worker onto the replacement as one unit.
@@ -876,9 +873,6 @@ impl Worker {
         let plan_driver = Arc::new(tokio::sync::Mutex::new(pa_core::plan::PlanDriver::new(
             true,
         )));
-        let experiment_board_driver = Arc::new(tokio::sync::Mutex::new(
-            pa_core::experiment_board::ExperimentBoardDriver::new(true),
-        ));
         if let Some(concrete) = agent_engine.as_ref() {
             concrete.set_pending_file_shifts(Arc::clone(&pending_file_shifts));
             let file_core = Arc::clone(&core);
@@ -896,16 +890,6 @@ impl Worker {
             let plan_events = Arc::clone(&events);
             concrete.set_plan_mutation_hook(Arc::new(move |persisted| {
                 persist_and_broadcast_plan_changed(&plan_core, &plan_events, &persisted);
-            }));
-            concrete.set_experiment_board_driver(Arc::clone(&experiment_board_driver));
-            let board_core = Arc::clone(&core);
-            let board_events = Arc::clone(&events);
-            concrete.set_experiment_board_mutation_hook(Arc::new(move |persisted| {
-                persist_and_broadcast_experiment_board_changed(
-                    &board_core,
-                    &board_events,
-                    &persisted,
-                );
             }));
             concrete.set_usage_store(std::sync::Arc::new(CoreUsageStore {
                 core: Arc::clone(&core),
@@ -1109,7 +1093,6 @@ impl Worker {
             herdr_generation: std::sync::Arc::clone(&herdr_generation),
             plan_driver,
             pending_file_shifts,
-            experiment_board_driver,
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
             auto_title_attempted: std::sync::atomic::AtomicBool::new(false),

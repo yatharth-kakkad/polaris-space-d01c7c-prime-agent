@@ -1,7 +1,7 @@
 //! Best-effort auto-titling for brand-new unnamed root sessions from their
 //! first user prompt. Runs out-of-band over SSE via the configured
 //! `auxiliaryModel` (falling back to the session model) so it adds zero
-//! latency to user turns and never interferes with Codex WebSockets.
+//! latency to user turns and never interferes with Codex `WebSockets`.
 
 use std::time::Duration;
 

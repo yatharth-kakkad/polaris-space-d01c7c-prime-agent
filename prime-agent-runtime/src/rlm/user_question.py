@@ -240,21 +240,82 @@ def _normalize_timeout_ms(timeout_s: float | None) -> int | None:
     return int(timeout_ms)
 
 
+def _build_shorthand_question(
+    prompt: str,
+    *,
+    options: Sequence[Any] | None,
+    multi_select: bool,
+    allow_other: bool,
+    placeholder: str | None,
+) -> dict[str, Any]:
+    question: dict[str, Any] = {
+        "prompt": prompt,
+        "multi_select": multi_select,
+        "allow_other": allow_other,
+    }
+    if options is not None:
+        question["options"] = options
+    if placeholder is not None:
+        question["placeholder"] = placeholder
+    return question
+
+
 def build_ask_request_payload(
     title: str,
-    questions: Any,
+    questions: list[dict[str, Any]] | dict[str, Any] | str | None = None,
     *,
+    options: Sequence[Any] | None = None,
+    multi_select: bool = False,
+    allow_other: bool = True,
+    placeholder: str | None = None,
     timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Validate and normalize arguments into the native ``ask_request`` wire payload."""
     normalized_title = _required_str(title, "title", _MAX_TITLE_CHARS)
-    if isinstance(questions, (Mapping, str)):
-        items: Sequence[Any] = [questions]
+    has_shorthand = (
+        options is not None
+        or multi_select is not False
+        or allow_other is not True
+        or placeholder is not None
+    )
+    if questions is None:
+        items: Sequence[Any] = [
+            _build_shorthand_question(
+                normalized_title,
+                options=options,
+                multi_select=multi_select,
+                allow_other=allow_other,
+                placeholder=placeholder,
+            )
+        ]
+    elif isinstance(questions, str):
+        items = [
+            _build_shorthand_question(
+                questions,
+                options=options,
+                multi_select=multi_select,
+                allow_other=allow_other,
+                placeholder=placeholder,
+            )
+        ]
+    elif isinstance(questions, Mapping):
+        if has_shorthand:
+            raise ValueError(
+                "options, multi_select, allow_other, and placeholder shorthand can only be used "
+                "when questions is None or a single str"
+            )
+        items = [questions]
     elif isinstance(questions, Sequence) and not isinstance(questions, (bytes, bytearray)):
+        if has_shorthand:
+            raise ValueError(
+                "options, multi_select, allow_other, and placeholder shorthand can only be used "
+                "when questions is None or a single str"
+            )
         items = questions
     else:
         raise TypeError(
-            f"questions must be a sequence of question dicts (or a single dict/str), got {type(questions).__name__}"
+            "questions must be a sequence of question dicts (or a single dict, str, or None), "
+            f"got {type(questions).__name__}"
         )
     if len(items) == 0:
         raise ValueError("questions must contain at least 1 question")
@@ -305,20 +366,35 @@ def _parse_ask_reply(reply: Any) -> dict[str, Any]:
 
 async def ask(
     title: str,
-    questions: list[dict[str, Any]] | dict[str, Any] | str,
+    questions: list[dict[str, Any]] | dict[str, Any] | str | None = None,
     *,
+    options: Sequence[Any] | None = None,
+    multi_select: bool = False,
+    allow_other: bool = True,
+    placeholder: str | None = None,
     timeout_s: float | None = None,
 ) -> dict[str, Any]:
     """Ask the user 1-10 structured questions via the native Prime daemon protocol.
 
-    ``questions`` may be a list of question dicts (or a single dict/string).
-    String-shorthand options (``options: ["Option A", "Option B"]``) are
-    normalized to structured ``{"id", "label"}`` dicts with unique slugs.
+    ``questions`` may be omitted (using ``title`` as the single question prompt),
+    a single string prompt, a single question dict, or a list of question dicts.
+    When ``questions`` is omitted or a single string, shorthand keyword arguments
+    (``options``, ``multi_select``, ``allow_other``, ``placeholder``) configure
+    that single question. String-shorthand options (``options=["Option A", "Option B"]``)
+    are normalized to structured ``{"id", "label"}`` dicts with unique slugs.
 
     Returns ``{"answers": ..., "custom": ..., "dismissed": bool}`` (plus
     ``"reason"`` when dismissed or timed out).
     """
-    payload = build_ask_request_payload(title, questions, timeout_s=timeout_s)
+    payload = build_ask_request_payload(
+        title,
+        questions,
+        options=options,
+        multi_select=multi_select,
+        allow_other=allow_other,
+        placeholder=placeholder,
+        timeout_s=timeout_s,
+    )
     from . import host_request
 
     reply = await host_request("ask_request", payload)

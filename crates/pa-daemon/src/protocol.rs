@@ -179,9 +179,6 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "plan_get",
     "plan_update",
     "plan_clear",
-    "experiment_board_get",
-    "experiment_board_update",
-    "experiment_board_clear",
     "activate_skill_trigger",
     "deactivate_skill_trigger",
     "list_skill_triggers",
@@ -381,7 +378,6 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "file_activity_events",
                 "subagent_lifecycle_events",
                 "session_model_control",
-                "native_experiment_board",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -756,15 +752,6 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::PlanClear {
             active_session_id, ..
         }
-        | DaemonCommand::ExperimentBoardGet {
-            active_session_id, ..
-        }
-        | DaemonCommand::ExperimentBoardUpdate {
-            active_session_id, ..
-        }
-        | DaemonCommand::ExperimentBoardClear {
-            active_session_id, ..
-        }
         | DaemonCommand::ActivateSkillTrigger {
             active_session_id, ..
         }
@@ -1077,9 +1064,6 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::PlanGet { .. } => "plan_get",
         DaemonCommand::PlanUpdate { .. } => "plan_update",
         DaemonCommand::PlanClear { .. } => "plan_clear",
-        DaemonCommand::ExperimentBoardGet { .. } => "experiment_board_get",
-        DaemonCommand::ExperimentBoardUpdate { .. } => "experiment_board_update",
-        DaemonCommand::ExperimentBoardClear { .. } => "experiment_board_clear",
         DaemonCommand::ActivateSkillTrigger { .. } => "activate_skill_trigger",
         DaemonCommand::DeactivateSkillTrigger { .. } => "deactivate_skill_trigger",
         DaemonCommand::ListSkillTriggers { .. } => "list_skill_triggers",

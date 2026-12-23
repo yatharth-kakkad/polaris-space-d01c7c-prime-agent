@@ -287,8 +287,6 @@ async fn run_cells(
         pending_file_shifts: None,
         plan_driver: None,
         plan_mutation_hook: None,
-        experiment_board_driver: None,
-        experiment_board_mutation_hook: None,
         cell_wake: None,
         on_background_cell,
         bash_notice_wake,

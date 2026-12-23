@@ -61,16 +61,70 @@ pub fn parse_persisted_plan_state(data: &Value) -> Option<PersistedPlanState> {
     Some(normalize_persisted_plan_state(parsed))
 }
 
+/// Scan a session JSONL file in reverse along its active branch (following
+/// `parentId` from the tail entry) and return the newest valid custom payload
+/// matching `custom_type`.
+#[derive(serde::Deserialize)]
+struct CustomRowMeta {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+    #[serde(rename = "parentId")]
+    parent_id: Option<String>,
+    #[serde(rename = "customType")]
+    custom_type: Option<String>,
+}
+
+fn read_latest_active_branch_custom<T>(
+    path: &Path,
+    custom_type: &str,
+    parse: impl Fn(&Value) -> Option<T>,
+) -> Option<T> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let mut expected: Option<String> = None;
+    let mut found_leaf = false;
+    for line in raw.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(meta) = serde_json::from_str::<CustomRowMeta>(trimmed) else {
+            continue;
+        };
+        if meta.kind == "session" {
+            break;
+        }
+        let Some(id) = meta.id else {
+            continue;
+        };
+        if !found_leaf {
+            found_leaf = true;
+            expected = Some(id.clone());
+        }
+        if expected.as_deref() != Some(id.as_str()) {
+            continue;
+        }
+        expected = meta.parent_id;
+        if meta.kind == "custom" && meta.custom_type.as_deref() == Some(custom_type) {
+            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(parsed) = value.get("data").and_then(&parse) {
+                    return Some(parsed);
+                }
+            }
+        }
+        if expected.is_none() {
+            break;
+        }
+    }
+    None
+}
+
 /// Read the latest active session plan persisted along the active branch of a
 /// session JSONL file, respecting `plan: null` clear tombstones.
 #[must_use]
 pub fn read_persisted_plan_from_file(path: &Path) -> Option<SessionPlan> {
-    crate::experiment_board::read_latest_active_branch_custom(
-        path,
-        PLAN_STATE_CUSTOM_TYPE,
-        parse_persisted_plan_state,
-    )
-    .and_then(|state| state.plan)
+    read_latest_active_branch_custom(path, PLAN_STATE_CUSTOM_TYPE, parse_persisted_plan_state)
+        .and_then(|state| state.plan)
 }
 
 /// Custom message type for the hidden (`display: false`) per-turn `<live-plan>`

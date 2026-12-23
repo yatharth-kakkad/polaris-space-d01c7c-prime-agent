@@ -33,7 +33,6 @@ from .factory import (
     watch_factory,
 )
 from .board import board
-from .experiments import experiments
 from .plan import plan
 from .skills import skills
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
@@ -1299,26 +1298,49 @@ class _RLMNamespace:
     async def ask(
         self,
         title: str,
-        questions: list[dict[str, Any]] | dict[str, Any] | str,
+        questions: list[dict[str, Any]] | dict[str, Any] | str | None = None,
         *,
+        options: Sequence[Any] | None = None,
+        multi_select: bool = False,
+        allow_other: bool = True,
+        placeholder: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        return await ask(title, questions, timeout_s=timeout_s)
+        return await ask(
+            title,
+            questions,
+            options=options,
+            multi_select=multi_select,
+            allow_other=allow_other,
+            placeholder=placeholder,
+            timeout_s=timeout_s,
+        )
 
     async def ask_question(
         self,
         title: str,
-        questions: list[dict[str, Any]] | dict[str, Any] | str,
+        questions: list[dict[str, Any]] | dict[str, Any] | str | None = None,
         *,
+        options: Sequence[Any] | None = None,
+        multi_select: bool = False,
+        allow_other: bool = True,
+        placeholder: str | None = None,
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        return await ask_question(title, questions, timeout_s=timeout_s)
+        return await ask_question(
+            title,
+            questions,
+            options=options,
+            multi_select=multi_select,
+            allow_other=allow_other,
+            placeholder=placeholder,
+            timeout_s=timeout_s,
+        )
 
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
     plan = plan
-    experiments = experiments
     bash_watchdog = bash_watchdog
     skills = skills
 
@@ -1372,7 +1394,6 @@ __all__ = [
     "delete_subagent",
     "emit",
     "end_turn",
-    "experiments",
     "find_models",
     "get_harness_state",
     "harness",

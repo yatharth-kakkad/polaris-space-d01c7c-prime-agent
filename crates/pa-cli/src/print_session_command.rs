@@ -346,8 +346,6 @@ mod tests {
                     pending_file_shifts: None,
                     plan_driver: None,
                     plan_mutation_hook: None,
-                    experiment_board_driver: None,
-                    experiment_board_mutation_hook: None,
                     bash_notice_wake: None,
                     queued_goal_context_purge: None,
                     queued_steering_probe: None,

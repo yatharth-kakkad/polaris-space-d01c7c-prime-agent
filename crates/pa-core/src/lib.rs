@@ -46,7 +46,6 @@ pub mod agent_traces;
 pub mod auth;
 pub mod autonomous;
 pub mod cron;
-pub mod experiment_board;
 pub mod export_html;
 pub mod goals;
 pub mod kernel;

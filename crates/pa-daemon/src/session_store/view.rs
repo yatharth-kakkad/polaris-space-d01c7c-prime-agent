@@ -93,30 +93,6 @@ impl SessionFile {
             .or_else(|| self.window_plan_state.clone())
     }
 
-    /// Latest persisted session experiment board state along the active branch,
-    /// falling back to the windowed open's pre-compaction prefix snapshot when present.
-    #[must_use]
-    pub fn persisted_experiment_board_state(
-        &self,
-    ) -> Option<pa_types::experiment_board::PersistedExperimentBoardState> {
-        self.branch()
-            .iter()
-            .rev()
-            .find_map(|entry| {
-                if entry.type_ != "custom" {
-                    return None;
-                }
-                if entry.fields.get("customType").and_then(Value::as_str)
-                    != Some(pa_types::experiment_board::EXPERIMENT_BOARD_CUSTOM_TYPE)
-                {
-                    return None;
-                }
-                let data = entry.fields.get("data")?;
-                pa_core::experiment_board::parse_persisted_experiment_board_state(data)
-            })
-            .or_else(|| self.window_experiment_board_state.clone())
-    }
-
     /// Re-hydrate the warning gate from the in-memory entries: the fork
     /// arms build their stores by ADOPTING copied rows (no file reopen),
     /// so the gate must agree with the rows the new store itself carries —

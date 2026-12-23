@@ -198,7 +198,6 @@ async fn the_worker_store_reports_each_billed_row_once() {
 mod abort_boundary_tests;
 mod auto_title_tests;
 mod connection_state_tests;
-mod experiment_board_tests;
 mod goal_tests;
 mod kill_broadcast_tests;
 mod last_answer_tests;

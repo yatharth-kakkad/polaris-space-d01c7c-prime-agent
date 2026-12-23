@@ -9,7 +9,6 @@
 pub mod ai;
 pub mod compaction;
 pub mod daemon;
-pub mod experiment_board;
 pub mod goal;
 pub mod inbox_notice;
 pub mod incident;

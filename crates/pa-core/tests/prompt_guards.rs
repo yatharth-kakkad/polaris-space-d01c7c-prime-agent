@@ -269,9 +269,6 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
             "rlm.board.post" | "rlm.board.read" | "rlm.board.claim" | "rlm.board.release"
             | "rlm.board.vote" | "rlm.board.tally" => "rlm.board",
             "plan.get" | "plan.write" | "plan.clear" => "rlm.plan",
-            "experiment_board.get" | "experiment_board.write" | "experiment_board.clear" => {
-                "rlm.experiments"
-            }
             other => other,
         }
         .to_string(),
