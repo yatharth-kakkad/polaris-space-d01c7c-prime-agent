@@ -380,7 +380,7 @@ impl SessionRuntime {
                                 &mut driver,
                                 &mut session,
                             )?;
-                            flag.store(driver.has_obligations(), Ordering::Relaxed);
+                            flag.store(driver.has_attention_items(), Ordering::Relaxed);
                             out
                         };
                         if let (Some(tel), Some(client)) = (outcome.telemetry, telemetry) {

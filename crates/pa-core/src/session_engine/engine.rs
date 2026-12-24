@@ -734,10 +734,10 @@ pub async fn create_session_for_client(
         let verify_session = Arc::clone(&wiring.session);
         let verify_telemetry = config.telemetry.as_ref().map(|t| t.client.clone());
         Some(Arc::new(move |activity| {
-            if !activity.paths.is_empty() && verify_flag.load(std::sync::atomic::Ordering::Relaxed)
-            {
+            if !activity.paths.is_empty() {
                 let paths = activity.paths.clone();
                 let driver = Arc::clone(&verify_driver);
+                let flag = Arc::clone(&verify_flag);
                 let hook_slot = Arc::clone(&verify_hook);
                 let session = Arc::clone(&verify_session);
                 let telemetry = verify_telemetry.clone();
@@ -746,7 +746,12 @@ pub async fn create_session_for_client(
                         let mutation = {
                             let mut d = driver.lock().await;
                             let mut s = session.lock().await;
-                            d.invalidate_paths(&paths, Some(&mut s)).ok().flatten()
+                            let res = d.observe_file_writes(&paths, Some(&mut s)).ok().flatten();
+                            flag.store(
+                                d.has_attention_items(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            res
                         };
                         if let Some(persisted) = mutation {
                             if let Some(client) = telemetry {
@@ -1157,15 +1162,96 @@ pub async fn create_session_for_client(
     let agent = Arc::new(agent);
     {
         let spin_detector = std::sync::Arc::clone(&spin_detector);
+        let passive_verify_driver = Arc::clone(wiring.runtime.verification_driver());
+        let passive_verify_flag = wiring.runtime.has_verification_obligations_flag();
+        let passive_verify_hook = wiring.runtime.verification_mutation_hook_handle();
+        let passive_verify_session = Arc::clone(&wiring.session);
+        let pending_repl_codes: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         agent
             .subscribe(move |event, _signal| {
                 let spin_detector = std::sync::Arc::clone(&spin_detector);
+                let verify_driver = Arc::clone(&passive_verify_driver);
+                let verify_flag = Arc::clone(&passive_verify_flag);
+                let verify_hook = Arc::clone(&passive_verify_hook);
+                let verify_session = Arc::clone(&passive_verify_session);
+                let pending_codes = Arc::clone(&pending_repl_codes);
                 Box::pin(async move {
                     if crate::tools::busy_wait::should_reset_spin_detector(&event) {
                         spin_detector
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .reset();
+                    }
+                    match &event {
+                        pa_agent::types::AgentEvent::ToolExecutionStart {
+                            tool_call_id,
+                            tool_name,
+                            args,
+                        } if tool_name == "python_repl" => {
+                            if let Some(code) = args.get("code").and_then(serde_json::Value::as_str)
+                            {
+                                pending_codes
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .insert(tool_call_id.clone(), code.to_string());
+                            }
+                        }
+                        pa_agent::types::AgentEvent::ToolExecutionEnd {
+                            tool_call_id,
+                            tool_name,
+                            result,
+                            is_error,
+                        } if tool_name == "python_repl" => {
+                            let code = pending_codes
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(tool_call_id)
+                                .unwrap_or_default();
+                            let had_kernel_error = result
+                                .details
+                                .get("status")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("error");
+                            let mut output = String::new();
+                            for block in &result.content {
+                                if let pa_agent::types::ToolResultContent::Text(tc) = block {
+                                    if !output.is_empty() {
+                                        output.push('\n');
+                                    }
+                                    output.push_str(&tc.text);
+                                }
+                            }
+                            let mutation = {
+                                let mut d = verify_driver.lock().await;
+                                let mut s = verify_session.lock().await;
+                                let res = d
+                                    .observe_repl_execution(
+                                        &code,
+                                        &output,
+                                        *is_error,
+                                        had_kernel_error,
+                                        Some(&mut s),
+                                    )
+                                    .ok()
+                                    .flatten();
+                                verify_flag.store(
+                                    d.has_attention_items(),
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                res
+                            };
+                            if let Some(persisted) = mutation {
+                                let hook = verify_hook
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone();
+                                if let Some(hook) = hook {
+                                    hook(persisted);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     Ok(())
                 })
