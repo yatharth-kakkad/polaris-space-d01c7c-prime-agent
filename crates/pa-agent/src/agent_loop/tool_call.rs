@@ -453,6 +453,7 @@ pub(crate) async fn emit_tool_result_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::AgentTool;
     use std::sync::Mutex;
 
     struct NeverTool;

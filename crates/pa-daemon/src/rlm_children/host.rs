@@ -536,7 +536,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let normalized_name = request
                 .name
                 .as_deref()
-                .and_then(pa_core::session_engine::auto_title::sanitize_auto_title);
+                .and_then(pa_core::session_engine::auto_title::sanitize_auto_title)
+                .filter(|name| !name.eq_ignore_ascii_case("all"));
             let created = this
                 .launch_child(
                     "root",

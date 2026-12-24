@@ -90,9 +90,13 @@ pub(super) fn collect_python_files(dir: &Path, files: &mut Vec<PathBuf>) -> anyh
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             collect_python_files(&path, files)?;
-        } else if path.extension().and_then(|e| e.to_str()) == Some("py") {
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("py") {
             files.push(path);
         }
     }

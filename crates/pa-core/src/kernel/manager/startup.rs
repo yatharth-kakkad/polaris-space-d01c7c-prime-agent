@@ -221,6 +221,7 @@ impl Inner {
         // Hidden window on Windows (TS `spawnHidden`); the kernel stays in
         // this process's group - its lifecycle is supervised directly.
         crate::platform::process::set_no_window(command.as_std_mut());
+        crate::platform::process::set_new_process_group(command.as_std_mut());
         if let Some(cwd) = &cwd {
             command.current_dir(cwd);
         }
@@ -260,6 +261,9 @@ impl Inner {
                     // its wait() watcher, without invalidating a successful probe.
                     if !self.start_stale(generation) {
                         let exit = lock(&self.child).as_ref().map(|child| child.exit_rx.clone());
+                        if pid > 0 {
+                            let _ = crate::platform::process::kill_process_group_or_pid(pid);
+                        }
                         self.as_manager().kill();
                         if let Some(mut exit) = exit {
                             let _ = exit.wait_for(Option::is_some).await?;

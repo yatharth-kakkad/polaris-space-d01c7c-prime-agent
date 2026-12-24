@@ -91,8 +91,10 @@ else:
                     sys.modules.pop(key, None)
             sys.modules.update(saved)
 with out:
+    print('__PA_PROBE_JSON_START__', file=out)
     print(json.dumps(dict(protocol=protocol, runtime_error=runtime_error,
                           packages=package_errors, skills=skill_errors)), file=out)
+    print('__PA_PROBE_JSON_END__', file=out)
 "
     );
     let imports: Vec<_> = skills
@@ -126,15 +128,18 @@ with out:
     let mut response = Vec::new();
     let exchange = async {
         let mut stdin = child.stdin.take().expect("piped probe stdin");
-        stdin.write_all(&request).await?;
-        drop(stdin);
-        child
+        let mut stdout = child
             .stdout
             .take()
             .expect("piped probe stdout")
-            .take(MAX_REPORT_BYTES + 1)
-            .read_to_end(&mut response)
-            .await?;
+            .take(MAX_REPORT_BYTES + 1);
+        let write_fut = async {
+            let res = stdin.write_all(&request).await;
+            drop(stdin);
+            res
+        };
+        let read_fut = stdout.read_to_end(&mut response);
+        tokio::try_join!(write_fut, read_fut)?;
         if response.len() as u64 > MAX_REPORT_BYTES {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -165,7 +170,14 @@ with out:
         child.wait().await?;
     }
     result?;
-    let report: ProbeReport = serde_json::from_slice(&response)
+    let raw = std::str::from_utf8(&response)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let framed = raw
+        .split_once("__PA_PROBE_JSON_START__")
+        .and_then(|(_, rest)| rest.split_once("__PA_PROBE_JSON_END__"))
+        .map(|(body, _)| body.trim())
+        .unwrap_or_else(|| raw.trim());
+    let report: ProbeReport = serde_json::from_str(framed)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     if report.runtime_ready()
         && (report.packages.len() != packages.len()
@@ -526,11 +538,13 @@ pub(in crate::kernel::bootstrap) fn override_memo(
     hasher.update([0]);
     stamp(&mut hasher, python).ok()?;
     let mut sources = Vec::new();
+    let mut saw_venv = false;
     // CPython looks beside the executable and one directory above it.
     for root in bin.ancestors().take(2) {
         let cfg = root.join("pyvenv.cfg");
         stamp(&mut hasher, &cfg).ok()?;
         if cfg.is_file() {
+            saw_venv = true;
             if let Some(site) = super::skills::site_packages_dir(root) {
                 stamp(&mut hasher, &site).ok()?;
                 for (_, name, _) in DEFAULT_RLM_EXTRA_PACKAGES {
@@ -543,6 +557,9 @@ pub(in crate::kernel::bootstrap) fn override_memo(
             }
             break;
         }
+    }
+    if !saw_venv {
+        return None;
     }
     for skill in skills {
         let selected = skill.package_path.canonicalize().ok()?;

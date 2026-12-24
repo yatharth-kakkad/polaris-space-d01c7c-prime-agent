@@ -209,8 +209,23 @@ impl LoopGuard {
 
         let tool_name = context.tool_call.name.as_str();
         let output_text = extract_output_text(&context.result.content);
+        let mut fingerprint_output = output_text.clone();
+        if let Some(reads) = context
+            .result
+            .details
+            .get("transcriptReads")
+            .and_then(|v| v.as_array())
+        {
+            for r in reads {
+                let first = r.get("first").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let returned = r.get("returned").and_then(|v| v.as_u64()).unwrap_or(0);
+                let agent = r.get("agent").and_then(|v| v.as_str()).unwrap_or("");
+                let role = r.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                fingerprint_output.push_str(&format!("\0tr:{first}:{returned}:{agent}:{role}"));
+            }
+        }
         let canonical_args = canonicalize_args(&context.args);
-        let call_fp = call_fingerprint(tool_name, &canonical_args, &output_text);
+        let call_fp = call_fingerprint(tool_name, &canonical_args, &fingerprint_output);
 
         // Signal 1: identical error signature streak.
         let mut error_summary: Option<String> = None;

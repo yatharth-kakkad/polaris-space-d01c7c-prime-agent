@@ -776,10 +776,10 @@ impl ReplKernelManager {
                         let stop_ack = lock(&detached_execution.buffers).stop_ack.take();
                         let acknowledged = if let Some(ack) = stop_ack {
                             result.status == ExecuteStatus::Aborted
-                                && result
-                                    .error
-                                    .as_ref()
-                                    .is_none_or(|e| e.ename == "KeyboardInterrupt")
+                                && !result.ended_turn
+                                && result.error.as_ref().is_some_and(|e| {
+                                    e.ename == "KeyboardInterrupt" && e.evalue.is_empty()
+                                })
                                 && !result.stdout_truncated
                                 && !result.stderr_truncated
                                 && shown == (result.stdout.len(), result.stderr.len())

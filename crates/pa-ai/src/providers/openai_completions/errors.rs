@@ -103,7 +103,13 @@ pub fn openai_stream_error(
     } else if safe_error.is_empty() {
         safe_error.insert("message".to_string(), json!("Provider stream failed"));
     }
-    openai_http_error(status, &json!({ "error": safe_error }).to_string(), headers)
+    let mut err = openai_http_error(status, &json!({ "error": safe_error }).to_string(), headers);
+    if let ProviderError::Http(http) = &mut err {
+        if http.retry_after_ms.is_none() {
+            http.retry_after_ms = parsed.retry_after_ms;
+        }
+    }
+    err
 }
 
 /// The `OpenRouter` extra-information field the TS provider appends to the error message:

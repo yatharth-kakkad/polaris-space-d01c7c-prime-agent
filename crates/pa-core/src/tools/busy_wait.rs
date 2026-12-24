@@ -76,7 +76,7 @@ type ChildCount =
 pub struct BusyWaitSpinDetector {
     streak: u32,
     probes: u8,
-    probe_key: Option<u64>,
+    recent_probes: Vec<u64>,
     warned: bool,
     last_skeleton: Option<String>,
     pub(crate) child_count: Option<Box<ChildCount>>,
@@ -91,7 +91,7 @@ impl BusyWaitSpinDetector {
     pub fn reset(&mut self) {
         self.streak = 0;
         self.probes = 0;
-        self.probe_key = None;
+        self.recent_probes.clear();
         self.warned = false;
         self.last_skeleton = None;
     }
@@ -118,22 +118,37 @@ impl BusyWaitSpinDetector {
             Cell::Work
         };
         if cell == Cell::Probe {
-            // A skeleton discards offsets and targets. Compare the actual probe
-            // and its observable result without retaining transcript contents.
+            // Keep a bounded recent set of exact probe keys (code + stable
+            // transcript-read pagination metadata, excluding volatile counters).
+            // Novel advancing probes (start=0/2/4/6/8 or distinct targets) do
+            // not count as spins; repeated or alternating probes (A/B, A/B/C,
+            // or identical list_subagents() calls) hit the recent set and count.
             let mut key = DefaultHasher::new();
-            (
-                code.trim(),
-                &result.stdout,
-                &result.stderr,
-                &result.result,
-                &result.background_output,
-                &result.transcript_reads,
-            )
-                .hash(&mut key);
-            let key = key.finish();
-            if self.probe_key != Some(key) {
-                self.reset();
-                self.probe_key = Some(key);
+            code.trim().hash(&mut key);
+            for r in &result.transcript_reads {
+                r.get("first").and_then(|v| v.as_i64()).hash(&mut key);
+                r.get("returned").and_then(|v| v.as_u64()).hash(&mut key);
+                r.get("agent").and_then(|v| v.as_str()).hash(&mut key);
+                r.get("role").and_then(|v| v.as_str()).hash(&mut key);
+                if let Some(roles) = r.get("roles").and_then(|v| v.as_array()) {
+                    for role in roles {
+                        role.as_str().hash(&mut key);
+                    }
+                }
+            }
+            let k = key.finish();
+            let seen_recently = self.recent_probes.contains(&k);
+            if !seen_recently {
+                let had_prior = !self.recent_probes.is_empty();
+                if self.recent_probes.len() >= 4 {
+                    self.recent_probes.remove(0);
+                }
+                self.recent_probes.push(k);
+                if had_prior {
+                    self.streak = 0;
+                    self.probes = 0;
+                    self.warned = false;
+                }
             }
         }
         if cell != Cell::Work {
@@ -405,13 +420,17 @@ fn is_probe_statement(statement: &str, has_bg_work: bool) -> bool {
         return false;
     }
     if !blanked.contains("bash(") {
-        // Only an omitted or literal-zero collect timeout is known not to wait.
+        // Genuine blocking collect waits (>= 1s literal timeout) are not busy polls.
         if blanked.contains("rlm.collect(")
             && blanked.split(['(', ',', ')']).any(|arg| {
-                arg.trim_start().starts_with("**")
-                    || arg.split_once('=').is_some_and(|(name, value)| {
-                        name.trim() == "timeout_ms" && value.trim() != "0"
-                    })
+                arg.split_once('=').is_some_and(|(name, value)| {
+                    name.trim() == "timeout_ms"
+                        && value
+                            .trim()
+                            .replace('_', "")
+                            .parse::<u64>()
+                            .is_ok_and(|ms| ms >= 1_000)
+                })
             })
         {
             return false;
@@ -751,11 +770,32 @@ mod tests {
 
     #[test]
     fn blocking_collects_are_not_status_polls() {
-        for timeout in ["5", "30_000", "budget"] {
+        for timeout in ["1_000", "30_000"] {
             let code =
                 format!("rows = await rlm.collect(handles, timeout_ms = {timeout}, wait_any=True)");
             assert!(!is_polling_cell(&code, /*has_bg_work*/ true), "{code}");
         }
+        assert!(is_polling_cell(
+            "rows = await rlm.collect(handles, timeout_ms = 1, wait_any=True)",
+            true,
+        ));
+    }
+
+    #[test]
+    fn alternating_status_polls_still_trip_spin_breaker() {
+        let cells = [
+            "print(h.poll())",
+            "print(h.tail(5))",
+            "print(h.poll())",
+            "print(h.tail(5))",
+            "print(h.poll())",
+            "print(h.tail(5))",
+            "print(h.poll())",
+            "print(h.tail(5))",
+        ];
+        let actions = actions_for(&cells, true);
+        assert!(actions.contains(&SpinAction::Warn), "{actions:?}");
+        assert!(actions.contains(&SpinAction::EndTurn), "{actions:?}");
     }
 
     #[test]

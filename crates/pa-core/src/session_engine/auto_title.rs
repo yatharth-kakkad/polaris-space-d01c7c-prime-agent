@@ -141,7 +141,8 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
     }
 
     let truncated = truncate_on_word_boundary(&capped_words, MAX_TITLE_CHARS);
-    let cleaned = truncated.trim().trim_end_matches(|c: char| {
+    let stripped_inline = truncated.replace(['`', '*'], "");
+    let cleaned = stripped_inline.trim().trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '.' | '!' | '?' | ':' | ';' | ',' | '-' | '–' | '—' | '/')
     });
     if cleaned.is_empty() {

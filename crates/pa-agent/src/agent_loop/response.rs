@@ -25,10 +25,11 @@ pub(crate) async fn stream_assistant_response(
     // here the finish helper runs inline in the abort path below.
     macro_rules! finish_aborted_message {
         () => {{
-            let final_message = create_aborted_assistant_message(
+            let mut final_message = create_aborted_assistant_message(
                 config,
                 partial_event.as_deref().and_then(event_partial),
             );
+            sanitize_final_assistant_message(&mut final_message);
             if added_partial {
                 *context.messages.last_mut().unwrap() = AgentMessage::from(final_message.clone());
             } else {
@@ -273,20 +274,36 @@ fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&Assist
 /// 2. Trim trailing newlines (`\n`/`\r`) so trailing blank lines cannot snowball
 ///    across turns into an EOT failure.
 fn sanitize_final_assistant_message(message: &mut AssistantMessage) {
-    for block in &mut message.content {
-        let AssistantContent::Text(tc) = block else {
-            continue;
-        };
-        if let Some(cut) = find_fabricated_harness_notice_tail(&tc.text) {
-            tracing::warn!(
-                dropped_bytes = tc.text.len().saturating_sub(cut),
-                "stripped fabricated harness_notice turn-continuation tail from assistant text"
-            );
-            tc.text.truncate(cut);
+    let text_indices: Vec<usize> = message
+        .content
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, block)| matches!(block, AssistantContent::Text(_)).then_some(idx))
+        .collect();
+    if text_indices.is_empty() {
+        return;
+    }
+    let mut combined = String::new();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(text_indices.len());
+    for &idx in &text_indices {
+        if let AssistantContent::Text(tc) = &message.content[idx] {
+            let start = combined.len();
+            combined.push_str(&tc.text);
+            spans.push((idx, start, combined.len()));
         }
-        let trimmed_len = tc.text.trim_end_matches(['\n', '\r']).len();
-        if trimmed_len < tc.text.len() {
-            tc.text.truncate(trimmed_len);
+    }
+    let mut logical_len = find_fabricated_harness_notice_tail(&combined).unwrap_or(combined.len());
+    logical_len = combined[..logical_len].trim_end_matches(['\n', '\r']).len();
+    if logical_len == combined.len() {
+        return;
+    }
+    for (idx, start, end) in spans {
+        if let AssistantContent::Text(tc) = &mut message.content[idx] {
+            if logical_len <= start {
+                tc.text.clear();
+            } else if logical_len < end {
+                tc.text.truncate(logical_len - start);
+            }
         }
     }
 }
@@ -309,7 +326,11 @@ fn find_fabricated_harness_notice_tail(text: &str) -> Option<usize> {
                 prefix_trimmed,
                 "ユーザー" | "User" | "User:" | "USER" | "USER:" | "System" | "System:"
             );
-        if is_line_start_or_role && text[tag_pos..].contains("kind=\"inbox\"") {
+        let tag_end = text[tag_pos..].find('>').map(|i| tag_pos + i + 1);
+        let is_inbox_tag = tag_end
+            .map(|end| &text[tag_pos..end])
+            .is_some_and(|tag| tag.contains("kind=\"inbox\"") || tag.contains("kind='inbox'"));
+        if is_line_start_or_role && is_inbox_tag {
             // Walk back over an optional standalone leaked role line right above
             // the tag and preceding blank lines.
             let mut cut = line_start;
@@ -328,19 +349,39 @@ fn find_fabricated_harness_notice_tail(text: &str) -> Option<usize> {
             ) {
                 cut = 0;
             }
-            // Only strip when preceded by at least a newline boundary (or start of text),
-            // and not inside an open fenced code block.
-            let fence_count = text[..cut]
-                .lines()
-                .filter(|l| l.trim_start().starts_with("```"))
-                .count();
-            if fence_count % 2 == 0 {
+            if !inside_open_fence(&text[..cut]) {
                 return Some(cut);
             }
         }
         offset = tag_pos + "<harness_notice ".len();
     }
     None
+}
+
+fn inside_open_fence(prefix: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in prefix.lines() {
+        let trimmed = line.trim_start();
+        let Some(first) = trimmed.chars().next() else {
+            continue;
+        };
+        if first != '`' && first != '~' {
+            continue;
+        }
+        let count = trimmed.chars().take_while(|&c| c == first).count();
+        if count < 3 {
+            continue;
+        }
+        let rest = &trimmed[count..];
+        match open {
+            None => open = Some((first, count)),
+            Some((ch, len)) if ch == first && count >= len && rest.trim().is_empty() => {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 #[cfg(test)]
@@ -357,10 +398,13 @@ mod sanitize_tests {
             api: "test".to_string(),
             provider: "google".to_string(),
             model: "gemini-4-neon".to_string(),
-            usage: Usage::default(),
+            response_model: None,
+            response_id: None,
+            usage: Usage::zero(),
             stop_reason: StopReason::Stop,
             stop_reason_raw: None,
             error_message: None,
+            diagnostics: None,
             timestamp: 0,
         }
     }
