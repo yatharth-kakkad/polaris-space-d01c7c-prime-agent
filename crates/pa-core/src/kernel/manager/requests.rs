@@ -393,6 +393,16 @@ impl ReplKernelManager {
         lock(&self.inner.guarded)
             .active_executions
             .push(execution.clone());
+        let start_cell_seq = if execution.opts.internal {
+            self.inner
+                .cell_exec_seq
+                .load(std::sync::atomic::Ordering::SeqCst)
+        } else {
+            self.inner
+                .cell_exec_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1
+        };
 
         // The stop watcher and the wait clocks. The wait budget's deadline
         // and the session wake's subscription arm BEFORE the request goes on
@@ -796,10 +806,16 @@ impl ReplKernelManager {
                             false
                         };
                         if let Some(callback) = completion.filter(|_| !acknowledged) {
+                            let superseded = !detached_execution.opts.internal
+                                && inner.upgrade().is_some_and(|i| {
+                                    i.cell_exec_seq.load(std::sync::atomic::Ordering::SeqCst)
+                                        > start_cell_seq
+                                });
                             callback(crate::kernel::shared::BackgroundCellOutcome {
                                 cell_id: detached_execution.request_id.clone(),
                                 reason,
                                 result,
+                                superseded,
                             });
                         }
                         // The terminal outcome is admitted: drop the

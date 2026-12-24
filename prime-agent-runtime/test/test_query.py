@@ -77,8 +77,36 @@ class QueryTest(unittest.IsolatedAsyncioTestCase):
             await query("Read", max_tokens=True)
         with self.assertRaisesRegex(ValueError, "max_concurrency"):
             await map_queries([1], "Read", max_concurrency=0)
-        with self.assertRaisesRegex(ValueError, "64"):
-            await map_queries(range(65), "Read")
         with self.assertRaisesRegex(ValueError, "prompt"):
             await map_queries(["ok", ""], lambda item: item)
         self.host.assert_not_awaited()
+
+    async def test_query_positional_data_and_map_single_arg_and_auto_chunking(self) -> None:
+        self.host.return_value = {"text": "ok", "value": None}
+        self.assertEqual(await query("Inspect", {"k": 1}), "ok")
+        self.host.assert_awaited_once_with("rlm.query", {"prompt": "Inspect", "data": {"k": 1}})
+
+        self.host.reset_mock()
+        self.host.return_value = {"results": [{"text": "r1"}, {"text": "r2"}]}
+        self.assertEqual(
+            await map_queries(["Prompt 1", {"prompt": "Prompt 2", "data": 42}]),
+            ["r1", "r2"],
+        )
+        self.host.assert_awaited_once_with(
+            "rlm.map",
+            {
+                "requests": [{"prompt": "Prompt 1"}, {"prompt": "Prompt 2", "data": 42}],
+                "maxConcurrency": 8,
+            },
+        )
+
+        # Auto-chunk >64 items into sequential 64-item host batches preserving order.
+        self.host.reset_mock()
+        async def chunk_reply(_req_type, payload):
+            return {"results": [{"text": str(r["data"])} for r in payload["requests"]]}
+        self.host.side_effect = chunk_reply
+        out = await map_queries(list(range(70)), "Echo")
+        self.assertEqual(out, [str(i) for i in range(70)])
+        self.assertEqual(self.host.await_count, 2)
+        self.assertEqual(len(self.host.await_args_list[0].args[1]["requests"]), 64)
+        self.assertEqual(len(self.host.await_args_list[1].args[1]["requests"]), 6)
