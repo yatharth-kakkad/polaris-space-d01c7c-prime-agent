@@ -467,6 +467,12 @@ pub struct ReplKernelManager {
     pub(crate) inner: Arc<Inner>,
 }
 
+tokio::task_local! {
+    /// The kernel that requested a pinned factory admission. A clean restore
+    /// may resume a role before its provisioner publishes this manager.
+    pub(crate) static FACTORY_SPAWN_ORIGIN: ReplKernelManager;
+}
+
 impl std::fmt::Debug for ReplKernelManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplKernelManager")
@@ -1052,7 +1058,9 @@ impl ReplKernelManager {
         if !self.is_running() {
             return Err(anyhow!("Kernel is not running"));
         }
-        if !FACTORY_ACTIVITY_ACTIONS.contains(&action) {
+        // `spawn_model` is private to child admission. The daemon-facing
+        // FactoryActivityRequest still accepts only FACTORY_ACTIVITY_ACTIONS.
+        if action != "spawn_model" && !FACTORY_ACTIVITY_ACTIONS.contains(&action) {
             return Err(anyhow!("unknown factory activity action"));
         }
         let timeout_ms = timeout_ms.unwrap_or(0).min(FACTIVITY_WATCH_TIMEOUT_MS_CAP);

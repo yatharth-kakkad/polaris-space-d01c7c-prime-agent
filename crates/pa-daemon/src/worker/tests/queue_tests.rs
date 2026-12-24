@@ -104,16 +104,16 @@ fn queue_priority_interleaves_lanes_fifo_and_preserves_explicit_order() {
         ]
     );
     assert_eq!(
-        gather_delivery_batch(&mut core, Lane::Steering)[0].message,
+        gather_delivery_batch(&mut core, Lane::Steering, /*inbox*/ None)[0].message,
         "machine steer 1"
     );
     assert_eq!(
-        gather_delivery_batch(&mut core, Lane::Steering)[0].message,
+        gather_delivery_batch(&mut core, Lane::Steering, /*inbox*/ None)[0].message,
         "human steer 2"
     );
     core.steering.clear();
     assert_eq!(
-        gather_delivery_batch(&mut core, Lane::FollowUp)[0].message,
+        gather_delivery_batch(&mut core, Lane::FollowUp, /*inbox*/ None)[0].message,
         "human follow 1"
     );
 }
@@ -144,7 +144,11 @@ fn queue_priority_drains_four_tiers_and_pinned_front() {
         } else {
             Lane::Steering
         };
-        delivered.push(gather_delivery_batch(&mut core, lane).remove(0).message);
+        delivered.push(
+            gather_delivery_batch(&mut core, lane, /*inbox*/ None)
+                .remove(0)
+                .message,
+        );
     }
     assert_eq!(
         delivered,
@@ -516,7 +520,7 @@ fn steering_all_mode_co_delivers_the_whole_parked_run() {
         core.steering
             .push_back(priority_test_item(text, TurnPolicy::Queued));
     }
-    let batch = gather_delivery_batch(&mut core, Lane::Steering);
+    let batch = gather_delivery_batch(&mut core, Lane::Steering, /*inbox*/ None);
     let messages: Vec<&str> = batch.iter().map(|item| item.message.as_str()).collect();
     assert_eq!(messages, ["steer one", "steer two", "steer three"]);
     assert!(

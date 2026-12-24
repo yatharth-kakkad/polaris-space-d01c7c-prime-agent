@@ -1,6 +1,6 @@
 //! Opt-in subagent tier routing wiring tests:
 //! - disabled routing preserves `subagent_override -> parent_model` identically;
-//! - explicit `model=` bypasses routing even when enabled;
+//! - per-spawn selectors are refused before routing or child creation;
 //! - enabled routing with empty/unresolvable pool fails open to inheriting the parent model;
 //! - `clamp_child_thinking` continues to clamp parent thinking for the resolved model.
 
@@ -186,7 +186,7 @@ async fn disabled_routing_preserves_subagent_override_and_parent_fallback() {
 }
 
 #[tokio::test]
-async fn explicit_model_bypasses_enabled_routing_and_clamps_thinking() {
+async fn a_fixed_pin_bypasses_enabled_routing_and_clamps_thinking() {
     let env = tempfile::tempdir().unwrap();
     let agent_dir = env.path().join("agent");
     let cwd = env.path().join("work");
@@ -205,16 +205,33 @@ async fn explicit_model_bypasses_enabled_routing_and_clamps_thinking() {
     )
     .unwrap();
 
-    let (sessions, mut seen_rx) =
-        setup_sessions(&agent_dir, &cwd, Some("max"), Some("testroute/sub-default")).await;
+    let (sessions, mut seen_rx) = setup_sessions(
+        &agent_dir,
+        &cwd,
+        Some("max"),
+        Some("testroute/explicit-model"),
+    )
+    .await;
+    for selector in [
+        "testroute/parent-model",
+        "testroute/explicit-model",
+        "sub-default",
+    ] {
+        let error = sessions
+            .spawn(spawn_req("worker-fixed", Some(selector)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Omit model"), "{error}");
+    }
+    assert!(seen_rx.try_recv().is_err());
     sessions
-        .spawn(spawn_req("worker-explicit", Some("testroute/explicit-model")))
+        .spawn(spawn_req("worker-fixed", None))
         .await
         .expect("spawn admission");
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("explicit-model"));
-    // Non-reasoning explicit model clamps inherited parent thinking ("max") to "off".
+    // The pinned non-reasoning model clamps inherited parent thinking to "off".
     assert_eq!(created["config"]["thinking"], json!("off"));
 }
 
@@ -239,8 +256,7 @@ async fn enabled_routing_empty_pool_falls_back_to_parent_model() {
 
     // Without an explicit session subagent_model override, router failure/empty pool
     // falls back cleanly to inheriting the parent model.
-    let (sessions, mut seen_rx) =
-        setup_sessions(&agent_dir, &cwd, None, None).await;
+    let (sessions, mut seen_rx) = setup_sessions(&agent_dir, &cwd, None, None).await;
     sessions
         .spawn(spawn_req("worker-fallback", None))
         .await
@@ -320,8 +336,7 @@ async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
         .to_string(),
     )
     .unwrap();
-    let (sessions, mut seen_rx) =
-        setup_sessions(&agent_dir, &cwd, Some("max"), Some("auto")).await;
+    let (sessions, mut seen_rx) = setup_sessions(&agent_dir, &cwd, Some("max"), Some("auto")).await;
     sessions
         .spawn(spawn_req("worker-auto", None))
         .await
@@ -332,13 +347,15 @@ async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
     assert_eq!(created["config"]["thinking"], json!("off"));
     assert_eq!(router_hits.load(Ordering::SeqCst), 1);
 
-    // Explicit per-spawn `request.model` always wins over session "auto".
-    sessions
-        .spawn(spawn_req("worker-explicit-over-auto", Some("testroute/explicit-model")))
-        .await
-        .expect("spawn explicit over auto");
-    let created = seen_rx.recv().await.expect("create command");
-    assert_eq!(created["config"]["model"], json!("explicit-model"));
+    // Even an in-pool selector is not an agent choice. No router or create.
+    for selector in ["testroute/explicit-model", "testroute/low-non-reasoning"] {
+        let error = sessions
+            .spawn(spawn_req("worker-inherit", Some(selector)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Omit model"), "{error}");
+    }
+    assert!(seen_rx.try_recv().is_err());
     assert_eq!(router_hits.load(Ordering::SeqCst), 1);
 
     // 2. "inherit" inherits parent model immediately even when `subagentRouting.enabled == true`.

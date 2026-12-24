@@ -728,7 +728,7 @@ async fn ordinary_child_collection_ignores_factory_task_observation() {
 
 #[tokio::test]
 async fn a_deleted_factory_child_confirms_task_quiescence() {
-    let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
     let (sessions, _kill_rx) =
         sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
     let handle = sessions
@@ -761,6 +761,10 @@ async fn a_deleted_factory_child_confirms_task_quiescence() {
         .expect("collect factory deletion receipt");
     assert_eq!(results[0].status, "cancelled");
     assert_eq!(results[0].factory_task_busy, Some(false));
+    assert!(matches!(
+        follow_up_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]
@@ -1301,6 +1305,23 @@ async fn a_settled_child_without_a_reply_delivers_the_terminal_notice() {
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
+#[tokio::test]
+async fn deleting_a_running_child_returns_its_cancellation_without_a_follow_up() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 10_000, FakeKill::Success, FakeChild::Healthy)
+            .await;
+    let handle = spawn_child(&sessions).await;
+    let receipt = sessions.delete_subagent(handle.rlm_child_id).await.unwrap();
+    assert_eq!(receipt.outcome, Some("deleted"));
+    assert_eq!(receipt.subagent.status, "cancelled");
+    assert!(sessions.list_subagents().await.unwrap().is_empty());
+    assert!(matches!(
+        follow_up_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 /// A spawn admitted while the parent is idle (a background kernel task: a
 /// factory run resumed or advanced between turns) has no turn to wait
 /// for: the task prompt goes out at once and the run settles.
@@ -1563,6 +1584,29 @@ async fn a_cancelled_refine_child_reaches_the_refine_hook() {
         follow_up_rx.try_recv().is_err(),
         "no terminal notice reaches the parent conversation"
     );
+}
+
+#[tokio::test]
+async fn a_deleted_running_refine_child_reaches_the_refine_hook() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 10_000, FakeKill::Success, FakeChild::Healthy)
+            .await;
+    let mut outcomes = refine_outcomes(&sessions);
+    let handle = spawn_refine_child(&sessions).await;
+    sessions
+        .delete_subagent(handle.rlm_child_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcomes.try_recv().unwrap(),
+        (
+            handle.rlm_child_id,
+            RefineChildOutcome::Failed(Some("Deleted by parent orchestrator".to_string()))
+        )
+    );
+    assert!(outcomes.try_recv().is_err());
+    assert!(follow_up_rx.try_recv().is_err());
 }
 
 /// A `collect` that lands while the task prompt is still in flight reads

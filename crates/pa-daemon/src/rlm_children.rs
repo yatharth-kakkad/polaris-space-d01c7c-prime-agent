@@ -31,8 +31,8 @@ use retirement::Retirement;
 use run_state::{RunEvent, RunState, RunVerdict};
 
 use crate::rlm_child_model::{
-    cap_text, clamp_child_thinking, compact_rlm_text, resolve_child_cwd, resolve_child_model,
-    rlm_child_label, ANSWER_TEXT_MAX_CHARS,
+    cap_text, clamp_child_thinking, compact_rlm_text, resolve_child_cwd, rlm_child_label,
+    ANSWER_TEXT_MAX_CHARS,
 };
 use crate::supervisor_link::SupervisorLink;
 use crate::util::now_ms;

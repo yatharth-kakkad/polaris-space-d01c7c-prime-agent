@@ -232,7 +232,7 @@ impl TurnRunner {
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
         allow_inline: bool,
     ) -> Vec<QueuedItem> {
-        let mut items = gather_delivery_batch(core, lane);
+        let mut items = gather_delivery_batch(core, lane, inbox);
         if let Some(inbox) = inbox {
             for item in items
                 .iter_mut()
@@ -684,8 +684,8 @@ impl TurnRunner {
                     last_turn_ran_tools = !tool_results.is_empty();
                 }
                 let agent_end = matches!(event, EngineEvent::AgentEnd { .. });
-                // A queued steer cuts a run only at a tool boundary, and the
-                // row that cut it stays queued until the runner takes it.
+                // A queued steer or interrupted bash completion cuts only
+                // after the tool batch. The next pickup skips the inbox hold.
                 if agent_end {
                     core.run_cut_at_tool_boundary =
                         last_turn_ran_tools && super::steering_cuts_run(&core, inbox.as_ref());

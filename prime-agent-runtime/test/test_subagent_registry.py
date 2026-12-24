@@ -62,7 +62,13 @@ class RlmSubagentRegistryTest(unittest.TestCase):
 
         self.assertEqual(subagents[0].status, "error")
 
-    def test_forwards_orchestrator_chosen_name_model_and_cwd_to_host(self) -> None:
+    def test_spawn_refuses_model_before_admission(self) -> None:
+        with patch.object(rlm_module, "host_request", AsyncMock()) as host_request:
+            with self.assertRaisesRegex(ValueError, "Omit model"):
+                asyncio.run(rlm_module.rlm.spawn("check", name="worker", model="p/m"))
+            host_request.assert_not_awaited()
+
+    def test_forwards_name_and_cwd_and_reports_host_chosen_model(self) -> None:
         host_request = AsyncMock(
             return_value={
                 "rlm_child_id": "sub-a1b2c3d4",
@@ -77,7 +83,6 @@ class RlmSubagentRegistryTest(unittest.TestCase):
                 rlm_module.rlm.spawn(
                     "check the API",
                     name="api-reviewer",
-                    model="deepseek/deepseek-v4-flash",
                     cwd="../api",
                 )
             )
@@ -88,7 +93,6 @@ class RlmSubagentRegistryTest(unittest.TestCase):
                 "prompt": "check the API",
                 "kwargs": {
                     "name": "api-reviewer",
-                    "model": "deepseek/deepseek-v4-flash",
                     "cwd": "../api",
                 },
             },
@@ -742,7 +746,7 @@ class RlmSpawnManyTest(unittest.TestCase):
             "rlm_child_id": f"sub-{name}",
             "name": name,
             "session_dir": f"/tmp/parent/sub-{name}",
-            "model": payload_kwargs.get("model", "mock/mock-1"),
+            "model": "mock/mock-1",
         }
 
     def test_spawns_every_spec_in_input_order(self) -> None:
@@ -755,20 +759,20 @@ class RlmSpawnManyTest(unittest.TestCase):
                 rlm_module.spawn_many(
                     [
                         {"prompt": "task 0", "name": "worker-0"},
-                        {"prompt": "task 1", "name": "worker-1", "model": "deepseek/deepseek-v4-flash"},
+                        {"prompt": "task 1", "name": "worker-1", "model": None},
                         {"prompt": "task 2", "name": "worker-2", "cwd": "../api"},
                     ]
                 )
             )
 
         self.assertEqual([handle.name for handle in handles], ["worker-0", "worker-1", "worker-2"])
-        self.assertEqual(handles[1].model, "deepseek/deepseek-v4-flash")
+        self.assertEqual(handles[1].model, "mock/mock-1")
         forwarded = [call.args[1]["kwargs"] for call in host_request.await_args_list]
         self.assertEqual(
             forwarded,
             [
                 {"name": "worker-0"},
-                {"name": "worker-1", "model": "deepseek/deepseek-v4-flash"},
+                {"name": "worker-1"},
                 {"name": "worker-2", "cwd": "../api"},
             ],
         )
@@ -842,11 +846,16 @@ class RlmSpawnManyTest(unittest.TestCase):
                     )
                 )
 
+    def test_preflights_model_before_any_spawn_runs(self) -> None:
+        specs = [{"prompt": "first", "name": "one"}, {"prompt": "next", "name": "two", "model": "p/m"}]
+        with patch.object(rlm_module, "host_request", AsyncMock()) as host_request:
+            with self.assertRaisesRegex(ValueError, "Omit model"):
+                asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+            host_request.assert_not_awaited()
+
     def test_preflights_optional_kwargs_before_any_spawn_runs(self) -> None:
         # With max_concurrency=1 an invalid later spec must fail the whole
-        # batch before the earlier child is ever admitted. These are the
-        # shape checks only: host policy (thinking levels, name limits,
-        # the decision child's model) surfaces from spawn itself.
+        # batch before the earlier child is ever admitted.
         bad_specs = [
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": 7}],

@@ -53,7 +53,7 @@ impl Inner {
         g.host_inflight.push(task);
     }
 
-    async fn handle_host_request(&self, data: &Value) -> anyhow::Result<Value> {
+    async fn handle_host_request(self: &Arc<Self>, data: &Value) -> anyhow::Result<Value> {
         let Some(obj) = data.as_object() else {
             return Err(anyhow!("host request payload must be an object"));
         };
@@ -95,7 +95,16 @@ impl Inner {
                 anyhow!("host request type \"{request_type}\" is not available in this session")
             })?
             .clone();
-        handler(HostRequestPayload { data: data.clone() }).await
+        let request = handler(HostRequestPayload { data: data.clone() });
+        if request_type == "rlm.run" && obj.contains_key("factoryAdmission") {
+            // Bind just this future, never the shared handler registry. A
+            // replacement kernel cannot answer for a previous generation.
+            let origin = super::ReplKernelManager {
+                inner: Arc::clone(self),
+            };
+            return super::FACTORY_SPAWN_ORIGIN.scope(origin, request).await;
+        }
+        request.await
     }
 
     /// Wait (bounded) for the in-flight host request tasks to settle.

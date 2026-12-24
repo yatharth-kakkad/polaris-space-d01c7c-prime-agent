@@ -152,12 +152,17 @@ pub struct RlmChildResult {
 
 // Requests into the host
 
+const CHILD_MODEL_MANAGED: &str = "Child model is managed by the session. Omit model; choose a fixed model, Inherit, or Auto in Model settings.";
+
 /// The child kind a spawn selects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RlmSpawnKind {
     /// An ordinary agent subagent (the default).
     #[default]
     Subagent,
+    /// A factory role whose model the host verified with the live executor.
+    /// Never selected by a wire `kind` or a factory tag alone.
+    PinnedFactory,
     /// The Decision API child (`kind="decision"`): the settings
     /// `decisionModel` serves it, and its intake answers every message
     /// with one decision.
@@ -174,7 +179,7 @@ pub struct RlmSpawnRequest {
     pub prompt: String,
     /// Explicit session name; the host derives a default when absent.
     pub name: Option<String>,
-    /// Model reference (selector or short form); the host resolves it.
+    /// Internal role selector. Ordinary children use the session's policy.
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
@@ -192,6 +197,20 @@ pub struct RlmSpawnRequest {
     /// The factory run that spawned the child; the daemon records it on
     /// the child's ledger spawn edge.
     pub factory: Option<RlmFactoryTag>,
+}
+
+impl RlmSpawnRequest {
+    /// Check typed requests before a host reserves a name or resolves a model.
+    ///
+    /// # Errors
+    /// Ordinary spawns cannot supply a selector, even for a configured model.
+    pub fn internal_model(&self) -> anyhow::Result<Option<&str>> {
+        match self.kind {
+            RlmSpawnKind::Subagent if self.model.is_some() => anyhow::bail!(CHILD_MODEL_MANAGED),
+            RlmSpawnKind::Subagent | RlmSpawnKind::Decision => Ok(None),
+            RlmSpawnKind::Refine | RlmSpawnKind::PinnedFactory => Ok(self.model.as_deref()),
+        }
+    }
 }
 
 /// The factory executor's run tag on a spawned child (`rlm.spawn`'s
@@ -716,13 +735,12 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                 let Some(prompt) = data.get("prompt").and_then(Value::as_str) else {
                     anyhow::bail!("rlm.spawn prompt must be a string");
                 };
-                let mut request = spawn_request_from_payload(prompt, data)?;
                 // TS `_startRlmChildRun`: the spawning request is the turn
                 // whose tool call is executing now (the anchor is computed
                 // before the spawn admission's first await); a spawn
                 // outside an active run has no such turn, and an absent
                 // edge beats a wrong one.
-                request.spawned_by_request_id = match bridge.semantic_spawn.get() {
+                let spawned_by_request_id = match bridge.semantic_spawn.get() {
                     Some(anchor) => {
                         let agent = anchor.agent.upgrade();
                         match agent {
@@ -734,6 +752,8 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     }
                     None => None,
                 };
+                let mut request = spawn_request_from_payload(prompt, data).await?;
+                request.spawned_by_request_id = spawned_by_request_id;
                 let handle = bridge.host.spawn(request).await?;
                 serde_json::to_value(&handle).map_err(anyhow::Error::new)
             })
@@ -743,8 +763,11 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
 
 /// Shared kwargs validation for `rlm.run`: unsupported keys are rejected
 /// with the sorted key list.
-fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmSpawnRequest> {
+async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmSpawnRequest> {
     const OPERATION: &str = "rlm.spawn";
+    if data.get("model").is_some_and(|model| !model.is_null()) {
+        anyhow::bail!(CHILD_MODEL_MANAGED);
+    }
     let kwargs = kwargs_from_payload(data);
     reject_unsupported_kwargs(
         &kwargs,
@@ -760,7 +783,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "subagentEffort",
         ],
     )?;
-    let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
+    let mut kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
         None => RlmSpawnKind::Subagent,
         Some("decision") => RlmSpawnKind::Decision,
         Some(other) => {
@@ -770,22 +793,53 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             )
         }
     };
+    let model = match kwargs.get("model") {
+        None | Some(Value::Null) => None,
+        Some(_) if kind == RlmSpawnKind::Decision => {
+            let model = optional_string_kwarg(&kwargs, "model", OPERATION)?;
+            anyhow::bail!(
+                "The decision child's model comes from the decisionModel setting; the spawn carries no \
+                 model (got {model:?})."
+            );
+        }
+        Some(requested) => {
+            // A caller-supplied factory tag is not authority. Only the live
+            // executor can confirm its one in-flight, pinned role admission.
+            let (Some(run_id), Some(admission)) = (
+                data.pointer("/kwargs/factory/runId")
+                    .and_then(Value::as_str),
+                data.get("factoryAdmission").and_then(Value::as_str),
+            ) else {
+                anyhow::bail!(CHILD_MODEL_MANAGED);
+            };
+            let kernel = crate::kernel::manager::FACTORY_SPAWN_ORIGIN
+                .try_with(Clone::clone)
+                .map_err(|_| anyhow::anyhow!(CHILD_MODEL_MANAGED))?;
+            let approved = kernel
+                .factory_activity(
+                    "spawn_model",
+                    Some(run_id),
+                    Some(admission),
+                    /*timeout_ms*/ None,
+                    /*selector*/ None,
+                )
+                .await
+                .map_err(|error| error.context(CHILD_MODEL_MANAGED))?;
+            if approved.get("factory") != kwargs.get("factory")
+                || approved.get("name") != kwargs.get("name")
+                || approved.get("model") != Some(requested)
+            {
+                anyhow::bail!(CHILD_MODEL_MANAGED);
+            }
+            kind = RlmSpawnKind::PinnedFactory;
+            normalize_requested_rlm_subagent_model(approved["model"].as_str(), OPERATION)?
+        }
+    };
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
     let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
     if let Some(name) = &name {
         assert_direct_agent_message_target(name)?;
     }
-    let model = optional_string_kwarg(&kwargs, "model", OPERATION)?;
-    // A decision child's model comes from the `decisionModel` setting —
-    // the same refusal the decision request path serves — so the pair is
-    // refused here instead of silently dropping the model.
-    if model.is_some() && kind == RlmSpawnKind::Decision {
-        anyhow::bail!(
-            "The decision child's model comes from the decisionModel setting; the spawn carries no \
-             model (got {model:?})."
-        );
-    }
-    let model = normalize_requested_rlm_subagent_model(model, OPERATION)?;
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
@@ -1072,6 +1126,8 @@ fn reject_unsupported_kwargs(
 
 #[cfg(test)]
 mod tests {
+    mod factory_model;
+
     use super::*;
     use crate::kernel::shared::HostRequestPayload;
     use crate::session::manager::SessionManager;
@@ -1518,7 +1574,7 @@ mod tests {
                 "type": "rlm.run",
                 "prompt": "ship the lane",
                 "kwargs": {
-                    "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
+                    "name": "worker", "model": null, "thinking": "High", "cwd": "lanes/a",
                     "subagentEffort": "Low",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
                     "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
@@ -1540,7 +1596,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].prompt, "ship the lane");
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
-        assert_eq!(requests[0].model.as_deref(), Some("p/m"));
+        assert_eq!(requests[0].model, None);
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
         assert_eq!(
             requests[0].subagent_effort,

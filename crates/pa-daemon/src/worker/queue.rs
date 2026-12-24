@@ -136,8 +136,8 @@ impl TurnSettle {
     }
 }
 
-/// Priority is applied only at admission. Existing lane positions (including user
-/// moves and restored snapshots) remain authoritative until another item arrives.
+/// Priority is applied at admission. Existing lane positions remain authoritative
+/// except when an interrupted wake passes background wakes at a tool boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueuePriority {
@@ -364,11 +364,34 @@ pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
 /// co-delivered rows of ONE turn. A non-batchable front delivers solo
 /// (an inbox custom row among them: `TurnPrompt::Injected` carries no
 /// batch, so the notice takes its own turn — the sanctioned solo delivery).
-pub(crate) fn gather_delivery_batch(core: &mut SessionCore, lane: Lane) -> Vec<QueuedItem> {
+pub(crate) fn gather_delivery_batch(
+    core: &mut SessionCore,
+    lane: Lane,
+    inbox: Option<&Arc<pa_core::session_engine::inbox::SessionInbox>>,
+) -> Vec<QueuedItem> {
     let (items, mode) = match lane {
         Lane::Steering => (&mut core.steering, core.steering_mode.as_str()),
         Lane::FollowUp => (&mut core.follow_up, core.follow_up_mode.as_str()),
     };
+    // Deliver the interruption that cut the run, not an older background
+    // wake. Never move past a user/agent delivery or a manually armed row.
+    if lane == Lane::Steering && core.run_cut_at_tool_boundary && items.len() > 1 {
+        for (index, item) in items.iter().enumerate() {
+            if item.priority != QueuePriority::Background || item.forced_batch {
+                break;
+            }
+            if queued_interrupted_bash(item) {
+                if index != 0 {
+                    let wake = items.remove(index).expect("position in steering");
+                    items.push_front(wake);
+                }
+                break;
+            }
+            if !is_background_wake(item, inbox) {
+                break;
+            }
+        }
+    }
     let Some(first) = items.front() else {
         return Vec::new();
     };
@@ -622,9 +645,7 @@ pub(crate) fn admit_kernel_notice(
 /// arrival replaces it instead of stacking).
 pub(crate) const INBOX_ARRIVAL_QUEUE_KEY: &str = "inbox:arrival";
 /// The marker of a queued kernel-notice row (a detached bash or cell
-/// completion wake admitted by [`admit_kernel_notice`]): the row only
-/// continues the session's own work, so a running turn must not stop
-/// for it at its post-tool-call boundary.
+/// completion wake admitted by [`admit_kernel_notice`]).
 pub(crate) const KERNEL_NOTICE_QUEUE_KEY: &str = "kernel:notice";
 /// The coalescing key of the periodic unread reminder.
 pub(crate) const INBOX_REMINDER_QUEUE_KEY: &str = "inbox:reminder";
@@ -714,9 +735,8 @@ fn batch_delivers_agent_message(
 /// A queued background wake row: a kernel notice (a detached bash or
 /// cell completion), or an inbox wake with no agent message waiting —
 /// a row that only continues the session's own work. It never brings a
-/// new delivery, so it must not stop a running turn at its
-/// post-tool-call boundary; it delivers at the turn's natural end
-/// instead.
+/// new delivery. Interrupted bash completions remain background wakes
+/// even though they are scheduled at the next tool boundary.
 pub(crate) fn is_background_wake(
     item: &QueuedItem,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
@@ -734,17 +754,39 @@ pub(crate) fn is_background_wake(
 }
 
 /// Whether the queued steering lane holds a row that stops the running
-/// turn at its next boundary: every row except a background wake brings
-/// a new delivery. The engine's turn-stop probe and the turn runner's
-/// `run_cut_at_tool_boundary` flag both read this one predicate, so the
-/// two checks can never disagree.
+/// turn at its next boundary: a new delivery or an interrupted bash
+/// completion queued while busy. Both the engine's turn-stop probe
+/// and the turn runner's `run_cut_at_tool_boundary` flag read this predicate.
 pub(crate) fn steering_cuts_run(
     core: &SessionCore,
     inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
 ) -> bool {
     core.steering
         .iter()
-        .any(|item| !is_background_wake(item, inbox))
+        .any(|item| !is_background_wake(item, inbox) || queued_interrupted_bash(item))
+}
+
+/// Only daemon-authored notices queued during a live run can cut it.
+fn queued_interrupted_bash(item: &QueuedItem) -> bool {
+    if item.policy != TurnPolicy::Queued
+        || item.admission_id.is_some()
+        || item.agent_message.is_some()
+    {
+        return false;
+    }
+    match item.queue_key.as_deref() {
+        Some(INBOX_ARRIVAL_QUEUE_KEY) => {
+            stored_bash_coverage(item).is_some_and(|coverage| coverage.interrupted)
+        }
+        Some(KERNEL_NOTICE_QUEUE_KEY) => item
+            .custom_message
+            .as_ref()
+            .filter(|row| is_bash_completion_row(row))
+            .and_then(|row| row.get("details"))
+            .and_then(Value::as_object)
+            .is_some_and(interrupted_bash),
+        _ => false,
+    }
 }
 
 /// Admit one inbox arrival (the daemon's inbox routing of a
@@ -890,7 +932,7 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         // reads one, the quiescence observation reads the other.
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
-        let covers_bash_done = batch_covers_bash_done(&arrivals);
+        let bash_coverage = batch_bash_coverage(&arrivals);
         let delivers_agent_message = batch_delivers_agent_message(
             &arrivals,
             replaced_delivers,
@@ -916,16 +958,20 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         // The custom twin rides the turn: the notice delivers as the
         // inbox system's attributed custom row (never typed as user
         // input), its content the model-visible notice text.
-        let custom_message = pa_core::session_engine::inbox::create_inbox_notice_row(
+        let mut custom_message = pa_core::session_engine::inbox::create_inbox_notice_row(
             &text,
             pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL,
             arrivals.len(),
             wakes_cell,
             covers_cell_done,
-            covers_bash_done,
+            bash_coverage.done,
             delivers_agent_message,
             now,
         );
+        // Omit the marker on ordinary arrivals, including recovered older rows.
+        if bash_coverage.interrupted {
+            custom_message["details"]["coversInterruptedBash"] = json!(true);
+        }
         // The replacement pattern the scheduler's queue keys use: the
         // fresh row replaces the coalesced one instead of stacking.
         core_guard
@@ -1007,7 +1053,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         // only wakeable input; the cell completions it leaves stay covered).
         let wakes_cell = batch_wakes_a_cell(&batch);
         let covers_cell_done = batch_covers_cell_done(&batch);
-        let covers_bash_done = batch_covers_bash_done(&batch);
+        let bash_coverage = batch_bash_coverage(&batch);
         let shown = core_guard.inbox_shown_unaccepted.clone();
         let core_guard = &mut *core_guard;
         let (steering, follow_up) = (&mut core_guard.steering, &mut core_guard.follow_up);
@@ -1019,15 +1065,10 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             let carried = arrival_delivers_agent_message(item);
             let delivers_agent_message =
                 batch_delivers_agent_message(&batch, carried, inbox, &shown);
-            let current_covers_bash_done = item
-                .custom_message
-                .as_ref()
-                .and_then(|row| row.pointer("/details/coversBashDone"))
-                .and_then(Value::as_bool);
             if item.message != text
                 || item.preview.as_deref() != Some(preview.as_str())
                 || delivers_agent_message != carried
-                || current_covers_bash_done != Some(covers_bash_done)
+                || stored_bash_coverage(item) != Some(bash_coverage)
             {
                 rerender_inbox_notice(
                     item,
@@ -1035,7 +1076,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
                     batch.len(),
                     wakes_cell,
                     covers_cell_done,
-                    covers_bash_done,
+                    bash_coverage,
                     delivers_agent_message,
                 );
                 item.preview = Some(preview.clone());
@@ -1064,7 +1105,15 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         {
             // A reminder stays wakeable input and is nobody's pending
             // cell delivery.
-            if rerender_inbox_notice(item, &reminder, count, true, false, false, false) {
+            if rerender_inbox_notice(
+                item,
+                &reminder,
+                count,
+                true,
+                false,
+                BashCoverage::default(),
+                false,
+            ) {
                 changed = true;
             }
         }
@@ -1122,7 +1171,7 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
         batch.len(),
         batch_wakes_a_cell(&batch),
         batch_covers_cell_done(&batch),
-        batch_covers_bash_done(&batch),
+        batch_bash_coverage(&batch),
         batch_delivers_agent_message(
             &batch,
             arrival_delivers_agent_message(item),
@@ -1299,27 +1348,21 @@ pub(crate) fn admit_inbox_reminder(
 /// stale twin would deliver an old count — while the twin's sender, class,
 /// and admission timestamp keep the row's identity (the re-render only
 /// re-syncs content). Returns whether the text changed.
-// The four coverage bits re-render together with the row's text; they
+// The coverage bits re-render together with the row's text; they
 // mirror `create_inbox_notice_row`'s render, one bit per covered batch
 // fact.
-#[allow(clippy::fn_params_excessive_bools)]
 fn rerender_inbox_notice(
     item: &mut QueuedItem,
     text: &str,
     count: usize,
     wakes_cell: bool,
     covers_cell_done: bool,
-    covers_bash_done: bool,
+    bash_coverage: BashCoverage,
     delivers_agent_message: bool,
 ) -> bool {
-    let current_covers_bash_done = item
-        .custom_message
-        .as_ref()
-        .and_then(|row| row.pointer("/details/coversBashDone"))
-        .and_then(Value::as_bool);
     if item.message == text
         && arrival_delivers_agent_message(item) == delivers_agent_message
-        && current_covers_bash_done == Some(covers_bash_done)
+        && stored_bash_coverage(item) == Some(bash_coverage)
     {
         return false;
     }
@@ -1339,7 +1382,12 @@ fn rerender_inbox_notice(
                     json!(delivers_agent_message),
                 );
                 details.insert("coversCellDone".to_string(), json!(covers_cell_done));
-                details.insert("coversBashDone".to_string(), json!(covers_bash_done));
+                details.insert("coversBashDone".to_string(), json!(bash_coverage.done));
+                if bash_coverage.interrupted {
+                    details.insert("coversInterruptedBash".to_string(), json!(true));
+                } else {
+                    details.remove("coversInterruptedBash");
+                }
             }
         }
     }
@@ -1364,13 +1412,45 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
 }
 
-/// Whether an arrivals batch contains a bash completion: the covered
-/// command's pending delivery rides the inbox arrival row, so the
-/// headless hold and quiescence observation count it until the row delivers.
-fn batch_covers_bash_done(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> bool {
-    batch
-        .iter()
-        .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_BASH_DONE)
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct BashCoverage {
+    done: bool,
+    interrupted: bool,
+}
+
+fn stored_bash_coverage(item: &QueuedItem) -> Option<BashCoverage> {
+    let details = item.custom_message.as_ref()?.get("details")?;
+    Some(BashCoverage {
+        done: details.get("coversBashDone")?.as_bool()?,
+        interrupted: details
+            .get("coversInterruptedBash")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Derive scheduling and pending-delivery coverage from typed messages,
+/// never from notice text or unrelated message metadata.
+fn batch_bash_coverage(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> BashCoverage {
+    let mut coverage = BashCoverage::default();
+    for message in batch {
+        if message.class == pa_types::inbox_notice::INBOX_CLASS_BASH_DONE {
+            coverage.done = true;
+            if interrupted_bash(&message.meta) {
+                coverage.interrupted = true;
+                break;
+            }
+        }
+    }
+    coverage
+}
+
+fn interrupted_bash(meta: &serde_json::Map<String, Value>) -> bool {
+    meta.get("stopped").and_then(Value::as_bool) == Some(true)
+        || meta
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .is_some_and(|code| code < 0)
 }
 
 /// Withdraw one queued bash completion notice: the kernel read the finished

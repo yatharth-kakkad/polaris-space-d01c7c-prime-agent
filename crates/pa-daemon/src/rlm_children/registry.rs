@@ -402,22 +402,19 @@ impl SupervisorChildSessionsInner {
             if let Some(notify) = notify.filter(|_| claimed) {
                 notify(&child_id);
             }
-            let notice = {
+            // The delete receipt already reports an ordinary child's cancellation.
+            // Refinement still needs its terminal outcome, while factory reads collect.
+            let deliver_refine = {
                 let mut row = record.lock().await;
-                let claimed = cancelled_by_delete && !row.notice_delivered;
+                let deliver_refine = cancelled_by_delete
+                    && !row.notice_delivered
+                    && !row.factory
+                    && row.refine_child;
                 row.notice_delivered = true;
-                claimed.then(|| super::RlmChildTerminalNotice::Cancelled {
-                    child_id: row.rlm_child_id.clone(),
-                    session_name: row.session_name.clone(),
-                    reason: Some("Deleted by parent orchestrator".into()),
-                })
+                deliver_refine
             };
-            if let Some(notice) = notice {
-                self.deliver_terminal_notice(
-                    record,
-                    super::create_rlm_child_terminal_notice(&notice, super::now_ms()),
-                )
-                .await;
+            if deliver_refine {
+                self.deliver_refine_outcome(record).await;
             }
         }
         self.refresh_running().await;

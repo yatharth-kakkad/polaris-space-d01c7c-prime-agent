@@ -441,6 +441,7 @@ ACTIVITY_ACTIONS = (
     "library",
     "peek",
     "node",
+    "spawn_model",  # Internal admission lookup, not a daemon/TUI action.
 )
 """The host bridge's actions over the factory surface, the
 ``factory_activity`` frame's action vocabulary: one run's
@@ -1765,6 +1766,9 @@ class FactoryExecutor:
         self._sleep_fn: Callable[[float], Any] = sleep or asyncio.sleep
         self._harness = harness
         self._runs: dict[str, FactoryRun] = {}
+        # Only a live executor admission can authorize a pinned role. Never
+        # snapshot these one-shot claims with the run or its journal.
+        self._pending_models: dict[tuple[str, str], tuple[str, str]] = {}
         # Run ids whose snapshots this executor loaded off disk: the
         # boot-once arming queue (each id is armed exactly once per boot).
         self._rehydrated: set[str] = set()
@@ -3714,6 +3718,19 @@ class FactoryExecutor:
         # interrupted flows, and inspecting a machine's template must
         # never resume runs as a side effect.
         action = request.get("action")
+        if action == "spawn_model":
+            # A private one-shot lookup, not a graph read: the target is the
+            # admission id. Never re-arm a run for an unrecognized claim.
+            run = self._runs.get(request["runId"])
+            pending = self._pending_models.pop((request["runId"], request["specId"]), None)
+            if pending is None or run is None or run.state != "running":
+                return None
+            state_id, name = pending
+            return {
+                "factory": {"runId": run.run_id, "specId": run.spec_id, "stateId": state_id},
+                "name": name,
+                "model": run.states[state_id].model,
+            }
         if action not in ("peek", "library"):
             await self.arm_persisted_runs()
         if action not in ACTIVITY_ACTIONS:
@@ -4840,6 +4857,9 @@ class FactoryExecutor:
             },
         )
         instance.ownership_change_in_progress = True
+        admission = uuid4().hex if state.model is not None else None
+        if admission:
+            self._pending_models[run.run_id, admission] = state.state_id, child_name
         try:
             contract = state.spec.get("emit")
             handle = await _spawn(
@@ -4848,6 +4868,7 @@ class FactoryExecutor:
                 model=state.model,
                 thinking=state.thinking,
                 factory={"runId": run.run_id, "specId": run.spec_id, "stateId": state.state_id},
+                factory_admission=admission,
                 factory_contract=(
                     None if contract is None else {**contract, "inputs": instance.inputs or {}}
                 ),
@@ -4901,6 +4922,9 @@ class FactoryExecutor:
         except Exception:
             instance.ownership_change_in_progress = False
             raise
+        finally:
+            if admission:
+                self._pending_models.pop((run.run_id, admission), None)
         if run.state != "running":
             # stop() ran while the spawn was in flight: its cancellation
             # pass could not see this child yet, so retract it here or it

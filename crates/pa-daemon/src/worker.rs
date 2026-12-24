@@ -39,12 +39,10 @@ pub(crate) use queue::{
     restore_queue_snapshot, restored_turn_policy, row_wakes_a_cell, steering_cuts_run,
     withdraw_bash_completion_notice, withdraw_drained_inbox_notice, QueueCheckpoint, QueueLanes,
     QueuedItem, TurnPolicy, TurnSettle, TurnWaiter, ABORTED_TURN_SETTLE_ERROR,
-    INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, PROMPT_ABORTED_BEFORE_DELIVERY,
-    QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED, SIDE_QUESTION_SETTLE_TIMEOUT,
+    INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY, KERNEL_NOTICE_QUEUE_KEY,
+    PROMPT_ABORTED_BEFORE_DELIVERY, QUEUED_INPUT_SUSPENDED, QUEUED_PROMPT_DELETED,
+    SIDE_QUESTION_SETTLE_TIMEOUT,
 };
-// The turn-stop rule's unit test reads the kernel-notice marker directly.
-#[cfg(test)]
-pub(crate) use queue::KERNEL_NOTICE_QUEUE_KEY;
 
 mod create;
 mod turn;
@@ -378,8 +376,8 @@ impl Worker {
         let inbox_arrivals = pa_core::session_engine::inbox::InboxArrivals::default();
         // TS `_steeringStopPending`: a queued steer stops the running turn
         // at its next boundary — the follow-up lane never stops the run.
-        // A background wake row never stops a running turn; it delivers
-        // at the turn's natural end instead.
+        // Interrupted bash completions also use that boundary; other
+        // background wakes deliver at the turn's natural end.
         // The probe's inbox seam: the engine that owns the live inbox is
         // built after the probe (the probe rides the engine's own
         // config), so the slot below takes the engine's weak handle

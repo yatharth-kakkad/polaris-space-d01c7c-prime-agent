@@ -313,6 +313,195 @@ async fn a_background_wake_never_cuts_the_running_turn() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn interrupted_bash_continues_at_the_tool_boundary_before_the_hold() {
+    for (exit_code, stopped) in [(-15, false), (1, true)] {
+        let (worker, inbox, arrivals, notify) = routing_state();
+        worker.core.lock().unwrap().busy = true;
+        let mut notice = bash_done(42, exit_code);
+        if stopped {
+            notice.meta.insert("stopped".to_string(), json!(true));
+        }
+        admit(&worker, &notify, &inbox, &arrivals, notice);
+
+        // The row stays a background continuation, but its interruption
+        // cuts this run at the next tool boundary and bypasses the hold.
+        assert!(hold(&worker).is_some());
+        {
+            let mut core = worker.core.lock().unwrap();
+            let item = core.steering.front().expect("queued arrival");
+            assert!(super::queue::is_background_wake(item, Some(&inbox)));
+            assert!(steering_cuts_run(&core, Some(&inbox)));
+            core.run_cut_at_tool_boundary = true;
+            core.busy = false;
+        }
+        assert_eq!(hold(&worker), None);
+
+        // The runner picks the same row before another model step. Its
+        // message remains unread until the delivered row is accepted.
+        let mut core = worker.core.lock().unwrap();
+        let mut batch = gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
+        assert_eq!(batch.len(), 1);
+        let mut item = batch.pop().unwrap();
+        deliver_inbox_arrival_row_locked(&mut core, &mut item, &arrivals, &inbox);
+        assert!(item
+            .message
+            .contains(&format!("[bash-done pid:42 exit:{exit_code}]")));
+        assert_eq!(
+            item.custom_message
+                .as_ref()
+                .and_then(|row| row.pointer("/details/coversInterruptedBash")),
+            Some(&json!(true))
+        );
+        assert_eq!(inbox.count().0, 1);
+        consume_shown_inbox_items_locked(&mut core, &arrivals, &inbox);
+        assert_eq!(inbox.count().0, 0);
+        assert!(core.steering.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_an_interrupted_bash_preserves_the_other_batch_members() {
+    let (worker, inbox, arrivals, notify) = routing_state();
+    worker.core.lock().unwrap().busy = true;
+    admit(&worker, &notify, &inbox, &arrivals, bash_done(1, 7));
+    let mut interrupted = bash_done(2, -15);
+    interrupted.meta.insert("pid".to_string(), json!(2));
+    interrupted
+        .meta
+        .insert("command".to_string(), json!("long command"));
+    admit(&worker, &notify, &inbox, &arrivals, interrupted);
+    assert!(steering_cuts_run(
+        &worker.core.lock().unwrap(),
+        Some(&inbox)
+    ));
+
+    withdraw_bash_completion_notice(
+        &worker.recovery,
+        &worker.core,
+        Some((&inbox, &arrivals)),
+        &crate::engine::BashConsumedNotice {
+            pid: 2,
+            command: "long command".to_string(),
+        },
+        None,
+    );
+    let core = worker.core.lock().unwrap();
+    assert!(!steering_cuts_run(&core, Some(&inbox)));
+    assert_eq!(queued_completion_delivery_rows(&core), 1);
+    assert_eq!(inbox.count().0, 1);
+    assert_eq!(inbox.waiting_messages()[0].meta["exitCode"], 7);
+    assert_eq!(
+        core.steering[0]
+            .custom_message
+            .as_ref()
+            .and_then(|row| row.pointer("/details/coversInterruptedBash")),
+        None
+    );
+}
+
+#[tokio::test]
+async fn only_queued_trusted_interrupted_bash_cuts_on_the_direct_lane() {
+    for (busy, exit_code, stopped, cuts) in [
+        (true, 0, false, false),
+        (true, 7, false, false),
+        (true, -15, false, true),
+        (true, 1, true, true),
+        (false, -15, false, false),
+    ] {
+        let (worker, inbox, _, notify) = routing_state();
+        worker.core.lock().unwrap().busy = busy;
+        admit_kernel_notice(
+            &worker.recovery,
+            &worker.core,
+            &notify,
+            crate::engine::KernelNotice::bash_completion_with_provenance(
+                42,
+                "long command",
+                exit_code,
+                stopped,
+            ),
+            || false,
+        );
+        let mut core = worker.core.lock().unwrap();
+        core.busy = true;
+        let item = core.steering.front().unwrap();
+        assert!(super::queue::is_background_wake(item, Some(&inbox)));
+        assert_eq!(steering_cuts_run(&core, Some(&inbox)), cuts);
+    }
+
+    let (worker, inbox, arrivals, notify) = routing_state();
+    worker.core.lock().unwrap().busy = true;
+    admit(
+        &worker,
+        &notify,
+        &inbox,
+        &arrivals,
+        notice(
+            pa_types::inbox_notice::INBOX_CLASS_FACTORY_PROGRESS,
+            "not bash",
+            -15,
+        ),
+    );
+    assert!(!steering_cuts_run(
+        &worker.core.lock().unwrap(),
+        Some(&inbox)
+    ));
+}
+
+#[tokio::test]
+async fn interrupted_bash_pickup_passes_background_wakes_but_not_agent_steers() {
+    for (cut, agent, expected) in [(false, false, 0), (true, false, -15), (true, true, 0)] {
+        let (worker, inbox, arrivals, notify) = routing_state();
+        worker.core.lock().unwrap().busy = true;
+        for (pid, exit_code) in [(1, 0), (2, -15)] {
+            if pid == 2 && agent {
+                admit(
+                    &worker,
+                    &notify,
+                    &inbox,
+                    &arrivals,
+                    notice(
+                        pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                        "urgent",
+                        0,
+                    ),
+                );
+            }
+            admit_kernel_notice(
+                &worker.recovery,
+                &worker.core,
+                &notify,
+                crate::engine::KernelNotice::bash_completion(pid, "command", exit_code),
+                || false,
+            );
+        }
+        let mut core = worker.core.lock().unwrap();
+        assert!(steering_cuts_run(&core, Some(&inbox)));
+        core.run_cut_at_tool_boundary = cut;
+        let picked = gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
+        assert_eq!(
+            picked[0].custom_message.as_ref().unwrap()["details"]["exitCode"],
+            expected
+        );
+        if agent {
+            assert!(inbox_wake_delivers_agent_message(
+                &core.steering[0],
+                Some(&inbox)
+            ));
+        }
+        assert_eq!(
+            core.steering
+                .back()
+                .unwrap()
+                .custom_message
+                .as_ref()
+                .unwrap()["details"]["exitCode"],
+            if expected == 0 { -15 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_idle_success_is_held_and_delivers_at_the_hold_expiry() {
     let (worker, inbox, arrivals, _) = routing_state();
     let start = tokio::time::Instant::now();

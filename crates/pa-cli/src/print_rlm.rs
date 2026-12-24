@@ -21,7 +21,7 @@ use pa_core::session_engine::provider_adapter::model_thinking_level;
 use pa_core::session_engine::rlm_host::{
     resolve_rlm_max_depth, rlm_child_session_dir, rlm_create_session_daemonless_error,
     rlm_depth_limit_error, spawn_name_unavailable_error, RlmChildResult, RlmCreateSessionHandle,
-    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle,
+    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnKind,
     RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost,
 };
 
@@ -729,6 +729,10 @@ impl RlmSubagentHost for InlineHost {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let node = Arc::clone(&self.0);
         Box::pin(async move {
+            let internal_model = request.internal_model()?;
+            if request.kind == RlmSpawnKind::Decision {
+                anyhow::bail!("Decision API children require a daemon-backed session.");
+            }
             if node.depth >= node.max_depth {
                 return Err(rlm_depth_limit_error(node.depth, node.max_depth));
             }
@@ -787,7 +791,7 @@ impl RlmSubagentHost for InlineHost {
             );
             // The model lane: a scripted child runs its own faux queue under
             // `children.<spawn name>`; a real-provider child resolves against
-            // the catalog, inheriting the parent's selector.
+            // the catalog under the owning session's model policy.
             let (selector, lane, thinking) = if let Some(script) = recipe.faux.as_ref() {
                 let queue = script
                 .get("children")
@@ -823,13 +827,29 @@ impl RlmSubagentHost for InlineHost {
                     thinking,
                 )
             } else {
-                let selector = pa_daemon::rlm_child_model::resolve_child_model_unchecked(
-                    &config.agent_dir,
-                    request.model.as_deref(),
-                    node.model_selector.lock().unwrap().as_deref(),
-                    "subagent",
-                )
-                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                let owner = &node.recipe.options.config;
+                let parent = node.model_selector.lock().unwrap().clone();
+                let resolver = pa_daemon::rlm_child_model::ChildModelResolver {
+                    agent_dir: &owner.agent_dir,
+                    cwd: &owner.cwd,
+                    parent: parent.as_deref(),
+                    session_id: Some(&node.session_id),
+                    telemetry: None,
+                };
+                let selector = if request.kind == RlmSpawnKind::Subagent {
+                    let cwd = owner.cwd.clone();
+                    let agent_dir = owner.agent_dir.clone();
+                    let mode = tokio::task::spawn_blocking(move || {
+                        pa_core::settings::SettingsManager::create(&cwd, &agent_dir)
+                            .get_subagent_default_model()
+                    })
+                    .await?;
+                    resolver.subagent(mode.as_deref(), &request.prompt).await?
+                } else {
+                    resolver
+                        .resolve(internal_model, "spawn", "subagent")
+                        .await?
+                };
                 pa_daemon::rlm_child_model::assert_thinking_supported(
                     &config.agent_dir,
                     request.thinking.as_deref(),
@@ -1397,7 +1417,6 @@ impl AgentMessageController for InlineMessages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
     fn run_options(directory: &std::path::Path) -> crate::mode::RunOptions {
         crate::mode::RunOptions {
@@ -1420,6 +1439,30 @@ mod tests {
             agents_view_requested: false,
             attach_agent: None,
         }
+    }
+
+    #[tokio::test]
+    async fn inline_spawn_refuses_model_before_resolving_the_child_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let node = root_node(&options, &manager, /*faux*/ None);
+        let error = InlineHost(Arc::clone(&node))
+            .spawn(RlmSpawnRequest {
+                prompt: "check".into(),
+                name: Some("worker".into()),
+                model: Some("p/m".into()),
+                thinking: None,
+                subagent_effort: None,
+                kind: RlmSpawnKind::Subagent,
+                cwd: Some("nonexistent".into()),
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Omit model"), "{error}");
+        assert!(node.children.lock().await.is_empty());
     }
 
     #[tokio::test]

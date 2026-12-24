@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use pa_ai::models::{clamp_thinking_level, get_supported_thinking_levels, thinking_level_from_str};
 use pa_core::kernel::rlm_runtime::{find_rlm_model_matches, RlmModelInfo};
 
@@ -43,6 +43,101 @@ pub fn catalog_models(agent_dir: &Path) -> Vec<RlmModelInfo> {
         .collect()
 }
 
+/// The owning session's model policy, shared by daemon and inline spawns.
+/// A child's requested working directory must not select its routing pool.
+pub struct ChildModelResolver<'a> {
+    pub agent_dir: &'a Path,
+    pub cwd: &'a Path,
+    pub parent: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub telemetry: Option<&'a crate::model_allowlist::ModelRefusalTelemetry>,
+}
+
+impl ChildModelResolver<'_> {
+    /// Resolve a trusted role or session selector, including parent inheritance.
+    ///
+    /// # Errors
+    /// Refuses unavailable and disallowed models, or an unreadable policy.
+    pub async fn resolve(
+        &self,
+        reference: Option<&str>,
+        surface: &'static str,
+        target: &'static str,
+    ) -> Result<String> {
+        let cwd = self.cwd.to_owned();
+        let agent_dir = self.agent_dir.to_owned();
+        let parent = self.parent.map(str::to_owned);
+        let reference = reference.map(str::to_owned);
+        let result = tokio::task::spawn_blocking(move || {
+            let allowlist = crate::model_allowlist::load(&cwd, &agent_dir);
+            resolve_child_model(
+                &agent_dir,
+                reference.as_deref(),
+                parent.as_deref(),
+                target,
+                &allowlist,
+            )
+        })
+        .await
+        .context("the child model resolution task join failed")?;
+        if let (Some(telemetry), Err(error)) = (self.telemetry, &result) {
+            if let Some(refusal) = error.downcast_ref::<pa_core::models::ModelAllowlistRefusal>() {
+                telemetry.note_refused(surface, &refusal.selector, self.cwd);
+            }
+        }
+        result
+    }
+
+    /// Resolve an ordinary spawn from the session preference, never a tool argument.
+    ///
+    /// # Errors
+    /// A bad fixed pin or disallowed parent fails admission. An unavailable
+    /// routing decision falls back to the parent through the same final gate.
+    pub async fn subagent(&self, mode: Option<&str>, prompt: &str) -> Result<String> {
+        let mode = mode.map(str::trim).filter(|s| !s.is_empty());
+        match mode {
+            Some(mode) if mode.eq_ignore_ascii_case("inherit") => {
+                return self.resolve(/*reference*/ None, "spawn", "subagent").await;
+            }
+            Some(selector) if !selector.eq_ignore_ascii_case("auto") => {
+                return self.resolve(Some(selector), "spawn", "subagent").await;
+            }
+            Some(_) | None => {}
+        }
+        // An explicit Auto overrides the legacy flag; an unset mode honors it.
+        let force_auto = mode.is_some();
+        let cwd = self.cwd.to_owned();
+        let agent_dir = self.agent_dir.to_owned();
+        let routing = tokio::task::spawn_blocking(move || {
+            let mut cfg = pa_core::settings::SettingsManager::create(&cwd, &agent_dir)
+                .get_subagent_routing()
+                .unwrap_or_default();
+            cfg.enabled |= force_auto;
+            cfg.enabled.then_some(cfg)
+        })
+        .await
+        .context("the subagent routing settings task join failed")?;
+        if let Some(routing) = routing {
+            let decision = pa_core::session_engine::subagent_router::route_subagent_model(
+                self.cwd,
+                self.agent_dir,
+                prompt,
+                self.parent,
+                &routing,
+                self.session_id,
+            )
+            .await;
+            if let Some(decision) = decision {
+                let selector = format!("{}/{}", decision.model.provider, decision.model.id);
+                if let Ok(model) = self.resolve(Some(&selector), "spawn", "subagent").await {
+                    return Ok(model);
+                }
+            }
+        }
+        self.resolve(/*reference*/ None, "spawn", "subagent").await
+    }
+}
+
 /// Resolve the child model reference, then enforce the daemon
 /// `allowedModels` allowlist on the resolved selector (inherited parent
 /// model included): outside the allowlist fails loudly, never a fallback.
@@ -63,8 +158,7 @@ pub fn resolve_child_model(
 
 /// The resolution before the allowlist gate: `None` inherits the parent model; a reference resolves
 /// parent equality first, then an exact catalog selector, then a unique short-form match.
-/// Public for the daemonless print host: print sessions do not enforce
-/// `allowedModels`, so its children do not either.
+/// Child admission uses [`ChildModelResolver`] to enforce `allowedModels`.
 ///
 /// # Errors
 /// Returns an error when the reference cannot be resolved against the catalog.

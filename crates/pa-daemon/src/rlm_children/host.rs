@@ -9,13 +9,12 @@ use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
 use super::run_state::{RunEvent, RunState};
 use super::{
     bail, clamp_child_thinking, create_default_rlm_subagent_session_name, json, now_ms,
-    resolve_child_cwd, resolve_child_model, rlm_child_label, rlm_depth_limit_error,
-    spawn_name_unavailable_error, Arc, ChildCloseReason, ChildObservationSource, ChildRecord,
-    Context, DaemonCommand, Duration, Instant, Mutex, Path, Result, RlmChildResult,
-    RlmCreateSessionHandle, RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture,
-    RlmSpawnHandle, RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost, SpawnNameReservationGuard,
-    SupervisorChildSessions, SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS,
-    RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
+    resolve_child_cwd, rlm_child_label, rlm_depth_limit_error, spawn_name_unavailable_error, Arc,
+    ChildCloseReason, ChildObservationSource, ChildRecord, Context, DaemonCommand, Duration,
+    Instant, Mutex, Path, RlmChildResult, RlmCreateSessionHandle, RlmCreateSessionRequest,
+    RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnRequest, RlmSubagentEntry,
+    RlmSubagentHost, SpawnNameReservationGuard, SupervisorChildSessions,
+    SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS, RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
 
 const ZERO_COLLECT_CONCURRENCY: usize = 8;
@@ -74,41 +73,16 @@ pub(super) async fn wait_for_prompt_state(
     }
 }
 
-/// Resolve the child model with the daemon `allowedModels` allowlist enforced, refusing loudly with
-/// the typed error and the `model refused` event; the settings read runs on the blocking pool.
-async fn resolve_child_model_allowlisted(
-    this: &SupervisorChildSessionsInner,
-    reference: Option<&str>,
-    surface: &'static str,
-    target: &str,
-) -> Result<String> {
-    let identity = this.identity.lock().expect("identity lock").clone();
-    let cwd = identity.cwd.clone().unwrap_or_else(|| "/".to_string());
-    let load_cwd = cwd.clone();
-    let agent_dir = this.agent_dir.clone();
-    let allowlist = tokio::task::spawn_blocking(move || {
-        crate::model_allowlist::load(Path::new(&load_cwd), &agent_dir)
-    })
-    .await
-    .context("the allowlist load task join failed")?;
-    match resolve_child_model(
-        &this.agent_dir,
-        reference,
-        identity.model.as_deref(),
-        target,
-        &allowlist,
-    ) {
-        Ok(model) => Ok(model),
-        Err(error) => {
-            if let Some(refusal) = error.downcast_ref::<pa_core::models::ModelAllowlistRefusal>() {
-                this.model_refusal_telemetry.note_refused(
-                    surface,
-                    &refusal.selector,
-                    Path::new(&cwd),
-                );
-            }
-            Err(error)
-        }
+fn child_model_resolver<'a>(
+    this: &'a SupervisorChildSessionsInner,
+    identity: &'a super::ParentIdentity,
+) -> crate::rlm_child_model::ChildModelResolver<'a> {
+    crate::rlm_child_model::ChildModelResolver {
+        agent_dir: &this.agent_dir,
+        cwd: Path::new(identity.cwd.as_deref().unwrap_or("/")),
+        parent: identity.model.as_deref(),
+        session_id: identity.session_id.as_deref(),
+        telemetry: Some(&this.model_refusal_telemetry),
     }
 }
 
@@ -150,6 +124,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
+            let internal_model = request.internal_model()?;
             let identity = this.identity.lock().expect("identity lock").clone();
             // A refinement child spawns nothing: its children would be
             // ordinary sessions that can write the harness, and only the
@@ -209,6 +184,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // decision path serves while the setting is unset or
                 // unresolvable, then resolves through the ordinary
                 // child-model path so the allowlist still gates the selector.
+                let resolver = child_model_resolver(&this, &identity);
                 let model = match request.kind {
                     RlmSpawnKind::Decision => {
                         // The selector lookup loads settings synchronously
@@ -226,121 +202,18 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         .await
                         .context("the decision selector load task join failed")?
                         .map_err(anyhow::Error::msg)?;
-                        resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
-                            .await?
+                        resolver.resolve(Some(&selector), "spawn", "subagent").await?
                     }
-                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
-                        let subagent_override = (request.kind == RlmSpawnKind::Subagent)
-                            .then(|| {
-                                this.subagent_model
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone()
-                            })
-                            .flatten();
-                        if let Some(explicit_model) = request.model.as_deref() {
-                            resolve_child_model_allowlisted(
-                                &this,
-                                Some(explicit_model),
-                                "spawn",
-                                "subagent",
-                            )
-                            .await?
-                        } else if request.kind == RlmSpawnKind::Refine {
-                            resolve_child_model_allowlisted(&this, None, "spawn", "subagent")
-                                .await?
-                        } else {
-                            let trimmed_override = subagent_override
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            match trimmed_override {
-                                Some(mode) if mode.eq_ignore_ascii_case("inherit") => {
-                                    resolve_child_model_allowlisted(
-                                        &this, None, "spawn", "subagent",
-                                    )
-                                    .await?
-                                }
-                                Some(selector) if !selector.eq_ignore_ascii_case("auto") => {
-                                    resolve_child_model_allowlisted(
-                                        &this,
-                                        Some(selector),
-                                        "spawn",
-                                        "subagent",
-                                    )
-                                    .await?
-                                }
-                                mode => {
-                                    let force_auto = mode.is_some();
-                                    let routing_cwd = cwd.clone();
-                                    let routing_agent_dir = this.agent_dir.clone();
-                                    let routing_cfg = tokio::task::spawn_blocking(move || {
-                                        let settings = pa_core::settings::SettingsManager::create(
-                                            &routing_cwd,
-                                            &routing_agent_dir,
-                                        );
-                                        if force_auto {
-                                            let mut cfg = settings
-                                                .get_subagent_routing()
-                                                .unwrap_or_default();
-                                            cfg.enabled = true;
-                                            Some(cfg)
-                                        } else {
-                                            settings
-                                                .get_subagent_routing()
-                                                .filter(|cfg| cfg.enabled)
-                                        }
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten();
-
-                                    if let Some(routing) = routing_cfg {
-                                        let routed = pa_core::session_engine::subagent_router::route_subagent_model(
-                                            &cwd,
-                                            &this.agent_dir,
-                                            &request.prompt,
-                                            identity.model.as_deref(),
-                                            &routing,
-                                            identity.session_id.as_deref(),
-                                        )
-                                        .await;
-                                        if let Some(decision) = routed {
-                                            let selector = format!(
-                                                "{}/{}",
-                                                decision.model.provider, decision.model.id
-                                            );
-                                            if let Ok(resolved) = resolve_child_model_allowlisted(
-                                                &this,
-                                                Some(&selector),
-                                                "spawn",
-                                                "subagent",
-                                            )
-                                            .await
-                                            {
-                                                resolved
-                                            } else {
-                                                resolve_child_model_allowlisted(
-                                                    &this, None, "spawn", "subagent",
-                                                )
-                                                .await?
-                                            }
-                                        } else {
-                                            // Fail-open fallback: inherit the parent model.
-                                            resolve_child_model_allowlisted(
-                                                &this, None, "spawn", "subagent",
-                                            )
-                                            .await?
-                                        }
-                                    } else {
-                                        resolve_child_model_allowlisted(
-                                            &this, None, "spawn", "subagent",
-                                        )
-                                        .await?
-                                    }
-                                }
-                            }
-                        }
+                    RlmSpawnKind::Refine | RlmSpawnKind::PinnedFactory => {
+                        resolver.resolve(internal_model, "spawn", "subagent").await?
+                    }
+                    RlmSpawnKind::Subagent => {
+                        let mode = this
+                            .subagent_model
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        resolver.subagent(mode.as_deref(), &request.prompt).await?
                     }
                 };
                 let clamped_thinking = clamp_child_thinking(
@@ -353,7 +226,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // resolved effort stepped down one rung. Subagent spawns
                 // only — a refine child never spawns (its engine refuses),
                 // so the layer's fan-out instructions would only mislead it.
-                let subagent_effort = (request.kind == RlmSpawnKind::Subagent)
+                let subagent_effort = matches!(request.kind, RlmSpawnKind::Subagent | RlmSpawnKind::PinnedFactory)
                     .then(|| {
                         pa_types::ai::inherited_subagent_effort(
                             request.subagent_effort,
@@ -632,13 +505,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
             if identity.rlm_depth != 0 {
                 bail!("rlm.create_session is available only from a depth-0 session");
             }
-            let model = resolve_child_model_allowlisted(
-                &this,
-                request.model.as_deref(),
-                "create_session",
-                "top-level session",
-            )
-            .await?;
+            let model = child_model_resolver(&this, &identity)
+                .resolve(
+                    request.model.as_deref(),
+                    "create_session",
+                    "top-level session",
+                )
+                .await?;
             // A depth-0 resident session is created exactly like a client
             // `create`: the shared sessions dir and the requested cwd.
             let cwd = resolve_child_cwd(
@@ -1359,8 +1232,7 @@ mod tests {
                         let response = match command_type {
                             "create" => {
                                 let _ = seen_tx.send(command.clone());
-                                let session_name =
-                                    command["name"].as_str().unwrap_or_default();
+                                let session_name = command["name"].as_str().unwrap_or_default();
                                 response_success(
                                     Some(&id),
                                     command_type,
@@ -1383,9 +1255,7 @@ mod tests {
                                     "sessionActions": { "queuedCount": 0 },
                                 })),
                             ),
-                            other => {
-                                response_failure(Some(&id), other, "unexpected command", None)
-                            }
+                            other => response_failure(Some(&id), other, "unexpected command", None),
                         };
                         let mut out = serde_json::to_string(&response).unwrap();
                         out.push('\n');
@@ -1403,8 +1273,7 @@ mod tests {
             agent_dir.clone(),
             "parent-live".to_string(),
             Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
-                agent_dir,
-                /*telemetry_disabled*/ true,
+                agent_dir, /*telemetry_disabled*/ true,
             )),
             String::new(),
         );
@@ -1558,9 +1427,9 @@ mod tests {
         {
             let children = sessions.inner.children.lock().await;
             let mut settled = children[2].lock().await;
-            settled
-                .run
-                .apply(RunEvent::IdleRead { final_turn_error: None });
+            settled.run.apply(RunEvent::IdleRead {
+                final_turn_error: None,
+            });
             settled.answer_preview = Some("cached answer".to_string());
             settled.answer_text = Some("cached answer".to_string());
             settled.answer_captured = true;

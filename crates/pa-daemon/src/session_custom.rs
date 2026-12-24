@@ -174,14 +174,9 @@ impl Worker {
                     );
                 }
             }
-            // The reserved inbox coalescing keys are daemon provenance
-            // too (the anti-spoof rule's key half): a plain-user
-            // restore_actions action claiming one parks a row the inbox
-            // sweeps would silently delete — the emptied read's key
-            // sweep, the next arrival's coalescing replace — so the
-            // snapshot refuses before any action admits; only the
-            // recovery journal may park one (it replays the daemon's
-            // own typed rows).
+            // Notice keys carry daemon provenance. A user-supplied key
+            // could be coalesced away or impersonate a kernel completion.
+            // Only the recovery journal restores daemon-authored rows.
             if action
                 .get("queueKey")
                 .and_then(Value::as_str)
@@ -190,6 +185,7 @@ impl Worker {
                         key,
                         crate::worker::INBOX_ARRIVAL_QUEUE_KEY
                             | crate::worker::INBOX_REMINDER_QUEUE_KEY
+                            | crate::worker::KERNEL_NOTICE_QUEUE_KEY
                     )
                 })
             {
@@ -198,9 +194,10 @@ impl Worker {
                     "restore_actions",
                     &format!(
                         "Invalid queueKey: the {} and {} queue keys are reserved for \
-                         daemon-authored agent-inbox notices (action {id})",
+                         daemon-authored agent-inbox notices, and {} for kernel notices (action {id})",
                         crate::worker::INBOX_ARRIVAL_QUEUE_KEY,
                         crate::worker::INBOX_REMINDER_QUEUE_KEY,
+                        crate::worker::KERNEL_NOTICE_QUEUE_KEY,
                     ),
                     None,
                 );
@@ -1142,21 +1139,14 @@ mod tests {
         assert_eq!(lanes, (0, 0), "nothing parked from the refused snapshot");
     }
 
-    /// A plain-user action claiming one of the daemon's reserved inbox
-    /// coalescing keys (`queueKey` without a custom row — the anti-spoof
-    /// reservation's key half) refuses the whole snapshot before any
-    /// action admits: a parked row holding one would silently delete at
-    /// the next emptied read (the key sweep) or at the next arrival's
-    /// coalescing replace, a loss after a success receipt. One dispatch
-    /// per key, a valid plain action first: the validation loop returns
-    /// at the first reserved action, so a shared snapshot could never
-    /// reach the second key's arm, and the plain rider pins the
-    /// whole-snapshot refusal — nothing parks, it included.
+    /// A user action cannot impersonate a daemon notice: every reserved key
+    /// refuses the whole snapshot, even without a custom row.
     #[tokio::test]
-    async fn restore_actions_refuses_the_reserved_inbox_queue_keys() {
+    async fn restore_actions_refuses_the_reserved_notice_queue_keys() {
         for (reserved_key, spoof_id) in [
             ("inbox:arrival", "spoof-key-arrival"),
             ("inbox:reminder", "spoof-key-reminder"),
+            ("kernel:notice", "spoof-key-kernel"),
         ] {
             let worker = created_worker().await;
             let snapshot_with_key = json!({

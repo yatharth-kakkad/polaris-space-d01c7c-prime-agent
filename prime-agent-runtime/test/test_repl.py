@@ -199,6 +199,32 @@ class ReplTest(unittest.TestCase):
         repl.send({"type": "interrupt", "id": "cell"})
         repl.until_done("cell")
 
+    def test_only_an_in_flight_factory_spawn_can_claim_its_role_model_once(self):
+        with mock.patch.dict(os.environ, {"RLM_DAEMONLESS": "1"}):
+            repl = self.enabled_factory_repl()
+        repl.ready()
+        code = """
+from rlm.factory import default_factory_executor, MachineFile
+spec = {"nodes": [{"id": "build", "subagent": {"prompt": "check", "model": "p/role"}}]}
+await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", spec))
+"""
+        repl.send({"type": "execute", "id": "cell", "code": code})
+        validate = wait_for_host_request(repl, [])
+        self.assertEqual(validate["data"]["type"], "factory.validate")
+        repl.send({"type": "host_reply", "id": validate["id"],
+                   "data": {"status": "ok", "result": {"errors": [], "max_transitions": 1}}})
+        spawn = wait_for_host_request(repl, [])["data"]
+        self.assertEqual(spawn["type"], "rlm.run")
+        kwargs = spawn["kwargs"]
+        approved = {"factory": kwargs["factory"], "name": kwargs["name"], "model": "p/role"}
+        claim = spawn["factoryAdmission"]
+        for rid, key, expected in (("forged", "unknown", None), ("live", claim, approved), ("replay", claim, None)):
+            repl.send({"type": "factory_activity", "action": "spawn_model", "id": rid,
+                       "runId": kwargs["factory"]["runId"], "specId": key})
+            self.assertEqual(repl.read_event(), {"event": "done", "id": rid, "status": "ok", "result": expected})
+        repl.send({"type": "interrupt", "id": "cell"})
+        repl.until_done("cell")
+
     def test_factory_activity_rejects_malformed_frames(self):
         for frame, fragment in (
             ({"type": "factory_activity", "id": "b", "action": "bogus"}, "unknown factory activity action"),

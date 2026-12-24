@@ -288,6 +288,16 @@ async def end_turn() -> dict[str, Any]:
     return await host_request("rlm.end_turn", {"cell": repl.current_cell_id()})
 
 
+def _validate_spawn_model(model: str | None, kind: str | None) -> None:
+    if model is None:
+        return
+    if kind == "decision":
+        raise ValueError("The decision child's model comes from the decisionModel setting. Omit model.")
+    raise ValueError(
+        "Child model is managed by the session. Omit model; choose a fixed model, Inherit, or Auto in Model settings."
+    )
+
+
 async def spawn(
     prompt: str,
     *,
@@ -301,7 +311,7 @@ async def spawn(
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
     ``name`` is required and must be unique among siblings.
-    ``model`` selects a child with an exact ``provider/model`` selector.
+    Omit ``model``. The host uses session settings; ``handle.model`` reports its selection.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
     ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
@@ -312,10 +322,10 @@ async def spawn(
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
+    _validate_spawn_model(model, kind)
     return await _spawn(
         prompt,
         name=name,
-        model=model,
         thinking=thinking,
         subagent_effort=subagent_effort,
         cwd=cwd,
@@ -332,6 +342,7 @@ async def _spawn(
     subagent_effort: str | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
+    factory_admission: str | None = None,
     factory_contract: dict[str, Any] | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
@@ -357,8 +368,10 @@ async def _spawn(
     if kind is not None:
         kwargs["kind"] = kind
     # Wire type stays "rlm.run" so kernels and hosts of different versions stay compatible.
-    payload = await host_request("rlm.run", {"prompt": prompt, "kwargs": kwargs})
-    return _spawn_handle_from_payload(payload)
+    payload = {"prompt": prompt, "kwargs": kwargs}
+    if factory_admission is not None:
+        payload["factoryAdmission"] = factory_admission
+    return _spawn_handle_from_payload(await host_request("rlm.run", payload))
 
 
 # The spawn kwargs `spawn_many` specs accept (everything `spawn` takes).
@@ -377,16 +390,13 @@ _SPAWN_MANY_KWARGS = frozenset(
 def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
     """Preflight one ``spawn_many`` spec's optional kwargs.
 
-    Shape checks only (every optional kwarg is a string when given), so
-    an invalid spec fails the whole batch before the first spawn runs.
-    Policy stays in the host: thinking levels, name limits, the decision
-    child's model, and anything needing the daemon surface from
-    ``spawn`` itself.
+    Reject malformed fields and model overrides before admitting any child.
     """
     for kwarg in ("model", "thinking", "subagent_effort", "cwd", "kind"):
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
+    _validate_spawn_model(spec.get("model"), spec.get("kind"))
 
 
 async def spawn_many(
@@ -397,7 +407,8 @@ async def spawn_many(
     """Spawn a fan-out of children from ``specs`` and await every admission.
 
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
-    any ``spawn`` keyword (``model``, ``thinking``, ``cwd``, ``kind``).
+    optional ``thinking``, ``subagent_effort``, ``cwd`` or ``kind``. Omit
+    ``model`` in every spec: the host selects each child's model.
     Each spec's shape is validated before the first spawn runs (a
     sequence of mappings, known keys, string fields, and names unique
     within the batch); everything else — thinking levels, name policy,

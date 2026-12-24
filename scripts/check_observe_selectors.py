@@ -342,7 +342,7 @@ def run_case(binary, root, observation):
         # that sibling is outside this root's nuclear family (nephew/niece).
         provider.phase = 'foreign_spawn_setup'
         provider.code = """import json, dataclasses
-await rlm.spawn('OBSERVE_TASK_FOREIGN', name='observe-foreign-child', model='fixture/observe-fixture')
+await rlm.spawn('OBSERVE_TASK_FOREIGN', name='observe-foreign-child')
 print('OBSERVE_SELECTORS_PARITY=' + json.dumps({'children': [dataclasses.asdict(row) for row in await rlm.list_subagents()]}, default=str))
 """
         client.call('prompt_and_wait', timeout_seconds=90, activeSessionId=other_parent['active'],
@@ -374,8 +374,8 @@ print('OBSERVE_SELECTORS_PARITY=' + json.dumps(await agent_observe.get_agent('ob
         validate_foreign_agent(foreign_agent, foreign, other_parent, parent)
         provider.phase = 'spawn_setup'
         provider.code = """import json, dataclasses
-await rlm.spawn('OBSERVE_TASK_A', name='observe-child-a', model='fixture/observe-fixture')
-await rlm.spawn('OBSERVE_TASK_B', name='observe-child-b', model='fixture/observe-fixture')
+await rlm.spawn('OBSERVE_TASK_A', name='observe-child-a')
+await rlm.spawn('OBSERVE_TASK_B', name='observe-child-b')
 print('OBSERVE_SELECTORS_PARITY=' + json.dumps({'children': [dataclasses.asdict(row) for row in await rlm.list_subagents()]}, default=str))
 """
         client.call('prompt_and_wait', timeout_seconds=90, activeSessionId=parent['active'], message='Run actual resident selector spawn setup.')

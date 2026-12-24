@@ -1,0 +1,1 @@
+- Subagents now follow your session’s model settings instead of accepting per-spawn model choices. Deleting a running child no longer starts a redundant turn, and interrupted commands report at the next tool boundary.
