@@ -1,8 +1,6 @@
-//! The cross-process runtime-ready memo: a tiny on-disk map of probe verdicts
-//! keyed by the same identity composite as the in-process memo
-//! ([`super::venv::runtime_probe_key`]). Only the two interpreter probes are skipped
-//! on a hit; every I/O error is fail-open. A caller-owned `PRIME_AGENT_KERNEL_PYTHON`
-//! override never reads or writes this memo (the d14 ruling).
+//! A successful probe can be shared by fresh processes. Managed venvs
+//! keep the memo in the venv; explicit Python overrides use agent state.
+//! An unreadable or unrecognized memo is a miss, never a readiness check.
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 /// The on-disk schema. Bumped when the memo key format changes; every entry
 /// written under an older schema then reads as a miss and re-probes.
-pub(crate) const DISK_MEMO_SCHEMA: u64 = 1;
+pub(crate) const DISK_MEMO_SCHEMA: u64 = 2;
 pub(crate) const DISK_MEMO_FILE: &str = ".runtime-probe-memo.json";
 
 /// Same bound and same clear-at-cap rule as the in-process memo: one rule, two layers. A map (not a
 /// single entry) because keys churn with the runtime identity.
-const DISK_MEMO_CAP: usize = 16;
+pub(super) const DISK_MEMO_CAP: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 struct DiskMemo {
@@ -23,8 +21,8 @@ struct DiskMemo {
     keys: Vec<String>,
 }
 
-pub(crate) fn disk_memo_path(venv: &Path) -> PathBuf {
-    venv.join(DISK_MEMO_FILE)
+pub(crate) fn disk_memo_path(dir: &Path) -> PathBuf {
+    dir.join(DISK_MEMO_FILE)
 }
 
 /// A hit requires a regular file at the memo path: a symlink or a directory reads as a miss
@@ -45,10 +43,8 @@ pub(crate) fn disk_memo_hit(path: &Path, key: &str) -> bool {
     memo.schema == DISK_MEMO_SCHEMA && memo.keys.iter().any(|k| k == key)
 }
 
-/// Publish a successful probe verdict. The temp file is written inside the venv dir
-/// and renamed over the memo path (replacing a symlink at the destination instead of
-/// following it), so the map is never observed half-written. Fail-open: an unwritable
-/// venv skips persistence.
+/// Atomically replace the memo file without following a destination symlink.
+/// An unwritable location only costs a future probe.
 pub(crate) fn disk_memo_write(path: &Path, key: &str) {
     let mut keys = read_keys(path);
     keys.retain(|k| k != key);
@@ -125,7 +121,8 @@ fn tmp_path(path: &Path) -> PathBuf {
         |name| name.to_string_lossy().into_owned(),
     );
     name.push_str(".tmp.");
-    name.push_str(std::process::id().to_string().as_str());
+    // Several overrides can publish into the same agent directory concurrently.
+    name.push_str(&uuid::Uuid::new_v4().to_string());
     path.with_file_name(name)
 }
 

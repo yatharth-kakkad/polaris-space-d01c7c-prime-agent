@@ -850,6 +850,17 @@ impl ReplKernelManager {
     ///
     /// Returns an error when the abort signal fires or the kernel fails to spawn or bootstrap.
     pub async fn start(&self, options: KernelStartOptions) -> anyhow::Result<()> {
+        self.start_with_owner_cancel(options, /*owner_cancel*/ None)
+            .await
+    }
+
+    /// Only the owner may cancel the shared start itself. `options.signal`
+    /// belongs to one caller and only abandons that caller's wait.
+    pub(super) async fn start_with_owner_cancel(
+        &self,
+        options: KernelStartOptions,
+        owner_cancel: Option<AbortSignal>,
+    ) -> anyhow::Result<()> {
         if let Some(signal) = &options.signal {
             if signal.is_aborted() {
                 return Err(anyhow!("Kernel startup aborted"));
@@ -885,7 +896,11 @@ impl ReplKernelManager {
         let inner = self.inner.clone();
         let run_slot = slot.clone();
         let wait_signal = options.signal.clone();
-        let task = tokio::spawn(async move { inner.run_start(&options, &run_slot).await });
+        let task = tokio::spawn(async move {
+            inner
+                .run_start(&options, &run_slot, owner_cancel.as_ref())
+                .await
+        });
         match wait_signal.as_ref() {
             None => match task.await {
                 Ok(result) => result,

@@ -50,7 +50,14 @@ fn kernel_ready(
     runtime_identity: &str,
     python_skills: &[BootstrapPythonSkill],
 ) -> bool {
-    super::kernel_ready(python, venv, runtime_identity, python_skills)
+    block_on(super::kernel_ready(
+        python,
+        venv,
+        runtime_identity,
+        python_skills,
+        &AbortSignal::new(),
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -94,23 +101,23 @@ fn skill(import_name: &str, path: &str, hash: &str) -> BootstrapPythonSkill {
 /// serializes so one test's invalidation cannot clear another's verdicts.
 static MEMO_STATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Collect every `.runtime-probe-memo.json` under `root` (the override
-/// boundary pin: the override path must create none).
+/// A counting interpreter for the memo tests. A nonempty `verdict` forces a
+/// failing subprocess without changing the interpreter's own fingerprint.
 #[cfg(unix)]
-fn collect_memo_files(root: &Path, found: &mut Vec<std::path::PathBuf>) {
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect_memo_files(&path, found);
-            } else if path
-                .file_name()
-                .is_some_and(|n| n == super::super::disk_memo::DISK_MEMO_FILE)
-            {
-                found.push(path);
-            }
-        }
-    }
+fn fake_probe_python(dir: &Path, package_count: usize, skills: &[Option<&str>]) -> PathBuf {
+    let python = dir.join("python");
+    let report = serde_json::json!({
+        "protocol": crate::kernel::protocol::REPL_PROTOCOL_VERSION,
+        "runtime_error": null,
+        "packages": vec![None::<()>; package_count],
+        "skills": skills,
+    });
+    std::fs::write(
+        &python,
+        format!("#!/bin/sh\ncat >/dev/null\necho x >> {dir:?}/count\nif [ -s {dir:?}/verdict ]; then exit 1; fi\necho '{report}'\n"),
+    ).unwrap();
+    set_mode(&python, 0o755);
+    python
 }
 
 #[test]
@@ -215,21 +222,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     // verdict the control file asks for (empty = success).
     let control = dir.path().join("verdict");
     let counter = dir.path().join("count");
-    let python = dir.path().join("python");
-    std::fs::write(
-        &python,
-        format!(
-            "#!/bin/sh\necho x >> {}\nif [ -s {} ]; then exit 1; fi\nexit 0\n",
-            counter.display(),
-            control.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let python = fake_probe_python(dir.path(), 1, &[]);
 
     write_bootstrap_version(&venv, "sha256:runtime", &[]).unwrap();
     let python_str = python.to_string_lossy().to_string();
@@ -241,32 +234,25 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2, "cold call probes runtime and dill");
+    assert_eq!(probe_count(), 1, "cold call probes runtime and dill");
 
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2, "unchanged venv hits the memo");
+    assert_eq!(probe_count(), 1, "unchanged venv hits the memo");
 
     std::fs::write(rlm.join("core.py"), "y = 2\n").unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
+        2,
         "installed-rlm mutation probes runtime and dill instead of masking"
     );
 
-    std::fs::write(
-        &python,
-        format!(
-            "#!/bin/sh\necho x >> {}\nif [ -s {} ]; then exit 1; fi\nexit 0\n# replaced\n",
-            counter.display(),
-            control.display()
-        ),
-    )
-    .unwrap();
+    let script = std::fs::read_to_string(&python).unwrap();
+    std::fs::write(&python, format!("{script}# replaced\n")).unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "interpreter replacement probes runtime and dill"
     );
 
@@ -274,16 +260,16 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     // class, detected at kernel-START failure time.
     std::fs::write(&control, "broken\n").unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 6, "invisible damage alone does not re-probe");
+    assert_eq!(probe_count(), 3, "invisible damage alone does not re-probe");
 
     invalidate_runtime_probe_cache();
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 7, "a failing probe is never memoized");
+    assert_eq!(probe_count(), 4, "a failing probe is never memoized");
 
     std::fs::remove_file(&control).unwrap();
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 9, "invalidation probes runtime and dill");
+    assert_eq!(probe_count(), 5, "invalidation probes runtime and dill");
 
     // An uninstalled runtime re-probes rather than masks: the installed-rlm
     // witness disappears (the real probe fails; this fake one passes).
@@ -291,7 +277,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        11,
+        6,
         "an uninstalled rlm probes runtime and dill"
     );
 
@@ -299,7 +285,7 @@ fn probe_memo_misses_on_out_of_band_venv_mutation() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        11,
+        6,
         "a deleted interpreter misses on stat without running"
     );
 }
@@ -318,16 +304,7 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
     let counter = dir.path().join("count");
-    let python = dir.path().join("python");
-    std::fs::write(
-        &python,
-        format!("#!/bin/sh\necho x >> {}\nexit 0\n", counter.display()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let python = fake_probe_python(dir.path(), 1, &[]);
     write_bootstrap_version(&venv, "sha256:runtime", &[]).unwrap();
     let python_str = python.to_string_lossy().to_string();
     let probe_count = || {
@@ -340,14 +317,14 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "the cold call probes runtime and dill and publishes the disk memo"
     );
     clear_in_process_probe_memo_for_tests();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "a fresh process hits the disk memo with zero interpreter invocations"
     );
     invalidate_runtime_probe_cache();
@@ -358,7 +335,7 @@ fn disk_memo_hits_across_a_fresh_process_with_zero_probes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
+        2,
         "the next start after invalidation re-probes"
     );
 }
@@ -377,16 +354,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
     let counter = dir.path().join("count");
-    let python = dir.path().join("python");
-    std::fs::write(
-        &python,
-        format!("#!/bin/sh\necho x >> {}\nexit 0\n", counter.display()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let python = fake_probe_python(dir.path(), 1, &[]);
     write_bootstrap_version(&venv, "sha256:runtime", &[]).unwrap();
     let python_str = python.to_string_lossy().to_string();
     let probe_count = || {
@@ -397,14 +365,14 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     clear_in_process_probe_memo_for_tests();
     std::fs::write(rlm.join("core.py"), "y = 2\n").unwrap();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        4,
+        2,
         "process B re-probes after the out-of-band rlm mutation"
     );
 
@@ -415,7 +383,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "process B re-probes after the rlm uninstall"
     );
 
@@ -427,7 +395,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a repair to the already-published content hits the disk memo without re-probing"
     );
 
@@ -438,7 +406,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a version-file rewrite fails the cheap check before any probe"
     );
 
@@ -446,7 +414,7 @@ fn disk_memo_damage_across_processes_misses_and_reprobes() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        6,
+        3,
         "a deleted interpreter misses without running"
     );
 }
@@ -466,20 +434,7 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
     let control = dir.path().join("verdict");
     let counter = dir.path().join("count");
-    let python = dir.path().join("python");
-    std::fs::write(
-        &python,
-        format!(
-            "#!/bin/sh\necho x >> {}\nif [ -s {} ]; then exit 1; fi\nexit 0\n",
-            counter.display(),
-            control.display()
-        ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let python = fake_probe_python(dir.path(), 1, &[]);
     write_bootstrap_version(&venv, "sha256:runtime", &[]).unwrap();
     let python_str = python.to_string_lossy().to_string();
     let probe_count = || {
@@ -490,7 +445,7 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     // Fingerprint-invisible damage: the verdict file stands in for
     // interpreter-internal breakage the witnesses cannot see.
@@ -499,7 +454,7 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "the disk hit masks the invisible damage — the widened window"
     );
 
@@ -511,15 +466,15 @@ fn disk_memo_masked_class_hits_across_processes_until_invalidation() {
     assert!(!kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        3,
-        "the retry re-probes (runtime fails, dill short-circuits) and detects"
+        2,
+        "the retry re-probes and detects the failure"
     );
 
     // Healing republishes through a real probe, never a stale memo.
     std::fs::remove_file(&control).unwrap();
     clear_in_process_probe_memo_for_tests();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 5);
+    assert_eq!(probe_count(), 3);
 }
 
 /// The write-vs-invalidate race: a late atomic write landing after an invalidation resurrects a
@@ -537,16 +492,7 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
     let counter = dir.path().join("count");
-    let python = dir.path().join("python");
-    std::fs::write(
-        &python,
-        format!("#!/bin/sh\necho x >> {}\nexit 0\n", counter.display()),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let python = fake_probe_python(dir.path(), 1, &[]);
     write_bootstrap_version(&venv, "sha256:runtime", &[]).unwrap();
     let python_str = python.to_string_lossy().to_string();
     let probe_count = || {
@@ -557,7 +503,7 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
 
     invalidate_runtime_probe_cache();
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
-    assert_eq!(probe_count(), 2);
+    assert_eq!(probe_count(), 1);
 
     // The failed start invalidates both layers...
     invalidate_runtime_probe_cache();
@@ -576,7 +522,7 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(kernel_ready(&python_str, &venv, "sha256:runtime", &[]));
     assert_eq!(
         probe_count(),
-        2,
+        1,
         "the late write's key-valid entry serves the retry without a probe"
     );
     invalidate_runtime_probe_cache();
@@ -602,53 +548,87 @@ fn lock_env() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override resolves through
-/// the DIRECT probe and never reads or writes any memo file.
+/// Run the public entry point in fresh processes so only the disk layer can
+/// turn the second boot into a hit, without changing the test process's env.
 #[cfg(unix)]
 #[test]
-fn custom_override_never_touches_the_disk_memo() {
-    let _guard = lock_env();
+fn override_probe_is_cached_until_the_skill_venv_or_interpreter_changes() {
+    const SKILL_DIR: &str = "PRIME_AGENT_TEST_OVERRIDE_SKILL_DIR";
+    if let Some(dir) = std::env::var_os(SKILL_DIR) {
+        let package_path = PathBuf::from(dir);
+        let resolved = block_on(super::super::ensure_kernel_python(
+            EnsureKernelPythonOptions {
+                python_skills: vec![KernelPythonSkill {
+                    name: "fixture".into(),
+                    import_name: "fixture".into(),
+                    pyproject_path: package_path.join("pyproject.toml"),
+                    package_path,
+                }],
+                on_progress: None,
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from(std::env::var_os("PRIME_AGENT_KERNEL_PYTHON").unwrap())
+        );
+        return;
+    }
+
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let python = dir.path().join("python");
-    std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let venv = dir.path().join("venv");
+    let bin = venv.join("bin");
+    let cfg = venv.join("pyvenv.cfg");
+    let skill = dir.path().join("fixture");
+    let module = skill.join("src/fixture/__init__.py");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(&cfg, "version = 3.11\n").unwrap();
+    std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+    std::fs::write(&module, "VALUE = 1\n").unwrap();
+    std::fs::write(
+        skill.join("pyproject.toml"),
+        "[project]\nname = 'fixture'\n",
+    )
+    .unwrap();
+    let python = fake_probe_python(&bin, DEFAULT_RLM_EXTRA_PACKAGES.len(), &[None]);
+    let boot = || {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(SKILL_DIR, &skill)
+            .env("PRIME_AGENT_KERNEL_PYTHON", &python)
+            .env("PRIME_AGENT_CODING_AGENT_DIR", dir.path().join("agent"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read_to_string(bin.join("count"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!([boot(), boot()], [1, 1]);
+    // Change mtimes only, with no sleep or dependence on timestamp resolution.
+    for (i, path) in [&module, &cfg, &python].into_iter().enumerate() {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(boot(), i + 2, "changed {}", path.display());
     }
-    let previous_home = std::env::var("HOME").ok();
-    let previous_override = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
-    let previous_venv = std::env::var("PRIME_AGENT_KERNEL_VENV").ok();
-    std::env::set_var("HOME", &home);
-    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
-    std::env::remove_var("PRIME_AGENT_KERNEL_VENV");
-    let resolved = block_on(super::super::ensure_kernel_python(
-        super::super::EnsureKernelPythonOptions::default(),
-    ));
-    match previous_venv {
-        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_VENV", value),
-        None => std::env::remove_var("PRIME_AGENT_KERNEL_VENV"),
-    }
-    match previous_override {
-        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
-        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
-    }
-    match previous_home {
-        Some(value) => std::env::set_var("HOME", value),
-        None => std::env::remove_var("HOME"),
-    }
-    assert!(resolved.is_ok(), "the override resolves: {resolved:?}");
-    assert_eq!(
-        resolved.unwrap(),
-        python,
-        "the override python is returned as-is"
+    fake_probe_python(
+        &bin,
+        DEFAULT_RLM_EXTRA_PACKAGES.len(),
+        &[Some("ImportError")],
     );
-    let mut found: Vec<std::path::PathBuf> = Vec::new();
-    collect_memo_files(dir.path(), &mut found);
-    assert!(
-        found.is_empty(),
-        "the override path created no memo file: {found:?}"
+    assert_eq!(
+        [boot(), boot()],
+        [5, 6],
+        "skill warnings must not be cached"
     );
 }
 
@@ -782,7 +762,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         &identity,
         &[]
     ));
-    assert_eq!(probe_count(), 2, "cold call probes runtime and dill");
+    assert_eq!(probe_count(), 1, "cold call probes runtime and dill");
 
     assert!(kernel_ready(
         &python.to_string_lossy(),
@@ -790,7 +770,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
         &identity,
         &[]
     ));
-    assert_eq!(probe_count(), 2, "unchanged venv hits the memo");
+    assert_eq!(probe_count(), 1, "unchanged venv hits the memo");
 
     std::fs::remove_dir_all(&rlm).unwrap();
     assert!(
@@ -799,8 +779,8 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
     assert_eq!(
         probe_count(),
-        3,
-        "the out-of-band rlm uninstall re-probed the runtime (the dill probe short-circuits)"
+        2,
+        "the out-of-band rlm uninstall re-probed the runtime"
     );
 
     let mut files = Vec::new();
@@ -819,7 +799,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        5,
+        3,
         "the restored runtime re-probed runtime and dill after invalidation"
     );
 
@@ -830,7 +810,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     );
     assert_eq!(
         probe_count(),
-        7,
+        4,
         "the removed dill re-probed runtime and dill"
     );
 
@@ -852,7 +832,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        9,
+        5,
         "the restored dill re-probes runtime and dill after invalidation"
     );
     clear_in_process_probe_memo_for_tests();
@@ -864,7 +844,7 @@ fn live_probe_memo_reprobes_when_installed_rlm_is_removed() {
     ));
     assert_eq!(
         probe_count(),
-        9,
+        5,
         "a fresh process hits the disk memo with ZERO real interpreter invocations"
     );
 }
@@ -1638,16 +1618,9 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
     let rlm = venv.join("lib/python3.11/site-packages/rlm");
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
-    // The fake interpreter passes the runtime and dill probes; only the skill probe
-    // (`-P -s -c <loader> edit <package_path>`) fails.
-    let python = venv.join("bin/python");
-    std::fs::create_dir_all(python.parent().unwrap()).unwrap();
-    std::fs::write(
-        &python,
-        "#!/bin/sh\nif [ \"$5\" = \"edit\" ]; then exit 1; fi\nexit 0\n",
-    )
-    .unwrap();
-    set_mode(&python, 0o755);
+    let bin = venv.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let python = fake_probe_python(&bin, 1, &[Some("ImportError")]);
     let skill_dir = dir.path().join("skills/edit");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
@@ -1680,6 +1653,7 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
         venv.clone(),
         None,
         /*account_home*/ None,
+        &AbortSignal::new(),
     )
     .await;
     set_mode(dir.path(), 0o755);
@@ -1732,6 +1706,7 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
         venv.clone(),
         None,
         /*account_home*/ None,
+        &AbortSignal::new(),
     )
     .await
     .expect_err("an unusable venv in a read-only dir is a setup error");

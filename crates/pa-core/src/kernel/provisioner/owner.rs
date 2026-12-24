@@ -14,11 +14,17 @@ use super::{
 
 pub(super) type EnsureReply = oneshot::Sender<anyhow::Result<ReplKernelManager>>;
 
+pub(super) struct Demand {
+    pub(super) progress: Option<KernelBootstrapProgressHandler>,
+    /// The joined boot's last stage, for the caller to replay to `progress`.
+    pub(super) joined: oneshot::Sender<Option<String>>,
+}
+
 pub(super) enum Command {
     Ensure {
-        progress: Option<KernelBootstrapProgressHandler>,
-        /// The joined boot's last stage, for the caller to replay to `progress`.
-        joined: oneshot::Sender<Option<String>>,
+        /// A speculative prewarm may observe the result (MCP setup) without
+        /// turning it into user demand for a running kernel.
+        demand: Option<Demand>,
         reply: EnsureReply,
     },
     Stop {
@@ -90,6 +96,8 @@ enum Pending {
 struct Boot {
     generation: u64,
     killed: AbortSignal,
+    /// Dropped permanently when the first user request or stop joins.
+    cancel_prewarm: Option<AbortSignal>,
     waiters: Vec<EnsureReply>,
     listeners: Vec<KernelBootstrapProgressHandler>,
     last_message: Option<String>,
@@ -302,6 +310,7 @@ impl OwnerState {
 pub(super) struct BootHandle {
     pub(super) generation: u64,
     killed: AbortSignal,
+    pub(super) cancel_prewarm: AbortSignal,
     progress: Option<KernelBootstrapProgressHandler>,
     commands: mpsc::UnboundedSender<Command>,
     gate: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
@@ -402,11 +411,7 @@ pub(super) async fn run(
 #[allow(clippy::too_many_lines)] // one dispatcher match over the owner's commands
 fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Command) {
     match command {
-        Command::Ensure {
-            progress,
-            joined,
-            reply,
-        } => {
+        Command::Ensure { demand, reply } => {
             let mut s = lock(state);
             let reboot = match &s.slot {
                 Slot::Empty => true,
@@ -425,7 +430,8 @@ fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Com
                 Slot::Booting(_) | Slot::Disposed { .. } => false,
             };
             if reboot {
-                s.slot = Slot::Booting(start_boot(inner, &mut s, progress.clone()));
+                let progress = demand.as_ref().and_then(|request| request.progress.clone());
+                s.slot = Slot::Booting(start_boot(inner, &mut s, progress));
             }
             match &mut s.slot {
                 Slot::Disposed { .. } => {
@@ -436,9 +442,12 @@ fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Com
                 }
                 Slot::Booting(boot) => {
                     boot.waiters.push(reply);
-                    if let Some(progress) = progress {
-                        let _ = joined.send(boot.last_message.clone());
-                        boot.listeners.push(progress);
+                    if let Some(Demand { progress, joined }) = demand {
+                        boot.cancel_prewarm = None;
+                        if let Some(progress) = progress {
+                            let _ = joined.send(boot.last_message.clone());
+                            boot.listeners.push(progress);
+                        }
                     }
                 }
                 Slot::Empty => unreachable!("an empty slot was just armed"),
@@ -452,6 +461,7 @@ fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Com
                 let gate = s.gates.arm(Some(done));
                 spawn_shutdown(inner, manager, snapshot, gate);
             } else if let Some(boot) = s.slot.boot() {
+                boot.cancel_prewarm = None;
                 boot.stops.push((s.gates.arm(Some(done)), snapshot));
             } else {
                 let _ = done.send(());
@@ -489,10 +499,16 @@ fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Com
                 Slot::Booting(boot) => (Pending::Boot(boot), Vec::new()),
                 Slot::Live(manager) => (Pending::Kernel(manager), Vec::new()),
             };
-            let mut boots: Vec<u64> = s.doomed.iter().map(|boot| boot.generation).collect();
-            match &pending {
-                Pending::Boot(boot) => boots.push(boot.generation),
-                Pending::Nothing | Pending::Kernel(_) => {}
+            let armed = match &pending {
+                Pending::Boot(boot) => Some(boot),
+                Pending::Nothing | Pending::Kernel(_) => None,
+            };
+            let mut boots = Vec::new();
+            for boot in s.doomed.iter().chain(armed) {
+                if let Some(cancel) = &boot.cancel_prewarm {
+                    cancel.abort();
+                }
+                boots.push(boot.generation);
             }
             waiters.push(DisposeWaiter { boots, done });
             s.slot = Slot::Disposed {
@@ -682,9 +698,11 @@ fn start_boot(
     let generation = s.next_generation;
     let gate = s.gates.wait_for_armed();
     let killed = AbortSignal::new();
+    let cancel_prewarm = AbortSignal::new();
     let handle = BootHandle {
         generation,
         killed: killed.clone(),
+        cancel_prewarm: cancel_prewarm.clone(),
         progress,
         commands: inner.commands.clone(),
         gate: Arc::new(Mutex::new(gate)),
@@ -705,6 +723,7 @@ fn start_boot(
     Boot {
         generation,
         killed,
+        cancel_prewarm: Some(cancel_prewarm),
         waiters: Vec::new(),
         listeners: Vec::new(),
         last_message: None,
@@ -770,6 +789,7 @@ mod tests {
         Boot {
             generation,
             killed: AbortSignal::new(),
+            cancel_prewarm: Some(AbortSignal::new()),
             waiters: Vec::new(),
             listeners: Vec::new(),
             last_message: None,

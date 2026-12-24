@@ -66,7 +66,7 @@ impl ReplKernelManager {
 impl Inner {
     /// Bridge the Inner-only call sites onto the shared request plumbing:
     /// the manager struct is a thin Arc wrapper, so this is just a view.
-    fn as_manager(self: &Arc<Self>) -> ReplKernelManager {
+    pub(super) fn as_manager(self: &Arc<Self>) -> ReplKernelManager {
         ReplKernelManager {
             inner: Arc::clone(self),
         }

@@ -55,10 +55,10 @@ fn resolve_kernel_boot_concurrency() -> usize {
 /// an env override set before the first kernel starts is honored.
 static BOOT_PERMITS: Mutex<Option<Arc<tokio::sync::Semaphore>>> = Mutex::new(None);
 
-async fn with_kernel_boot_permit<F, Fut>(boot: F) -> Fut::Output
+async fn with_kernel_boot_permit<F, Fut>(cancel: &AbortSignal, boot: F) -> anyhow::Result<()>
 where
     F: FnOnce() -> Fut,
-    Fut: std::future::Future,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
     let permits = {
         let mut guard = BOOT_PERMITS
@@ -72,7 +72,10 @@ where
             })
             .clone()
     };
-    let _permit = permits.acquire().await;
+    let _permit = tokio::select! {
+        () = cancel.cancelled() => return Err(anyhow!("Kernel provisioner disposed before start")),
+        permit = permits.acquire() => permit?,
+    };
     boot().await
 }
 
@@ -554,8 +557,19 @@ impl IpythonKernelProvisioner {
     pub fn prewarm(&self) {
         let provisioner = self.clone();
         tokio::spawn(async move {
-            let _ = provisioner.ensure(None, None).await;
+            let _ = provisioner.prewarm_manager().await;
         });
+    }
+
+    /// Background setup can use the prewarmed manager without making a
+    /// foreground `ensure` request that would keep an unused boot alive.
+    pub(crate) async fn prewarm_manager(&self) -> Option<ReplKernelManager> {
+        let (reply, settled) = oneshot::channel();
+        self.send(owner::Command::Ensure {
+            demand: None,
+            reply,
+        });
+        settled.await.ok()?.ok()
     }
 
     /// The kernel manager, starting it first when necessary. Concurrent callers join one startup.
@@ -578,8 +592,10 @@ impl IpythonKernelProvisioner {
         let (joined, stage) = oneshot::channel();
         let (reply, settled) = oneshot::channel();
         self.send(owner::Command::Ensure {
-            progress: on_progress.clone(),
-            joined,
+            demand: Some(owner::Demand {
+                progress: on_progress.clone(),
+                joined,
+            }),
             reply,
         });
         let wait = async {
@@ -645,9 +661,9 @@ impl IpythonKernelProvisioner {
         let _ = stopped.await;
     }
 
-    /// Dispose the provisioner: waits the in-flight boots (including ones
-    /// `kill()` invalidated), then shuts the kernel down with this dispose's
-    /// snapshot policy. Every later `ensure()` fails.
+    /// Dispose the provisioner: cancel an unused prewarm before readiness,
+    /// wait for all boots (including ones `kill()` invalidated), then shut the
+    /// kernel down with this dispose's snapshot policy. Every later `ensure()` fails.
     pub async fn dispose(&self, options: Option<KernelShutdownOptions>) {
         self.clear_one_shot_skill_triggers();
         let (done, disposed) = oneshot::channel();
@@ -813,9 +829,6 @@ async fn start_kernel_impl(
     let options = &inner.options;
     let cwd = inner.cwd.clone();
     let dispose_signal = inner.dispose_signal.clone();
-    // The boot-permit closure moves its own clone; the bootstrap below runs
-    // on the same shared signal.
-    let permit_dispose_signal = dispose_signal.clone();
     // Wait for this provisioner's own in-flight stop_kernel() — and its
     // final snapshot flush — before reading that snapshot back (TS #2483's
     // `pendingStop` gate). `ready_gate` stays the cross-provisioner /reload arm.
@@ -880,28 +893,24 @@ async fn start_kernel_impl(
     // Only the process spawn + ready handshake contends for OS resources under
     // a fan-out, and it is bounded by start()'s own timeout — so the permit
     // covers only start(). Restore/bootstrap run per-kernel afterwards.
-    let start = manager.start(KernelStartOptions {
-        signal: None,
-        on_bootstrap_progress: boot.progress().cloned(),
+    let spawn = with_kernel_boot_permit(&boot.cancel_prewarm, || async {
+        // Recheck the generation after both gates and the permit queue.
+        if dispose_signal.is_aborted() {
+            return Err(anyhow!("Kernel provisioner disposed before start"));
+        }
+        if !boot.is_live(&dispose_signal) {
+            return Err(anyhow!("Kernel provisioner killed before start"));
+        }
+        manager
+            .start_with_owner_cancel(
+                KernelStartOptions {
+                    signal: None,
+                    on_bootstrap_progress: boot.progress().cloned(),
+                },
+                Some(boot.cancel_prewarm.clone()),
+            )
+            .await
     });
-    let permit_boot = boot.clone();
-    let spawn = async {
-        with_kernel_boot_permit(move || async move {
-            // Disposed, or its generation kill() invalidated, while
-            // queued for the permit — don't spawn a kernel nobody wants.
-            // The permit frees after the stop/ready gates below, so a boot
-            // that waited those gates rechecks liveness here, the last
-            // point before the interpreter spawn.
-            if permit_dispose_signal.is_aborted() {
-                return Err(anyhow!("Kernel provisioner disposed before start"));
-            }
-            if !permit_boot.is_live(&permit_dispose_signal) {
-                return Err(anyhow!("Kernel provisioner killed before start"));
-            }
-            start.await
-        })
-        .await
-    };
     if let Err(error) = spawn.await {
         // Never leak the kernel process if startup fails after spawn — and
         // never surface the failure before the teardown (final snapshot flush
@@ -1137,13 +1146,11 @@ mod tests {
         path
     }
 
-    /// The scripted session both shell-setting tests build: a model and
-    /// `stream_fn` the settings validation never reaches, no kernel prewarm.
-    async fn shell_test_session(
+    fn scripted_config(
         cwd: PathBuf,
         agent_dir: PathBuf,
-    ) -> anyhow::Result<crate::session_engine::engine::SessionEngine> {
-        use crate::session_engine::engine::{create_session, SessionEngineConfig};
+    ) -> crate::session_engine::engine::SessionEngineConfig {
+        use crate::session_engine::engine::SessionEngineConfig;
 
         let model = pa_agent::types::Model {
             id: "shell-test".into(),
@@ -1158,15 +1165,21 @@ mod tests {
             max_tokens_explicit: false,
         };
         let provider = Arc::new(pa_agent::scripted::ScriptedProvider::new(model.clone()));
-        create_session(SessionEngineConfig {
+        SessionEngineConfig {
             cwd,
             agent_dir,
             model: Some(model),
             stream_fn: Some(provider.stream_fn()),
             prewarm_ipython_kernel: Some(false),
             ..Default::default()
-        })
-        .await
+        }
+    }
+
+    async fn shell_test_session(
+        cwd: PathBuf,
+        agent_dir: PathBuf,
+    ) -> anyhow::Result<crate::session_engine::engine::SessionEngine> {
+        crate::session_engine::engine::create_session(scripted_config(cwd, agent_dir)).await
     }
 
     #[tokio::test]
@@ -1524,6 +1537,94 @@ mod tests {
             format!("{error:#}").contains("failed to spawn"),
             "ensure must surface the spawn cause: {error:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispose_reaps_unused_prewarm_before_ready() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        const FIXTURE_DIR: &str = "PA_TEST_PREWARM_DIR";
+        const BLOCKED_PYTHON: &str = r#"#!/usr/bin/env python3
+import json, os, signal, sys
+root = os.path.dirname(__file__)
+stage = "probe" if "-c" in sys.argv else "ready"
+if stage == "probe" and os.path.exists(os.path.join(root, "probe.pid")):
+    # The second session gets through the probe, then stalls before ready.
+    packages, skills = json.load(sys.stdin)
+    print(json.dumps(dict(protocol=3, packages=[None]*len(packages), skills=[None]*len(skills))))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+signal.alarm(5)
+with open(os.path.join(root, stage + ".pid"), "w") as marker:
+    marker.write(str(os.getpid()))
+signal.pause()
+"#;
+
+        // Isolate the real environment override from concurrent tests.
+        let Some(dir) = std::env::var_os(FIXTURE_DIR).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "kernel::provisioner::tests::dispose_reaps_unused_prewarm_before_ready",
+                ])
+                .env(FIXTURE_DIR, dir.path())
+                .env("PRIME_AGENT_KERNEL_PYTHON", dir.path().join("python"))
+                .env("PRIME_AGENT_CODING_AGENT_DIR", dir.path().join("agent"))
+                .env_remove(crate::kernel::orphan_journal::ORPHAN_PROCESS_JOURNAL_ENV)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success() && dir.path().join("ready.pid").exists(),
+                "isolated prewarm test failed: {output:?}"
+            );
+            return;
+        };
+
+        let script = dir.join("python");
+        std::fs::write(&script, BLOCKED_PYTHON).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for stage in ["probe", "ready"] {
+            let cwd = dir.join(stage);
+            std::fs::create_dir(&cwd).unwrap();
+            let mut config = scripted_config(cwd, dir.join("agent"));
+            config.prewarm_ipython_kernel = Some(true);
+            let engine = crate::session_engine::engine::create_session(config)
+                .await
+                .unwrap();
+            let marker = dir.join(format!("{stage}.pid"));
+            let pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(&marker)
+                        .ok()
+                        .and_then(|text| text.parse::<u32>().ok())
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{stage} never started"));
+            assert!(crate::platform::process::pid_exists(pid));
+            tokio::time::timeout(Duration::from_millis(300), engine.dispose_kernel())
+                .await
+                .unwrap_or_else(|_| panic!("dispose waited for stalled {stage}"));
+            // Even a zombie is visible to pid_exists: dispose must join the reap.
+            assert!(
+                !crate::platform::process::pid_exists(pid),
+                "{stage} child remains"
+            );
+            assert!(engine
+                .kernel_provisioner_weak()
+                .upgrade()
+                .unwrap()
+                .manager()
+                .is_none());
+        }
     }
 
     /// A ready kernel that stops reading stdin must not wedge its bootstrap

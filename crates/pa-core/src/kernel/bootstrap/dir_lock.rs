@@ -219,10 +219,13 @@ fn recover_then_sweep(venv: &Path, lock_dir: &Path) {
 /// Every other caller polls `ready` while it waits and returns `None` once the
 /// leader's venv is usable, so waiters never rebuild and never fail a wait
 /// that the leader was about to win.
-pub(crate) async fn acquire_bootstrap_lock(
+pub(crate) async fn acquire_bootstrap_lock<F>(
     venv: &Path,
-    ready: &(dyn Fn() -> bool + Sync),
-) -> anyhow::Result<Option<impl Drop>> {
+    ready: &(impl Fn() -> F + Sync),
+) -> anyhow::Result<Option<impl Drop>>
+where
+    F: std::future::Future<Output = anyhow::Result<bool>>,
+{
     let lock_dir = venv.with_file_name(format!(
         "{}{}",
         venv.file_name().unwrap_or_default().to_string_lossy(),
@@ -240,7 +243,7 @@ pub(crate) async fn acquire_bootstrap_lock(
             DirLockAttempt::Held | DirLockAttempt::Reclaimed => {
                 // The leader may have finished between attempts: a ready venv
                 // ends the wait without a second rebuild.
-                if ready() {
+                if ready().await? {
                     return Ok(None);
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -358,7 +361,9 @@ mod tests {
             .join(format!("kernel-venv.bootstrap.lock.candidate-{dead}-5555"));
         std::fs::write(&lock_candidate, "0").unwrap();
 
-        let guard = acquire_bootstrap_lock(&venv, &|| false).await.unwrap();
+        let guard = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
+            .await
+            .unwrap();
         assert!(guard.is_some(), "the sweep runs under the acquired lock");
         assert!(!partial.exists(), "the leader swept the dead partial tree");
         assert!(
@@ -380,7 +385,9 @@ mod tests {
         )
         .unwrap();
 
-        let guard = acquire_bootstrap_lock(&venv, &|| false).await.unwrap();
+        let guard = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
+            .await
+            .unwrap();
         assert!(guard.is_some());
         assert!(kernel_venv_python(&venv).is_file());
         assert!(venv.join("pyvenv.cfg").is_file());
@@ -401,7 +408,9 @@ mod tests {
         )
         .unwrap();
 
-        let guard = acquire_bootstrap_lock(&venv, &|| false).await.unwrap();
+        let guard = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
+            .await
+            .unwrap();
         assert!(guard.is_some());
         assert!(kernel_venv_python(&venv).is_file());
         assert!(venv.join("pyvenv.cfg").is_file());
@@ -426,7 +435,9 @@ mod tests {
         write_complete_venv(&venv, "new interpreter");
         write_complete_venv(&aside, "old interpreter");
 
-        let guard = acquire_bootstrap_lock(&venv, &|| false).await.unwrap();
+        let guard = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
+            .await
+            .unwrap();
         assert!(guard.is_some());
         assert_eq!(
             std::fs::read_to_string(kernel_venv_python(&venv)).unwrap(),
@@ -446,7 +457,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             BOOTSTRAP_LOCK_WAIT + Duration::from_secs(1),
-            acquire_bootstrap_lock(&venv, &|| false),
+            acquire_bootstrap_lock(&venv, &|| async { Ok(false) }),
         )
         .await
         .expect("lock acquisition must return an error rather than wait forever");
@@ -470,7 +481,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             BOOTSTRAP_LOCK_WAIT + Duration::from_secs(1),
-            acquire_bootstrap_lock(&venv, &|| false),
+            acquire_bootstrap_lock(&venv, &|| async { Ok(false) }),
         )
         .await
         .expect("legacy lock acquisition must also have a deadline");
@@ -483,11 +494,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("kernel-venv");
         let lock = root.path().join("kernel-venv.bootstrap.lock");
-        let owner = acquire_bootstrap_lock(&venv, &|| false)
+        let owner = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
             .await
             .unwrap()
             .unwrap();
-        let mut waiter = Box::pin(acquire_bootstrap_lock(&venv, &|| false));
+        let mut waiter = Box::pin(acquire_bootstrap_lock(&venv, &|| async { Ok(false) }));
         assert!(matches!(
             futures::poll!(&mut waiter),
             std::task::Poll::Pending
@@ -504,11 +515,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let venv = root.path().join("kernel-venv");
         let lock = root.path().join("kernel-venv.bootstrap.lock");
-        let owner = acquire_bootstrap_lock(&venv, &|| false)
+        let owner = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
             .await
             .unwrap()
             .unwrap();
-        let mut waiter = Box::pin(acquire_bootstrap_lock(&venv, &|| false));
+        let mut waiter = Box::pin(acquire_bootstrap_lock(&venv, &|| async { Ok(false) }));
         assert!(matches!(
             futures::poll!(&mut waiter),
             std::task::Poll::Pending

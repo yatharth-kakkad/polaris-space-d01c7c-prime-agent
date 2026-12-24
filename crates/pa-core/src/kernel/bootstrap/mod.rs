@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::anyhow;
 
+use crate::kernel::AbortSignal;
 use dir_lock::acquire_bootstrap_lock;
 pub(crate) use runtime_code::build_rlm_bootstrap_code_with_skills;
 pub use runtime_code::{
@@ -22,12 +23,11 @@ pub use runtime_code::{
     PYTHON_SKILL_IMPORT_ERROR_REPORT_MARKER,
 };
 use venv::{
-    bootstrap_venv, ensure_uv, expand_home, has_prime_agent_runtime, home_kernel_venv_dir,
-    missing_python_skill_import_labels, missing_rlm_extra_import_labels, normalize_python_skills,
-    resolve_writable_kernel_venv_dir, sync_python_skills, BootstrapPythonSkill, UvCommand,
+    bootstrap_venv, ensure_uv, expand_home, home_kernel_venv_dir, kernel_ready,
+    normalize_python_skills, override_memo, probe_python, resolve_writable_kernel_venv_dir,
+    sync_python_skills, BootstrapPythonSkill, UvCommand,
 };
 pub use venv::{invalidate_runtime_probe_cache, kernel_venv_dir, kernel_venv_python};
-use venv::{kernel_base_ready, kernel_ready};
 
 /// One Python skill the kernel should import at bootstrap.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +131,9 @@ fn format_bootstrap_failure(error: &anyhow::Error) -> anyhow::Error {
     anyhow!(message)
 }
 
-/// One in-flight bootstrap per unique options set, joined by concurrent callers.
-type InFlightBootstrap = Option<(
-    String,
-    Arc<tokio::sync::Mutex<Option<anyhow::Result<PathBuf>>>>,
-)>;
+/// Serialize equivalent bootstraps. A cancelled owner must not pass its
+/// failure on to another provisioner waiting for the same interpreter.
+type InFlightBootstrap = Option<(String, Arc<tokio::sync::Mutex<()>>)>;
 
 static IN_FLIGHT: Mutex<InFlightBootstrap> = Mutex::new(None);
 
@@ -145,12 +143,8 @@ static IN_FLIGHT: Mutex<InFlightBootstrap> = Mutex::new(None);
 /// # Errors
 ///
 /// Returns an error when the override Python is invalid or the venv bootstrap fails.
-///
-/// # Panics
-///
-/// The in-flight promise stores its outcome under the same lock, so the `expect` is unreachable.
 pub async fn ensure_kernel_python(options: EnsureKernelPythonOptions) -> anyhow::Result<PathBuf> {
-    ensure_kernel_python_for_project(options, std::env::current_dir().ok()).await
+    ensure_kernel_python_for_project(options, std::env::current_dir().ok(), /*cancel*/ None).await
 }
 
 /// The kernel manager knows its session directory even when the host process
@@ -158,7 +152,9 @@ pub async fn ensure_kernel_python(options: EnsureKernelPythonOptions) -> anyhow:
 pub(crate) async fn ensure_kernel_python_for_project(
     options: EnsureKernelPythonOptions,
     project: Option<PathBuf>,
+    cancel: Option<&AbortSignal>,
 ) -> anyhow::Result<PathBuf> {
+    let cancel = cancel.cloned().unwrap_or_default();
     let python_skills = normalize_python_skills(&options.python_skills);
     let key = [
         project
@@ -179,20 +175,19 @@ pub(crate) async fn ensure_kernel_python_for_project(
         match in_flight.as_ref() {
             Some((existing_key, promise)) if *existing_key == key => promise.clone(),
             _ => {
-                let promise = Arc::new(tokio::sync::Mutex::new(None));
+                let promise = Arc::new(tokio::sync::Mutex::new(()));
                 *in_flight = Some((key, promise.clone()));
                 promise
             }
         }
     };
-    let mut guard = shared.lock().await;
-    if guard.is_none() {
-        *guard =
-            Some(ensure_kernel_python_uncached(&options, &python_skills, project.as_deref()).await);
-    }
-    let outcome = guard.take().expect("outcome was just stored");
-    // Drop the registry entry so a later call re-validates instead of reusing
-    // a cached rejection forever.
+    let _guard = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(anyhow!("Kernel startup cancelled")),
+        guard = shared.lock() => guard,
+    };
+    let outcome =
+        ensure_kernel_python_uncached(&options, &python_skills, project.as_deref(), &cancel).await;
     let mut in_flight = IN_FLIGHT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -206,51 +201,69 @@ async fn ensure_kernel_python_uncached(
     options: &EnsureKernelPythonOptions,
     python_skills: &[BootstrapPythonSkill],
     project: Option<&std::path::Path>,
+    cancel: &AbortSignal,
 ) -> anyhow::Result<PathBuf> {
-    if let Ok(override_python) = std::env::var("PRIME_AGENT_KERNEL_PYTHON") {
-        if !override_python.is_empty() {
-            let python = expand_home(&override_python);
-            let python_str = python.to_string_lossy().to_string();
-            let has_runtime = has_prime_agent_runtime(&python_str).map_err(|error| {
+    if let Some(override_python) = std::env::var("PRIME_AGENT_KERNEL_PYTHON")
+        .ok()
+        .filter(|path| !path.is_empty())
+    {
+        let python = expand_home(&override_python);
+        let skills = &options.python_skills;
+        let memo = override_memo(&python, skills);
+        if memo.as_ref().is_some_and(venv::ProbeMemo::hit) {
+            return Ok(python);
+        }
+        let report = probe_python(&python, &default_rlm_extra_import_names(), skills, cancel)
+            .await
+            .map_err(|error| {
+                let reason = if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                ) {
+                    "readiness probe failed"
+                } else {
+                    "points to a Python that cannot be executed"
+                };
                 anyhow!(
-                    "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: {error}",
+                    "PRIME_AGENT_KERNEL_PYTHON {reason}: {}: {error}",
                     python.display()
                 )
             })?;
-            let mut missing = Vec::new();
-            if !has_runtime {
-                missing.push(
-                    "a current prime-agent-runtime with callable rlm.spawn, rlm.create_session, rlm.host_request, rlm.progress_note, rlm.rename, rlm._set_completion_notices_wired, and explicit harness CRUD methods".to_string(),
-                );
-            }
-            if missing.is_empty() {
-                let missing_extras = missing_rlm_extra_import_labels(&python_str);
-                if !missing_extras.is_empty() {
-                    missing.push(format!(
-                        "default Python packages ({})",
-                        missing_extras.join(", ")
-                    ));
-                }
-            }
-            if missing.is_empty() && !options.python_skills.is_empty() {
-                let missing_skills =
-                    missing_python_skill_import_labels(&python_str, &options.python_skills);
-                if !missing_skills.is_empty() {
-                    options.report(&format!(
-                        "Warning: Python skills unavailable in PRIME_AGENT_KERNEL_PYTHON and will be disabled: {}",
-                        missing_skills.join(", ")
-                    ));
-                }
-            }
-            if missing.is_empty() {
-                return Ok(python);
-            }
+        if !report.runtime_ready() {
             return Err(anyhow!(
-                "PRIME_AGENT_KERNEL_PYTHON points to a Python missing {}: {}",
-                missing.join(" and "),
+                "PRIME_AGENT_KERNEL_PYTHON points to a Python missing a current prime-agent-runtime with callable rlm.spawn, rlm.create_session, rlm.host_request, rlm.progress_note, rlm.rename, rlm._set_completion_notices_wired, and explicit harness CRUD methods: {}",
                 python.display()
             ));
         }
+        let missing: Vec<_> = DEFAULT_RLM_EXTRA_PACKAGES
+            .iter()
+            .zip(&report.packages)
+            .filter(|(_, error)| error.is_some())
+            .map(|((_, _, label), _)| *label)
+            .collect();
+        if !missing.is_empty() {
+            return Err(anyhow!(
+                "PRIME_AGENT_KERNEL_PYTHON points to a Python missing default Python packages ({}): {}",
+                missing.join(", "), python.display()
+            ));
+        }
+        let missing_skills = report.missing_skills(skills);
+        if missing_skills.is_empty() {
+            // Never cache a warning or bless files changed during imports.
+            if let Some(memo) =
+                memo.filter(|before| override_memo(&python, skills).as_ref() == Some(before))
+            {
+                memo.publish();
+            }
+        } else {
+            options.report(&format!(
+                "Warning: Python skills unavailable in PRIME_AGENT_KERNEL_PYTHON and will be disabled: {}",
+                missing_skills.join(", ")
+            ));
+        }
+        return Ok(python);
     }
 
     let venv = resolve_writable_kernel_venv_dir()?;
@@ -261,6 +274,7 @@ async fn ensure_kernel_python_uncached(
         venv,
         project,
         account_home.as_deref(),
+        cancel,
     )
     .await
 }
@@ -329,6 +343,7 @@ async fn ensure_kernel_venv(
     venv: PathBuf,
     project: Option<&Path>,
     account_home: Option<&Path>,
+    cancel: &AbortSignal,
 ) -> anyhow::Result<PathBuf> {
     let python = kernel_venv_python(&venv);
     let python_str = python.to_string_lossy().to_string();
@@ -338,27 +353,35 @@ async fn ensure_kernel_venv(
         venv::require_runtime_source_dir().map_err(|error| format_bootstrap_failure(&error))?;
     let runtime_identity =
         venv::hash_runtime_source(&source_dir).map_err(|error| format_bootstrap_failure(&error))?;
-    if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+    let venv_ready = || kernel_ready(&python_str, &venv, &runtime_identity, python_skills, cancel);
+    if venv_ready().await? {
         return Ok(python);
     }
     refuse_account_venv_under_test(&venv, account_home)?;
 
-    let venv_ready = || kernel_ready(&python_str, &venv, &runtime_identity, python_skills);
     let release_lock = match acquire_bootstrap_lock(&venv, &venv_ready).await {
         // A leader finished while this caller waited: adopt its venv instead
         // of rebuilding it a second time.
         Ok(None) => return Ok(python),
         Ok(Some(release_lock)) => release_lock,
         Err(error) if dir_lock::lock_creation_denied(&error) => {
-            return unwritable_venv(options, &python, &venv, &runtime_identity, &error);
+            return venv::unwritable_venv(
+                options,
+                &python,
+                &venv,
+                &runtime_identity,
+                &error,
+                cancel,
+            )
+            .await;
         }
         Err(error) => return Err(error),
     };
     let result = async {
-        if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+        if venv_ready().await? {
             return Ok(python);
         }
-        if kernel_base_ready(&python_str, &venv, &runtime_identity) {
+        if kernel_ready(&python_str, &venv, &runtime_identity, &[], cancel).await? {
             let uv = ensure_uv(project)?;
             let uv_command = UvCommand {
                 executable: &uv,
@@ -409,38 +432,6 @@ async fn ensure_kernel_venv(
     result.map_err(|error| format_bootstrap_failure(&error))
 }
 
-/// The venv's directory denies writes to this user, so the bootstrap lock cannot be
-/// created: a base-ready venv degrades the way a `PRIME_AGENT_KERNEL_PYTHON` override
-/// does (uncovered skills disabled with a warning, nothing installed), and anything
-/// less is a setup error naming the venv and both env overrides.
-fn unwritable_venv(
-    options: &EnsureKernelPythonOptions,
-    python: &std::path::Path,
-    venv: &std::path::Path,
-    runtime_identity: &str,
-    lock_error: &anyhow::Error,
-) -> anyhow::Result<PathBuf> {
-    let python_str = python.to_string_lossy().to_string();
-    if !kernel_base_ready(&python_str, venv, runtime_identity) {
-        return Err(anyhow!(
-            "cannot set up the Python kernel runtime: the kernel venv at {} is not writable by \
-             this user and does not hold a current runtime. Set PRIME_AGENT_KERNEL_VENV to a \
-             writable directory, or set PRIME_AGENT_KERNEL_PYTHON to a Python with a current \
-             prime-agent-runtime and the default Python packages installed. ({lock_error:#})",
-            venv.display()
-        ));
-    }
-    let missing = missing_python_skill_import_labels(&python_str, &options.python_skills);
-    if !missing.is_empty() {
-        options.report(&format!(
-            "Warning: Python skills unavailable in {} and will be disabled: {}",
-            venv.display(),
-            missing.join(", ")
-        ));
-    }
-    Ok(python.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,7 +476,7 @@ mod tests {
         // A live owner holds the lock; the venv becomes usable while the
         // waiter polls.
         std::fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
-        let acquired = acquire_bootstrap_lock(&venv, &|| true).await;
+        let acquired = acquire_bootstrap_lock(&venv, &|| async { Ok(true) }).await;
         let acquired = acquired.expect("a ready venv ends the wait");
         assert!(
             acquired.is_none(),
@@ -505,7 +496,7 @@ mod tests {
         std::fs::create_dir(&venv).unwrap();
         let sentinel = venv.join("owner-state");
         std::fs::write(&sentinel, "another bootstrap owns this venv").unwrap();
-        let owner = acquire_bootstrap_lock(&venv, &|| false)
+        let owner = acquire_bootstrap_lock(&venv, &|| async { Ok(false) })
             .await
             .unwrap()
             .unwrap();
@@ -520,7 +511,14 @@ mod tests {
 
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(121),
-            ensure_kernel_venv(&options, &[], venv, None, /*account_home*/ None),
+            ensure_kernel_venv(
+                &options,
+                &[],
+                venv,
+                None,
+                /*account_home*/ None,
+                &AbortSignal::new(),
+            ),
         )
         .await
         .expect("lock acquisition must have a bounded wait")
@@ -626,10 +624,16 @@ mod tests {
             ..Default::default()
         };
 
-        let error =
-            ensure_kernel_venv(&options, &[], venv.clone(), None, Some(account_home.path()))
-                .await
-                .expect_err("a test must not bootstrap the account's venv");
+        let error = ensure_kernel_venv(
+            &options,
+            &[],
+            venv.clone(),
+            None,
+            Some(account_home.path()),
+            &AbortSignal::new(),
+        )
+        .await
+        .expect_err("a test must not bootstrap the account's venv");
 
         // The refusal names both ways forward: a scratch venv, or the marker off.
         let message = error.to_string();

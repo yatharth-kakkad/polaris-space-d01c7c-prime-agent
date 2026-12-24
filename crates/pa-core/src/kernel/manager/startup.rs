@@ -2,11 +2,11 @@
 //! capture, and readiness handshake.
 
 use super::{
-    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, Arc, AsyncReadExt, BufReader,
-    ChildHandle, Duration, ExitInfo, HashMap, Inner, KernelShutdownOptions, KernelStartOptions,
-    Lifecycle, MemoSlot, Mutex, Ordering, Signal, Starting, StderrLog, Write,
-    KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES,
-    MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
+    anyhow, live_kernels, lock, oneshot, orphan_journal, parse_event, AbortSignal, Arc,
+    AsyncReadExt, BufReader, ChildHandle, Duration, ExitInfo, HashMap, Inner,
+    KernelShutdownOptions, KernelStartOptions, Lifecycle, MemoSlot, Mutex, Ordering, Signal,
+    Starting, StderrLog, Write, KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_CHARS,
+    MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
 
 impl Inner {
@@ -102,6 +102,7 @@ impl Inner {
     async fn resolve_python(
         self: &Arc<Self>,
         options: &KernelStartOptions,
+        owner_cancel: Option<&AbortSignal>,
     ) -> anyhow::Result<std::path::PathBuf> {
         if let Some(python) = &self.options.python {
             return Ok(python.clone());
@@ -120,6 +121,7 @@ impl Inner {
                 .cwd
                 .clone()
                 .or_else(|| std::env::current_dir().ok()),
+            owner_cancel,
         )
         .await?;
         *lock(&self.resolved_python) = Some(python.clone());
@@ -145,7 +147,7 @@ impl Inner {
             g.lifecycle.transition(Lifecycle::starting(slot.clone()));
             slot
         };
-        self.run_start(options, &slot).await
+        self.run_start(options, &slot, /*owner_cancel*/ None).await
     }
 
     /// Run the startup `slot` belongs to and settle the slot for every joined caller.
@@ -153,8 +155,9 @@ impl Inner {
         self: &Arc<Self>,
         options: &KernelStartOptions,
         slot: &Arc<MemoSlot>,
+        owner_cancel: Option<&AbortSignal>,
     ) -> anyhow::Result<()> {
-        let result = self.spawn_and_handshake(options).await;
+        let result = self.spawn_and_handshake(options, owner_cancel).await;
         slot.finish(result.as_ref().err().map(|e| anyhow!("{e:#}")));
         if result.is_err() {
             if let Some(Starting { start, .. }) = lock(&self.guarded).lifecycle.starting_mut() {
@@ -174,12 +177,13 @@ impl Inner {
     async fn spawn_and_handshake(
         self: &Arc<Self>,
         options: &KernelStartOptions,
+        owner_cancel: Option<&AbortSignal>,
     ) -> anyhow::Result<()> {
         // Tracked from the moment startup begins so cleanup can dispose a
         // kernel that is still booting.
         live_kernels::add(self);
 
-        let python = match self.resolve_python(options).await {
+        let python = match self.resolve_python(options, owner_cancel).await {
             Ok(python) => python,
             Err(error) => {
                 if self.start_stale(self.current_generation()) {
@@ -198,7 +202,9 @@ impl Inner {
         if self.start_stale(generation) {
             return Err(anyhow!("Kernel start superseded"));
         }
-        if lock(&self.guarded).lifecycle.is_shut_down() {
+        if owner_cancel.is_some_and(AbortSignal::is_aborted)
+            || lock(&self.guarded).lifecycle.is_shut_down()
+        {
             return Err(anyhow!("Kernel was disposed during startup"));
         }
 
@@ -244,7 +250,27 @@ impl Inner {
         }
         self.wire_child(child, generation);
 
-        let protocol = match self.wait_for_ready(ready_rx, generation).await {
+        let ready = self.wait_for_ready(ready_rx, generation);
+        let handshake = match owner_cancel {
+            None => ready.await,
+            Some(cancel) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    // No namespace exists before ready. Kill the child and join
+                    // its wait() watcher, without invalidating a successful probe.
+                    if !self.start_stale(generation) {
+                        let exit = lock(&self.child).as_ref().map(|child| child.exit_rx.clone());
+                        self.as_manager().kill();
+                        if let Some(mut exit) = exit {
+                            let _ = exit.wait_for(Option::is_some).await?;
+                        }
+                    }
+                    return Err(anyhow!("Kernel was disposed during startup"));
+                }
+                result = ready => result,
+            },
+        };
+        let protocol = match handshake {
             Ok(protocol) => protocol,
             Err(error) => {
                 if self.start_stale(generation) {

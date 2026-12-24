@@ -30,15 +30,14 @@ pub use layout::{kernel_venv_dir, kernel_venv_python};
 use layout::{remove_retired_venvs, retire_venv, retired_venvs};
 pub use probe::invalidate_runtime_probe_cache;
 #[cfg(test)]
-use probe::{installed_rlm_dir, lock_probe_memo, runtime_probe_key};
+use probe::{installed_rlm_dir, lock_probe_memo};
 // The memo-clear helper and the live-probe package-dir walk exist only behind
 // the unix tests (see their gates in probe.rs and tests.rs).
+use crate::kernel::AbortSignal;
 #[cfg(all(test, unix))]
 use probe::{clear_in_process_probe_memo_for_tests, installed_package_dir};
-pub(crate) use probe::{
-    has_prime_agent_runtime, missing_python_skill_import_labels, missing_rlm_extra_import_labels,
-};
-use probe::{has_prime_agent_runtime_memoized, installed_runtime_identity};
+use probe::{installed_runtime_identity, runtime_probe_key, ProbeReport};
+pub(super) use probe::{override_memo, probe_python, ProbeMemo};
 pub(crate) use runtime_source::bundled_machines_dir;
 use runtime_source::collect_python_files;
 pub(super) use runtime_source::{hash_runtime_source, require_runtime_source_dir};
@@ -492,34 +491,100 @@ pub(crate) async fn sync_python_skills(
     write_bootstrap_version(venv, runtime_identity, &merged)
 }
 
-pub(crate) fn kernel_base_ready(python: &str, venv: &Path, runtime_identity: &str) -> bool {
-    let (version, raw) = read_bootstrap_version_raw(venv);
-    bootstrap_base_version_current(version, runtime_identity)
-        && has_prime_agent_runtime_memoized(
-            python,
-            runtime_identity,
-            &raw,
-            &installed_runtime_identity(Path::new(python), venv),
-            venv,
-        )
+/// Managed venvs validate extra packages and selected skill links through
+/// their version record. Runtime and snapshot support still need real imports.
+async fn managed_probe(
+    python: &Path,
+    skills: &[KernelPythonSkill],
+    cancel: &AbortSignal,
+) -> anyhow::Result<Option<ProbeReport>> {
+    match probe_python(python, &["dill"], skills, cancel).await {
+        Ok(report) => Ok(
+            (report.runtime_ready() && report.packages.iter().all(Option::is_none))
+                .then_some(report),
+        ),
+        // Cancellation or a timeout is not evidence the installation needs rebuilding.
+        Err(error) if cancel.is_aborted() || error.kind() == std::io::ErrorKind::TimedOut => {
+            Err(error.into())
+        }
+        Err(error) => {
+            tracing::debug!(%error, "Managed kernel probe failed; checking whether a rebuild is needed");
+            Ok(None)
+        }
+    }
 }
 
-pub(crate) fn kernel_ready(
+pub(super) async fn kernel_ready(
     python: &str,
     venv: &Path,
     runtime_identity: &str,
     python_skills: &[BootstrapPythonSkill],
-) -> bool {
+    cancel: &AbortSignal,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(!cancel.is_aborted(), "Kernel startup cancelled");
     let (version, raw) = read_bootstrap_version_raw(venv);
-    bootstrap_version_current(version.as_ref(), runtime_identity, python_skills)
-        && editable_skill_links_current(venv, python_skills)
-        && has_prime_agent_runtime_memoized(
+    if !bootstrap_version_current(version.as_ref(), runtime_identity, python_skills)
+        || !editable_skill_links_current(venv, python_skills)
+    {
+        return Ok(false);
+    }
+    let memo = ProbeMemo {
+        key: runtime_probe_key(
             python,
             runtime_identity,
             &raw,
             &installed_runtime_identity(Path::new(python), venv),
-            venv,
-        )
+        ),
+        path: super::disk_memo::disk_memo_path(venv),
+    };
+    if memo.hit() {
+        return Ok(true);
+    }
+    if managed_probe(Path::new(python), &[], cancel)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    memo.publish();
+    Ok(true)
+}
+
+/// The venv's directory denies writes to this user, so the bootstrap lock cannot be
+/// created: a base-ready venv degrades the way a `PRIME_AGENT_KERNEL_PYTHON` override
+/// does (uncovered skills disabled with a warning, nothing installed), and anything
+/// less is a setup error naming the venv and both env overrides.
+pub(super) async fn unwritable_venv(
+    options: &EnsureKernelPythonOptions,
+    python: &Path,
+    venv: &Path,
+    runtime_identity: &str,
+    lock_error: &anyhow::Error,
+    cancel: &AbortSignal,
+) -> anyhow::Result<PathBuf> {
+    let report = if bootstrap_base_version_current(read_bootstrap_version(venv), runtime_identity) {
+        managed_probe(python, &options.python_skills, cancel).await?
+    } else {
+        None
+    };
+    let Some(report) = report else {
+        return Err(anyhow!(
+            "cannot set up the Python kernel runtime: the kernel venv at {} is not writable by \
+             this user and does not hold a current runtime. Set PRIME_AGENT_KERNEL_VENV to a \
+             writable directory, or set PRIME_AGENT_KERNEL_PYTHON to a Python with a current \
+             prime-agent-runtime and the default Python packages installed. ({lock_error:#})",
+            venv.display()
+        ));
+    };
+    let missing = report.missing_skills(&options.python_skills);
+    if !missing.is_empty() {
+        options.report(&format!(
+            "Warning: Python skills unavailable in {} and will be disabled: {}",
+            venv.display(),
+            missing.join(", ")
+        ));
+    }
+    Ok(python.to_path_buf())
 }
 
 #[cfg(test)]

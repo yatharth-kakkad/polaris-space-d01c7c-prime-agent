@@ -775,7 +775,6 @@ pub async fn create_session_for_client(
             .iter()
             .any(|name| name == PYTHON_TOOL_NAME)
     {
-        provisioner.prewarm();
         // The MCP settle rides the same background posture (the
         // parallel-startup rule: nothing user-visible waits on the MCP
         // spawn/settle; the join point is first use): once the kernel is
@@ -786,15 +785,15 @@ pub async fn create_session_for_client(
         // runtime's registry serializes per-server opens on its lock and
         // then reuses the open connection, so the earliest user of a
         // server joins the settle's in-flight open and succeeds.
+        // Do not call ensure() for this background work: that would turn
+        // every speculative prewarm into an uncancellable user request.
         let settle_servers = generic_mcp_servers.clone();
         let settle_provisioner = provisioner.clone();
         tokio::spawn(async move {
-            if settle_provisioner.ensure(None, None).await.is_ok() {
-                if let Some(manager) = settle_provisioner.manager() {
-                    let _ = manager
-                        .mcp_tool_listing(&settle_servers, MCP_SETTLE_PER_SERVER_TIMEOUT_MS)
-                        .await;
-                }
+            if let Some(manager) = settle_provisioner.prewarm_manager().await {
+                let _ = manager
+                    .mcp_tool_listing(&settle_servers, MCP_SETTLE_PER_SERVER_TIMEOUT_MS)
+                    .await;
             }
         });
     }
