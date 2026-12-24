@@ -11,6 +11,10 @@
 //! within one run. Yielding uses the same `terminate` path as `rlm.end_turn()`:
 //! children, background cells, and bash handles keep running and can wake us.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use super::ipython::ExecuteResult;
+
 /// Cells at or under this size are candidates for the polling classifier
 /// and the identical-skeleton streak rule.
 pub const MAX_POLLING_CELL_CHARS: usize = 240;
@@ -72,6 +76,7 @@ type ChildCount =
 pub struct BusyWaitSpinDetector {
     streak: u32,
     probes: u8,
+    probe_key: Option<u64>,
     warned: bool,
     last_skeleton: Option<String>,
     pub(crate) child_count: Option<Box<ChildCount>>,
@@ -86,11 +91,25 @@ impl BusyWaitSpinDetector {
     pub fn reset(&mut self) {
         self.streak = 0;
         self.probes = 0;
+        self.probe_key = None;
         self.warned = false;
         self.last_skeleton = None;
     }
 
     pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
+        self.observe_result(code, has_bg_work, &ExecuteResult::default())
+    }
+
+    pub(super) fn observe_result(
+        &mut self,
+        code: &str,
+        has_bg_work: bool,
+        result: &ExecuteResult,
+    ) -> SpinAction {
+        if !result.inbox_messages.is_empty() || result.detached.is_some() {
+            self.reset();
+            return SpinAction::None;
+        }
         let skeleton = (code.len() <= MAX_POLLING_CELL_CHARS).then(|| normalize_for_spin(code));
         let repeated = skeleton.is_some() && self.last_skeleton == skeleton;
         let cell = if has_bg_work || repeated {
@@ -98,6 +117,25 @@ impl BusyWaitSpinDetector {
         } else {
             Cell::Work
         };
+        if cell == Cell::Probe {
+            // A skeleton discards offsets and targets. Compare the actual probe
+            // and its observable result without retaining transcript contents.
+            let mut key = DefaultHasher::new();
+            (
+                code.trim(),
+                &result.stdout,
+                &result.stderr,
+                &result.result,
+                &result.background_output,
+                &result.transcript_reads,
+            )
+                .hash(&mut key);
+            let key = key.finish();
+            if self.probe_key != Some(key) {
+                self.reset();
+                self.probe_key = Some(key);
+            }
+        }
         if cell != Cell::Work {
             self.streak += 1;
         } else {
@@ -367,6 +405,17 @@ fn is_probe_statement(statement: &str, has_bg_work: bool) -> bool {
         return false;
     }
     if !blanked.contains("bash(") {
+        // Only an omitted or literal-zero collect timeout is known not to wait.
+        if blanked.contains("rlm.collect(")
+            && blanked.split(['(', ',', ')']).any(|arg| {
+                arg.trim_start().starts_with("**")
+                    || arg.split_once('=').is_some_and(|(name, value)| {
+                        name.trim() == "timeout_ms" && value.trim() != "0"
+                    })
+            })
+        {
+            return false;
+        }
         if REPEAT_MARKERS.iter().any(|marker| blanked.contains(marker)) {
             return true;
         }
@@ -691,13 +740,22 @@ mod tests {
             true
         ));
         assert!(is_polling_cell(
-            "print('children:', await rlm.collect(handles, timeout_ms=5), 'done')",
+            "print('children:', await rlm.collect(handles, timeout_ms=0), 'done')",
             true
         ));
         assert!(!is_polling_cell(
             "print('summary:', analyze(await rlm.session.messages()))",
             true
         ));
+    }
+
+    #[test]
+    fn blocking_collects_are_not_status_polls() {
+        for timeout in ["5", "30_000", "budget"] {
+            let code =
+                format!("rows = await rlm.collect(handles, timeout_ms = {timeout}, wait_any=True)");
+            assert!(!is_polling_cell(&code, /*has_bg_work*/ true), "{code}");
+        }
     }
 
     #[test]
@@ -766,15 +824,51 @@ mod tests {
     }
 
     #[test]
-    fn differing_probe_names_still_count_through_the_skeleton() {
-        let codes: Vec<String> = ["6", "7", "8", "9", "10", "11"]
-            .iter()
-            .map(|id| format!("print(len(await rlm.inbox.read()), ... task{id}.done())"))
-            .collect();
-        let refs: Vec<&str> = codes.iter().map(String::as_str).collect();
-        let actions = actions_for(&refs, true);
-        assert_eq!(actions[3], SpinAction::Warn);
-        assert_eq!(actions[5], SpinAction::EndTurn);
+    fn differing_probe_targets_do_not_count_through_the_skeleton() {
+        let mut detector = BusyWaitSpinDetector::new();
+        for id in 0..END_STREAK {
+            let code = format!("print(task{id}.done())");
+            assert_eq!(
+                detector.observe(&code, /*has_bg_work*/ true),
+                SpinAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn advancing_transcript_pages_with_analysis_never_trip_the_window() {
+        let cells = [
+            "a = await rlm.session.messages(start=0,limit=2)",
+            "b = await rlm.session.messages(start=2,limit=2)",
+            "num = len(a) + len(b); print(num)",
+            "c = await rlm.session.messages(start=4,limit=2)",
+            "d = await rlm.session.messages(start=6,limit=2)",
+            "print(sum(map(len, (c,d))))",
+            "e = await rlm.session.messages(start=8,limit=2)",
+        ];
+        assert_eq!(
+            actions_for(&cells, /*has_bg_work*/ true),
+            [SpinAction::None; 7]
+        );
+    }
+
+    #[test]
+    fn same_code_with_advancing_results_is_not_spin() {
+        let mut detector = BusyWaitSpinDetector::new();
+        for first in 0..END_STREAK {
+            let result = ExecuteResult {
+                transcript_reads: vec![serde_json::json!({ "first": first })],
+                ..ExecuteResult::default()
+            };
+            assert_eq!(
+                detector.observe_result(
+                    "rows = await rlm.session.messages(start=cursor)",
+                    /*has_bg_work*/ true,
+                    &result,
+                ),
+                SpinAction::None
+            );
+        }
     }
 
     #[test]
@@ -938,13 +1032,13 @@ mod tests {
 
         // Steered turns in the same run (e.g. <bash-done> notice or user steer)
         // naturally open with a probe cell and must not be force-ended immediately.
-        assert_eq!(
-            detector.observe("msgs = await rlm.inbox.read()", true),
-            SpinAction::None
-        );
-        assert_eq!(detector.streak(), 1);
-        assert_eq!(detector.observe("h.poll()", true), SpinAction::None);
-        assert_eq!(detector.observe("h.tail(50)", true), SpinAction::None);
+        for _ in 0..3 {
+            assert_eq!(
+                detector.observe("msgs = await rlm.inbox.read()", /*has_bg_work*/ true),
+                SpinAction::None
+            );
+        }
+        assert_eq!(detector.streak(), 3);
         assert_eq!(detector.observe("print('idle-c')", true), SpinAction::Warn);
         assert_eq!(detector.observe("print('idle-d')", true), SpinAction::None);
         assert_eq!(
@@ -965,8 +1059,12 @@ mod tests {
             SpinAction::EndTurn
         );
         // Simulate two leftover polling cells executing in the same tool batch after EndTurn.
-        assert_eq!(detector.observe("h.poll()", true), SpinAction::None);
-        assert_eq!(detector.observe("h.tail(50)", true), SpinAction::None);
+        for _ in 0..2 {
+            assert_eq!(
+                detector.observe("h.poll()", /*has_bg_work*/ true),
+                SpinAction::None
+            );
+        }
         assert_eq!(detector.streak(), 2);
 
         let assistant_ev = pa_agent::types::AgentEvent::MessageStart {

@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use crate::utils_inner::stream_failure::{ProviderError, ProviderHttpError};
+use crate::utils_inner::stream_failure::{ProviderError, ProviderErrorObject, ProviderHttpError};
 
 /// Build the user-facing message for a non-OK provider response, mirroring the `openai` SDK's
 /// `APIError` text (which `streamOpenAICompletions` copies into the assistant message's error
@@ -79,11 +79,31 @@ pub fn openai_stream_error(
     error: &Value,
     headers: std::collections::HashMap<String, String>,
 ) -> ProviderError {
-    let status = error
-        .get("code")
-        .and_then(Value::as_u64)
-        .and_then(|code| u16::try_from(code).ok());
-    openai_http_error(status, &json!({ "error": error }).to_string(), headers)
+    // This is an SSE frame, not an HTTP error body. Do not append or retain opaque gateway fields.
+    let parsed = ProviderErrorObject::parse(error);
+    let status = parsed.status.or_else(|| {
+        error
+            .get("code")
+            .and_then(Value::as_u64)
+            .and_then(|code| u16::try_from(code).ok())
+    });
+    let mut safe_error = serde_json::Map::new();
+    if let Some(code) = parsed
+        .code
+        .map(Value::String)
+        .or_else(|| status.map(Value::from))
+    {
+        safe_error.insert("code".to_string(), code);
+    }
+    if let Some(kind) = parsed.error_type {
+        safe_error.insert("type".to_string(), Value::String(kind));
+    }
+    if let Some(message) = parsed.message {
+        safe_error.insert("message".to_string(), Value::String(message));
+    } else if safe_error.is_empty() {
+        safe_error.insert("message".to_string(), json!("Provider stream failed"));
+    }
+    openai_http_error(status, &json!({ "error": safe_error }).to_string(), headers)
 }
 
 /// The `OpenRouter` extra-information field the TS provider appends to the error message:
