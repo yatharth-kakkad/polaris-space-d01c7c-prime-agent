@@ -199,6 +199,11 @@ struct ChildRecord {
     /// The terminal notice was claimed: exactly one of the settle watcher,
     /// the delete path, or a late natural settle delivers it.
     notice_delivered: bool,
+    /// Number of active blocking `rlm.collect(..., timeout_ms > 0)` calls
+    /// currently waiting directly on this child's settlement. While > 0, the
+    /// settle watcher withholds `[child-exited: no-reply ...]` so it cannot
+    /// interrupt and auto-background the waiting collect cell.
+    active_collectors: Arc<std::sync::atomic::AtomicUsize>,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent conversation.
     factory: bool,
@@ -1236,6 +1241,7 @@ impl SupervisorChildSessions {
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
+                active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 factory: false,
                 factory_task_busy: None,
                 refine_child: false,

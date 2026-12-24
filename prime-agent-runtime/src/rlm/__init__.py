@@ -34,6 +34,8 @@ from .factory import (
 )
 from .board import board
 from .plan import plan
+from .query import map_queries, query
+from .sandbox import sandbox
 from .verify import verify
 from .skills import skills
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
@@ -49,6 +51,8 @@ class RLMSpawnHandle:
     name: str
     session_dir: Path
     model: str
+    sandbox_id: str | None = None
+    sandbox_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +312,7 @@ async def spawn(
     subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
+    isolate: bool = False,
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
@@ -320,18 +325,50 @@ async def spawn(
     (high -> medium -> low -> off).
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
+    ``isolate=True`` creates an ephemeral zero-pollution Git worktree (or copy-on-write
+    sandbox for non-Git folders) so parallel workers edit files without colliding; inspect
+    or merge changes with ``rlm.sandbox.diff(handle)`` / ``rlm.sandbox.apply(handle)``.
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
     _validate_spawn_model(model, kind)
-    return await _spawn(
-        prompt,
-        name=name,
-        thinking=thinking,
-        subagent_effort=subagent_effort,
-        cwd=cwd,
-        kind=kind,
-    )
+    if not isinstance(isolate, bool):
+        raise TypeError("isolate must be a bool")
+    sb = None
+    effective_cwd = cwd
+    if isolate:
+        from . import sandbox as _sandbox_mod
+
+        sb = _sandbox_mod.create(cwd, label=name)
+        effective_cwd = sb.sandbox_dir
+    try:
+        handle = await _spawn(
+            prompt,
+            name=name,
+            thinking=thinking,
+            subagent_effort=subagent_effort,
+            cwd=effective_cwd,
+            kind=kind,
+        )
+    except BaseException:
+        if sb is not None:
+            from . import sandbox as _sandbox_mod
+
+            _sandbox_mod.cleanup(sb)
+        raise
+    if sb is not None:
+        from . import sandbox as _sandbox_mod
+
+        _sandbox_mod.attach_child(handle.rlm_child_id, sb.sandbox_id)
+        return RLMSpawnHandle(
+            rlm_child_id=handle.rlm_child_id,
+            name=handle.name,
+            session_dir=handle.session_dir,
+            model=handle.model,
+            sandbox_id=sb.sandbox_id,
+            sandbox_dir=sb.sandbox_dir,
+        )
+    return handle
 
 
 async def _spawn(
@@ -385,6 +422,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "subagent_effort",
         "cwd",
         "kind",
+        "isolate",
     }
 )
 
@@ -397,6 +435,9 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
+    iso = spec.get("isolate")
+    if iso is not None and not isinstance(iso, bool):
+        raise TypeError(f"specs[{index}] isolate must be a bool")
     _validate_spawn_model(spec.get("model"), spec.get("kind"))
 
 
@@ -911,7 +952,13 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
             f"target must be RLMSpawnHandle, RLMSubagent, or str, got {type(target).__name__}"
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
-    return _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
+    result = _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
+    from . import sandbox as _sandbox_mod
+
+    _sandbox_mod.cleanup_child(result.rlm_child_id)
+    if isinstance(target, RLMSpawnHandle) and target.sandbox_id:
+        _sandbox_mod.cleanup(target.sandbox_id)
+    return result
 
 
 async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:
@@ -1266,8 +1313,17 @@ class _RLMNamespace:
         thinking: str | None = None,
         cwd: str | None = None,
         kind: str | None = None,
+        isolate: bool = False,
     ) -> RLMSpawnHandle:
-        return await spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+        return await spawn(
+            prompt,
+            name=name,
+            model=model,
+            thinking=thinking,
+            cwd=cwd,
+            kind=kind,
+            isolate=isolate,
+        )
 
     async def create_session(
         self,
@@ -1358,6 +1414,9 @@ class _RLMNamespace:
     inbox = _RLMInboxNamespace()
     board = board
     plan = plan
+    query = staticmethod(query)
+    map = staticmethod(map_queries)
+    sandbox = sandbox
     verify = verify
     bash_watchdog = bash_watchdog
     skills = skills
@@ -1419,8 +1478,11 @@ __all__ = [
     "inbox_count",
     "inbox_read",
     "list_subagents",
+    "map_queries",
     "persistent_shells",
     "plan",
+    "query",
+    "sandbox",
     "verify",
     "progress_note",
     "rename",

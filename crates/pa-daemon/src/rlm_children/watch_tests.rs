@@ -1991,6 +1991,7 @@ async fn a_decision_child_keeps_its_display_running_through_the_watcher_settle()
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4181,6 +4182,7 @@ fn an_already_settled_child_never_re_scores_as_an_unreachable_error() {
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4254,6 +4256,7 @@ async fn the_unreachable_give_up_skips_the_exit_capture_when_a_capture_stands() 
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4336,6 +4339,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4369,6 +4373,7 @@ async fn semantic_edge_child_roots_include_live_and_deleted_children() {
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4463,6 +4468,7 @@ async fn publish_child_outcome_retries_after_failure_and_serializes_concurrent_u
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4726,6 +4732,7 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
@@ -4785,4 +4792,55 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     assert_eq!(received[1]["command"]["outcome"]["taskState"], "completed");
     assert_eq!(received[1]["command"]["outcome"]["answerPreview"], "done");
     assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
+}
+
+/// Regression test for the `.16` late-wake answer-overwrite bug:
+/// when a parent is actively blocked in `rlm.collect([child], timeout_ms > 0)`,
+/// the child's settlement must NOT emit a `[child-exited: no-reply ...]` follow-up
+/// notice that would interrupt/auto-background the waiting collect cell or wake an
+/// already-finished parent turn.
+#[tokio::test]
+async fn active_collect_suppresses_spurious_child_exited_follow_up() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
+        follow_up_tx,
+        /*idle_delay_ms*/ 120,
+        FakeKill::Success,
+        FakeChild::Healthy,
+        Arc::new(FakeChildSubagents::default()),
+    )
+    .await;
+
+    let handle = sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "verify artifact".to_string(),
+            name: Some("verify-check-1".to_string()),
+            model: None,
+            thinking: None,
+            subagent_effort: None,
+            cwd: None,
+            kind: RlmSpawnKind::Subagent,
+            spawned_by_request_id: None,
+            factory: None,
+        })
+        .await
+        .expect("spawn child");
+
+    // Blocking collect waits directly for the child's settlement.
+    let results = sessions
+        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
+        .await
+        .expect("collect child");
+    assert_eq!(results.len(), 1);
+    assert!(
+        results[0].settled,
+        "child must settle cleanly inside collect"
+    );
+
+    // Give any background watcher a brief window to race; zero follow-up notices must arrive.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        follow_up_rx.try_recv().is_err(),
+        "spurious [child-exited] follow-up must be suppressed when collected inline"
+    );
 }

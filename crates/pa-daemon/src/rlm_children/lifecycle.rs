@@ -836,7 +836,22 @@ impl SupervisorChildSessionsInner {
             let mut record = record.lock().await;
             // A refinement child's end reaches its parent engine even when
             // it messaged the parent: its final message is the proposal.
-            if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
+            let already_collected = !record.refine_child
+                && (record
+                    .run
+                    .collected_settled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || record
+                        .active_collectors
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        > 0);
+            if record.notice_delivered
+                || (record.replied_since_task && !record.refine_child)
+                || already_collected
+            {
+                if already_collected {
+                    record.notice_delivered = true;
+                }
                 return;
             }
             record.notice_delivered = true;

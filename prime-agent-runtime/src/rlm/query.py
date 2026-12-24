@@ -1,0 +1,115 @@
+"""Stateless, tool-free requests to the current session model."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from string import Formatter
+from typing import Any
+
+__all__ = ["query", "map_queries"]
+
+
+def _request(
+    prompt: str,
+    *,
+    data: Any,
+    schema: dict[str, Any] | None,
+    system: str | None,
+    max_tokens: int | None,
+) -> dict[str, Any]:
+    if not isinstance(prompt, str):
+        raise TypeError("prompt must be a str")
+    if not prompt.strip():
+        raise ValueError("prompt must not be empty")
+    if schema is not None and not isinstance(schema, dict):
+        raise TypeError("schema must be a dict or None")
+    if system is not None and not isinstance(system, str):
+        raise TypeError("system must be a str or None")
+    if max_tokens is not None:
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+            raise TypeError("max_tokens must be an int or None")
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+    fields = {"prompt": prompt, "data": data, "schema": schema, "system": system, "maxTokens": max_tokens}
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def _answer(reply: dict[str, Any], *, typed: bool, return_meta: bool) -> Any:
+    if return_meta or reply.get("ok") is False:
+        return reply
+    return reply["value" if typed else "text"]
+
+
+async def query(
+    prompt: str,
+    *,
+    data: Any = None,
+    schema: dict[str, Any] | None = None,
+    system: str | None = None,
+    max_tokens: int | None = None,
+    return_meta: bool = False,
+) -> Any:
+    """Ask the active model once, without the session history or tools.
+
+    ``data`` is a separate JSON input. Supply a JSON schema or a field spec
+    such as ``{"count": "integer"}`` for a validated value instead of text.
+    ``return_meta`` keeps the full ``{text, value, model, usage}`` reply.
+    """
+    from . import host_request
+
+    request = _request(prompt, data=data, schema=schema, system=system, max_tokens=max_tokens)
+    reply = await host_request("rlm.query", request)
+    return _answer(reply, typed=schema is not None, return_meta=return_meta)
+
+
+async def map_queries(
+    items: Sequence[Any],
+    prompt: str | Callable[[Any], str],
+    *,
+    schema: dict[str, Any] | None = None,
+    system: str | None = None,
+    max_concurrency: int = 8,
+    max_tokens: int | None = None,
+    return_meta: bool = False,
+) -> list[Any]:
+    """Batch up to 64 independent queries; results stay in input order.
+
+    A plain prompt sends each item as ``data``. Alternatively use an
+    ``{item}``, ``{0}`` or ``{}`` template, or a callable returning a prompt.
+    Failed slots keep their ``{"ok": False, "error": ...}`` dictionaries.
+    ``return_meta`` keeps each successful reply's model and usage as well.
+    """
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):
+        raise TypeError("items must be a sequence of inputs")
+    if not items:
+        return []
+    if len(items) > 64:
+        raise ValueError("rlm.map accepts at most 64 items")
+    if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool):
+        raise TypeError("max_concurrency must be an int")
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be positive")
+    if not isinstance(prompt, str) and not callable(prompt):
+        raise TypeError("prompt must be a str or callable")
+
+    template = isinstance(prompt, str) and any(
+        field in ("", "0", "item") or (field and field.startswith(("0[", "item[")))
+        for _, field, _, _ in Formatter().parse(prompt)
+    )
+    requests = []
+    for item in items:
+        if callable(prompt):
+            text, data = prompt(item), None
+        elif template:
+            text, data = prompt.format(item, item=item), None
+        else:
+            text, data = prompt, item
+        requests.append(_request(text, data=data, schema=schema, system=system, max_tokens=max_tokens))
+
+    from . import host_request
+
+    reply = await host_request("rlm.map", {"requests": requests, "maxConcurrency": max_concurrency})
+    results = reply["results"]
+    if not isinstance(results, list) or len(results) != len(requests):
+        raise RuntimeError("rlm.map returned the wrong number of results")
+    return [_answer(result, typed=schema is not None, return_meta=return_meta) for result in results]

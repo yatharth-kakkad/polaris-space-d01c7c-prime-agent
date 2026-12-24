@@ -4,7 +4,7 @@ Backed by the Prime Agent host's `verify_*` host requests, which persist
 tamper-evident obligation ledgers (`session_verification_state`) durably across
 compaction and broadcast `verification_changed` daemon events.
 
-Two composable primitives:
+Three composable primitives:
 1. Immutable acceptance contracts (`expect`, `run`, `record`, `waive`, `status`):
    lock requirements and probes before editing, catch silent test weakening,
    separate real-runtime checks from mocks, and invalidate passing checks when
@@ -14,6 +14,8 @@ Two composable primitives:
    or candidate artifact(s), without the author's reasoning, to find concrete
    counterexamples or spec ambiguities. Challenges are bounded per
    obligation/session so agents never get stuck in ping-pong loops.
+3. Competing implementations (`branch`) checked directly by the runtime,
+   returning child-only patches and execution receipts rather than prose.
 """
 
 from __future__ import annotations
@@ -481,12 +483,29 @@ def _format_artifacts_block(artifacts: _ChallengeArtifacts) -> str:
     raise TypeError("artifacts must be None, a string or path, a sequence, or a mapping.")
 
 
+def _challenge_mode(mode: str, artifacts: _ChallengeArtifacts, verify_cmd: str | None) -> str:
+    if mode not in ("auto", "contract", "artifact"):
+        raise ValueError("mode must be 'auto', 'contract', or 'artifact'.")
+    if verify_cmd is not None:
+        if not isinstance(verify_cmd, str) or not verify_cmd.strip():
+            raise ValueError("verify_cmd must be a non-empty executable command.")
+        if mode == "contract":
+            raise ValueError("verify_cmd requires an artifact challenge.")
+        mode = "artifact"
+    if mode == "artifact" and not _has_artifact_target(artifacts):
+        raise ValueError("artifact mode requires a non-empty artifact or path.")
+    if mode == "auto":
+        return "artifact" if _looks_like_artifact(artifacts) and _has_artifact_target(artifacts) else "contract"
+    return mode
+
+
 def build_clean_room_prompt(
     spec: str,
     artifacts: _ChallengeArtifacts = None,
     *,
     focus: str | None = None,
     mode: str = "auto",
+    verify_cmd: str | None = None,
 ) -> str:
     """Build an early contract or late artifact review without the author's reasoning.
 
@@ -494,15 +513,7 @@ def build_clean_room_prompt(
     Artifact mode needs a non-empty target. Supply the raw spec and a concise
     contract or artifact, not chain-of-thought.
     """
-    if mode not in ("auto", "contract", "artifact"):
-        raise ValueError("mode must be 'auto', 'contract', or 'artifact'.")
-    selected_mode = mode
-    if mode == "auto":
-        selected_mode = "artifact" if _looks_like_artifact(artifacts) else "contract"
-    if selected_mode == "artifact" and not _has_artifact_target(artifacts):
-        if mode == "artifact":
-            raise ValueError("artifact mode requires a non-empty artifact or path.")
-        selected_mode = "contract"
+    selected_mode = _challenge_mode(mode, artifacts, verify_cmd)
     sections = [
         "You are a blind, independent clean-room verifier.",
         "Start ONLY with the specification, supplied material, and focus below. "
@@ -525,8 +536,8 @@ def build_clean_room_prompt(
                 "and missing degenerate, boundary, or adversarial input shapes.",
                 "Give concrete falsifying test cases and spec-derived expected results "
                 "to lock into rlm.verify.expect before implementation. "
-                "Report missing planned tests as counterexamples with observed 'not run'; "
-                "do not claim the implementation failed.",
+                "Do not report missing planned tests as counterexamples with observed 'not run'; "
+                "list these proposals under unverified_claims instead.",
             ]
         )
     else:
@@ -542,8 +553,14 @@ def build_clean_room_prompt(
                 "and state invariants for missed paths.",
                 "Check existing tests for circular or weak assertions; "
                 "derive an independent oracle from the specification, not from the implementation.",
+                "You MUST execute checks against the actual candidate. Record exact commands in "
+                "checks_run and concrete input, expected and observed values from each failing run. "
+                'Never use "observed": "not run" as a counterexample. If execution is blocked, report '
+                "'unverified' and explain the blocker in unverified_claims.",
             ]
         )
+        if verify_cmd is not None:
+            sections.extend(["Caller-supplied acceptance check (exit 0 means pass):", verify_cmd])
     if focus and focus.strip():
         sections.extend(["", "## Narrow Focus", focus.strip()])
     sections.extend(
@@ -555,57 +572,58 @@ def build_clean_room_prompt(
             "do not invent requirements or give vague style commentary.",
             "3. If interpretations diverge because a convention is unspecified, "
             "report verdict 'ambiguous' and the exact gap rather than guessing.",
-            "4. Choose verdict 'falsified', 'ambiguous', or 'held' and output ONLY one "
+            "4. Choose verdict 'falsified', 'ambiguous', 'unverified', or 'held' and output ONLY one "
             "JSON object; finish immediately, without debate:",
             '   `{"verdict": "...", "counterexamples": [{"input": "...", '
             '"expected": "...", "observed": "..."}], "ambiguities": ["..."], '
-            '"checks_run": ["..."]}`',
+            '"checks_run": ["..."], "unverified_claims": []}`',
         ]
     )
     return "\n".join(sections)
 
 
+def _unexecuted(value: Any) -> bool:
+    # Zero and False are concrete observations, not missing data.
+    if not isinstance(value, str):
+        return value is None or value == [] or value == {}
+    return not value.strip() or re.match(
+        r"(?:not[ _-]+(?:run|executed|tested)|untested|n/a|none)(?:\W|$)",
+        value.strip(), re.IGNORECASE,
+    ) is not None
+
+
 def parse_challenge_verdict(text: str | None) -> dict[str, Any]:
-    """Parse the structured JSON verdict from a clean-room challenger reply."""
+    """Separate concrete observations from unexecuted suggestions in a child reply."""
     raw = (text or "").strip()
-    if not raw:
-        return {
-            "verdict": "unknown",
-            "counterexamples": [],
-            "ambiguities": [],
-            "checks_run": [],
-            "raw_reply": "",
-        }
-    candidates: list[str] = []
-    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw, flags=re.DOTALL):
-        candidates.append(match.group(1))
-    brace_start = raw.find("{")
-    brace_end = raw.rfind("}")
-    if brace_start != -1 and brace_end > brace_start:
-        candidates.append(raw[brace_start : brace_end + 1])
+    result: dict[str, Any] = {
+        "verdict": "unknown", "counterexamples": [], "unverified_claims": [],
+        "ambiguities": [], "checks_run": [], "raw_reply": raw,
+    }
+    candidates = [m.group(1) for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)]
+    start, end = raw.find("{"), raw.rfind("}")
+    if 0 <= start < end:
+        candidates.append(raw[start:end + 1])
     for snippet in candidates:
         try:
             parsed = json.loads(snippet)
         except json.JSONDecodeError:
             continue
-        if isinstance(parsed, dict) and "verdict" in parsed:
-            verdict = str(parsed.get("verdict", "unknown")).strip().lower()
-            if verdict not in {"falsified", "ambiguous", "held"}:
-                verdict = "unknown"
-            return {
-                "verdict": verdict,
-                "counterexamples": list(parsed.get("counterexamples") or []),
-                "ambiguities": list(parsed.get("ambiguities") or []),
-                "checks_run": list(parsed.get("checks_run") or []),
-                "raw_reply": raw,
-            }
-    return {
-        "verdict": "unknown",
-        "counterexamples": [],
-        "ambiguities": [],
-        "checks_run": [],
-        "raw_reply": raw,
-    }
+        if not isinstance(parsed, dict) or "verdict" not in parsed:
+            continue
+        verdict = str(parsed["verdict"]).strip().lower()
+        if verdict in {"falsified", "ambiguous", "held", "unverified"}:
+            result["verdict"] = verdict
+        for key in ("ambiguities", "checks_run", "unverified_claims"):
+            if isinstance(parsed.get(key), list):
+                result[key] = parsed[key]
+        examples = parsed.get("counterexamples") or []
+        for item in examples if isinstance(examples, list) else [examples]:
+            observed = item.get("observed") if isinstance(item, dict) else None
+            result["unverified_claims" if _unexecuted(observed) else "counterexamples"].append(item)
+        if result["verdict"] == "falsified" and not result["counterexamples"]:
+            result["verdict"] = "unverified"
+        break
+    return result
 
 
 async def challenge(
@@ -615,6 +633,7 @@ async def challenge(
     focus: str | None = None,
     obligation: str | None = None,
     mode: str = "auto",
+    verify_cmd: str | None = None,
     name: str | None = None,
     thinking: str | None = None,
     cwd: str | None = None,
@@ -629,6 +648,10 @@ async def challenge(
     infers from the supplied material; set the mode explicitly if it is ambiguous.
     Pass only the raw spec and concise plan or artifacts, not chain-of-thought.
 
+    Supply an acceptance ``verify_cmd`` to check an artifact in ``cwd`` after
+    settlement. A passing check cannot support a falsification. No command
+    quoted by a child is implicitly executed.
+
     Strictly bounded per obligation and per session on the host to prevent runaway
     agent-to-agent loops. Parent always adjudicates any returned counterexample locally.
     """
@@ -637,7 +660,12 @@ async def challenge(
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("spec must be a non-empty string.")
 
-    prompt = build_clean_room_prompt(spec, artifacts, focus=focus, mode=mode)
+    if verify_cmd is not None and not wait:
+        raise ValueError("verify_cmd requires wait=True for runtime adjudication.")
+    selected_mode = _challenge_mode(mode, artifacts, verify_cmd)
+    prompt = build_clean_room_prompt(
+        spec, artifacts, focus=focus, mode=selected_mode, verify_cmd=verify_cmd,
+    )
     begin_payload: dict[str, Any] = {"overrideLimit": bool(override_limit)}
     if obligation is not None and obligation.strip():
         begin_payload["obligationId"] = obligation.strip()
@@ -682,6 +710,28 @@ async def challenge(
     parsed["status"] = getattr(row, "status", "unknown") if row is not None else "unknown"
     parsed["settled"] = bool(getattr(row, "settled", False)) if row is not None else False
     parsed["challenge_runs"] = run_num
+    if selected_mode == "artifact":
+        # Only run the caller's command. A child reply is untrusted text, not shell input.
+        if verify_cmd is not None:
+            code = None
+            if parsed["settled"]:
+                from .sandbox import _run_check
+
+                receipt = await _run_check(cwd or os.getcwd(), verify_cmd)
+                parsed["verification"] = receipt
+                code = receipt["exit_code"]
+            # Passing, killed, timed-out and unavailable checks are not failing repros.
+            if code is None or code <= 0 or code in (124, 126, 127):
+                parsed["unverified_claims"].extend(parsed["counterexamples"])
+                parsed["counterexamples"] = []
+                if parsed["verdict"] == "falsified":
+                    parsed["verdict"] = "unverified"
+            if code != 0 and parsed["verdict"] == "held":
+                parsed["verdict"] = "unverified"
+        if parsed["verdict"] in {"held", "ambiguous"} and not any(
+            not _unexecuted(check) for check in parsed["checks_run"]
+        ):
+            parsed["verdict"] = "unverified"
     return parsed
 
 

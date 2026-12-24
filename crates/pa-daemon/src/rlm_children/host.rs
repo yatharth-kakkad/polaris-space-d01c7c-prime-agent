@@ -305,6 +305,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     live_observation: None,
                     direct_observation: Arc::new(Mutex::new(())),
                     notice_delivered: false,
+                    active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                     factory: request.factory.is_some(),
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
@@ -823,11 +824,22 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let mut reported = Vec::new();
+            struct CollectTargetGuards(Vec<Arc<std::sync::atomic::AtomicUsize>>);
+            impl Drop for CollectTargetGuards {
+                fn drop(&mut self) {
+                    for counter in &self.0 {
+                        counter.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            let mut active_collector_counters = Vec::new();
             if timeout_ms > 0 {
                 // Resolve every selector before this point, then release the
                 // selected live prompts as one batch before waiting on a child.
                 for record in &records {
                     let mut record = record.lock().await;
+                    record.active_collectors.fetch_add(1, Ordering::SeqCst);
+                    active_collector_counters.push(Arc::clone(&record.active_collectors));
                     // Freeze the reported generations for this waiter. A concurrent
                     // collect cannot consume a settlement that arrives while we wait.
                     if wait_any {
@@ -842,6 +854,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                 }
             }
+            let _collect_target_guards = CollectTargetGuards(active_collector_counters);
             if wait_any && timeout_ms > 0 {
                 // Nothing selected can ever settle: the selected set is
                 // fixed at entry (a later spawn cannot join it), so an
@@ -922,13 +935,16 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let board_counts = this.board_contributions().await;
             let mut results = Vec::with_capacity(records.len() + deleted_results.len());
             for record in &records {
-                let record = record.lock().await;
+                let mut record = record.lock().await;
                 let posts = board_counts
                     .as_ref()
                     .zip(record.session_id.as_deref())
                     .map(|(counts, id)| counts.get(id).copied().unwrap_or(0));
                 let result = SupervisorChildSessions::collect_result(&record, posts);
                 if result.settled {
+                    if !record.refine_child {
+                        record.notice_delivered = true;
+                    }
                     collected.push(Arc::clone(&record.run.collected_settled));
                 }
                 results.push(result);

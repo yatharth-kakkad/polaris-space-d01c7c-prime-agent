@@ -123,6 +123,7 @@ async fn superseded_child_rebinds_active_session_id_and_suppresses_spurious_no_r
         live_observation: None,
         direct_observation: Arc::new(Mutex::new(())),
         notice_delivered: false,
+        active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         factory: false,
         factory_task_busy: None,
         refine_child: false,
