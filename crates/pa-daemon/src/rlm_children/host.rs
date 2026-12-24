@@ -530,10 +530,17 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 &model,
             );
             let thinking = clamped_thinking.as_deref();
+            // Enforce the same 1–3 word, max-36-char title contract used for
+            // untitled chat auto-titles and handoff sessions; omit if blank so
+            // auto-title names the chat cleanly.
+            let normalized_name = request
+                .name
+                .as_deref()
+                .and_then(pa_core::session_engine::auto_title::sanitize_auto_title);
             let created = this
                 .launch_child(
                     "root",
-                    request.name.as_deref(),
+                    normalized_name.as_deref(),
                     &request.prompt,
                     0,
                     &model,

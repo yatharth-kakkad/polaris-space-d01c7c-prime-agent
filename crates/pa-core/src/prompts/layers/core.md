@@ -106,7 +106,7 @@ Spawning is optional and subject to the current depth limit. A root is at depth 
 <!-- /feature -->
 <!-- coordinator-only:start -->
 <!-- feature:create-session -->
-- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another depth-0 session; only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent
+- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another independent top-level depth-0 session (not a child in your subagent tree); only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent. When passing `name`, follow the same strict 1–3 word plain-text title guideline (max 36 chars, no quotes/markdown/trailing punctuation) used for untitled chats and handoffs, or omit `name` to auto-title
 - `RLMCreateSessionHandle`
   - `active_session_id: str`: live daemon-instance id
   - `session_id: str`: durable on-disk session identity
