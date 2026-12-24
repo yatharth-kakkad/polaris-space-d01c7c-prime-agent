@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
 use crate::stream::{LlmContext, StreamFn, StreamRequestOptions, ToolDefinition};
-use crate::types::{AgentContext, AgentEvent, AgentMessage, AssistantMessage};
+use crate::types::{AgentContext, AgentEvent, AgentMessage, AssistantContent, AssistantMessage};
 
 use super::abort::{create_aborted_assistant_message, race_with_abort};
 use super::{AgentEventSink, AgentLoopConfig};
@@ -202,6 +202,7 @@ async fn stream_assistant_response_inner(
                         }
                     }
                 }
+                sanitize_final_assistant_message(&mut final_message);
                 if *added_partial {
                     *context.messages.last_mut().unwrap() =
                         AgentMessage::from(final_message.clone());
@@ -228,7 +229,8 @@ async fn stream_assistant_response_inner(
 
     // Stream ended without a terminal event: resolve the final message (TS
     // awaits `response.result()` here too).
-    let final_message = race_with_abort(response.result(), signal).await?;
+    let mut final_message = race_with_abort(response.result(), signal).await?;
+    sanitize_final_assistant_message(&mut final_message);
     if *added_partial {
         *context.messages.last_mut().unwrap() = AgentMessage::from(final_message.clone());
     } else {
@@ -260,5 +262,142 @@ fn event_partial(event: &crate::stream::AssistantMessageEvent) -> Option<&Assist
         | crate::stream::AssistantMessageEvent::ToolCallDelta { partial, .. }
         | crate::stream::AssistantMessageEvent::ToolCallEnd { partial, .. } => Some(partial),
         _ => None,
+    }
+}
+
+/// Prevent autoregressive EOT degeneration on finalized assistant text:
+/// 1. Strip fabricated turn-boundary continuations (e.g., blank-line runaway
+///    followed by `<harness_notice kind="inbox"` or role label + `<harness_notice`)
+///    so a model EOT slip cannot spoof system notices into the transcript or
+///    poison future turns.
+/// 2. Trim trailing newlines (`\n`/`\r`) so trailing blank lines cannot snowball
+///    across turns into an EOT failure.
+fn sanitize_final_assistant_message(message: &mut AssistantMessage) {
+    for block in &mut message.content {
+        let AssistantContent::Text(tc) = block else {
+            continue;
+        };
+        if let Some(cut) = find_fabricated_harness_notice_tail(&tc.text) {
+            tracing::warn!(
+                dropped_bytes = tc.text.len().saturating_sub(cut),
+                "stripped fabricated harness_notice turn-continuation tail from assistant text"
+            );
+            tc.text.truncate(cut);
+        }
+        let trimmed_len = tc.text.trim_end_matches(['\n', '\r']).len();
+        if trimmed_len < tc.text.len() {
+            tc.text.truncate(trimmed_len);
+        }
+    }
+}
+
+/// Locate a fabricated `<harness_notice ...>` turn-continuation tail starting
+/// on its own line (optionally preceded by a leaked role label such as `ユーザー`
+/// or `User:` after blank lines). Inline mentions like `` `<harness_notice` ``
+/// are untouched.
+fn find_fabricated_harness_notice_tail(text: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    while let Some(rel) = text[offset..].find("<harness_notice ") {
+        let tag_pos = offset + rel;
+        let line_start = text[..tag_pos].rfind('\n').map_or(0, |nl| nl + 1);
+        let line_prefix = &text[line_start..tag_pos];
+        // Must begin at line start (or with a leaked role label on the same line,
+        // never inside prose/backticks).
+        let prefix_trimmed = line_prefix.trim();
+        let is_line_start_or_role = prefix_trimmed.is_empty()
+            || matches!(
+                prefix_trimmed,
+                "ユーザー" | "User" | "User:" | "USER" | "USER:" | "System" | "System:"
+            );
+        if is_line_start_or_role && text[tag_pos..].contains("kind=\"inbox\"") {
+            // Walk back over an optional standalone leaked role line right above
+            // the tag and preceding blank lines.
+            let mut cut = line_start;
+            let before = text[..cut].trim_end_matches(['\n', '\r', ' ', '\t']);
+            if let Some(prev_nl) = before.rfind('\n') {
+                let prev_line = before[prev_nl + 1..].trim();
+                if matches!(
+                    prev_line,
+                    "ユーザー" | "User" | "User:" | "USER" | "USER:" | "System" | "System:"
+                ) {
+                    cut = prev_nl;
+                }
+            } else if matches!(
+                before.trim(),
+                "ユーザー" | "User" | "User:" | "USER" | "USER:" | "System" | "System:"
+            ) {
+                cut = 0;
+            }
+            // Only strip when preceded by at least a newline boundary (or start of text),
+            // and not inside an open fenced code block.
+            let fence_count = text[..cut]
+                .lines()
+                .filter(|l| l.trim_start().starts_with("```"))
+                .count();
+            if fence_count % 2 == 0 {
+                return Some(cut);
+            }
+        }
+        offset = tag_pos + "<harness_notice ".len();
+    }
+    None
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+    use crate::types::{StopReason, TextContent, Usage};
+
+    fn msg_with_text(text: &str) -> AssistantMessage {
+        AssistantMessage {
+            content: vec![AssistantContent::Text(TextContent {
+                text: text.to_string(),
+                text_signature: None,
+            })],
+            api: "test".to_string(),
+            provider: "google".to_string(),
+            model: "gemini-4-neon".to_string(),
+            usage: Usage::default(),
+            stop_reason: StopReason::Stop,
+            stop_reason_raw: None,
+            error_message: None,
+            timestamp: 0,
+        }
+    }
+
+    fn text_of(msg: &AssistantMessage) -> &str {
+        match &msg.content[0] {
+            AssistantContent::Text(tc) => &tc.text,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn strips_trailing_newlines_and_fabricated_japanese_user_inbox_tail() {
+        let mut m = msg_with_text(
+            "Fixes are underway.\n\n\n\n\n\nユーザー\n<harness_notice kind=\"inbox\" time=\"12:47 UTC\">1 new message\n[agent-message from child:worker]\nDone!</harness_notice>",
+        );
+        sanitize_final_assistant_message(&mut m);
+        assert_eq!(text_of(&m), "Fixes are underway.");
+    }
+
+    #[test]
+    fn trims_runaway_trailing_newlines_without_touching_body() {
+        let mut m = msg_with_text("Line 1\n\nLine 2.\n\n\n\n\n");
+        sanitize_final_assistant_message(&mut m);
+        assert_eq!(text_of(&m), "Line 1\n\nLine 2.");
+    }
+
+    #[test]
+    fn preserves_inline_and_fenced_code_mentions_of_harness_notice() {
+        let inline = "Never echo `<harness_notice kind=\"inbox\">` in replies.";
+        let mut m1 = msg_with_text(inline);
+        sanitize_final_assistant_message(&mut m1);
+        assert_eq!(text_of(&m1), inline);
+
+        let fenced = "Example:\n```xml\n<harness_notice kind=\"inbox\" time=\"12:00 UTC\">demo</harness_notice>\n```";
+        let mut m2 = msg_with_text(fenced);
+        sanitize_final_assistant_message(&mut m2);
+        assert_eq!(text_of(&m2), fenced);
     }
 }

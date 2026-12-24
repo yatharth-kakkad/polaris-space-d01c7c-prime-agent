@@ -113,20 +113,22 @@ impl SupervisorChildSessionsInner {
         if let Some(effort) = subagent_effort {
             config["subagentEffort"] = json!(effort.wire_name());
         }
-        if let Some(parent_file) = &identity.session_file {
-            config["parentSessionPath"] = json!(parent_file);
-        }
-        if let Some(board_path) = self
-            .board_path
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-        {
-            config["boardPath"] = json!(board_path.to_string_lossy());
-        }
-        // Only real RLM children (`depth > 0`) inherit `session`-mode skill triggers;
-        // depth-0 root chats created via `rlm.create_session` stay isolated.
+        // Only real RLM children (`depth > 0`) link to the caller's session
+        // file, swarm board, and `session`-mode skill triggers; depth-0 root
+        // chats created via `rlm.create_session` stay completely independent
+        // top-level sessions (never nested under the caller's subagent tree).
         if depth > 0 {
+            if let Some(parent_file) = &identity.session_file {
+                config["parentSessionPath"] = json!(parent_file);
+            }
+            if let Some(board_path) = self
+                .board_path
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                config["boardPath"] = json!(board_path.to_string_lossy());
+            }
             let triggers: Vec<_> = self
                 .inheritable_skill_triggers
                 .lock()
@@ -1530,5 +1532,104 @@ mod wait_for_child_budget_tests {
             }),
             "the worker request must carry the same bound as the link slice"
         );
+    }
+
+    #[tokio::test]
+    async fn depth_zero_create_session_omits_parent_session_and_board_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind");
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+        let session_file = sessions_dir.join("new-root.jsonl");
+        let session_file_clone = session_file.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+            let hello = json!({
+                "type": "daemon_hello",
+                "protocol": { "name": "prime-agent.daemon", "version": 7 },
+            });
+            write_half
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .expect("write hello");
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read create");
+            let frame: Value = serde_json::from_str(&line).expect("parse create");
+            let id = frame["id"].as_str().unwrap_or("1").to_string();
+            let command = frame["command"].clone();
+            let reply = json!({
+                "type": "response",
+                "id": id,
+                "command": "create",
+                "success": true,
+                "data": {
+                    "activeSessionId": "root-active-1",
+                    "sessionId": "root-sess-1",
+                    "sessionName": "Frontier Research",
+                    "sessionFile": session_file_clone.to_string_lossy(),
+                    "rlmDepth": 0,
+                },
+            });
+            write_half
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write create reply");
+            command
+        });
+        let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket));
+        let agent_dir = dir.path().join("agent");
+        let sessions = crate::rlm_children::SupervisorChildSessions::new(
+            link,
+            agent_dir.clone(),
+            "caller-active".to_string(),
+            Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+                agent_dir, true,
+            )),
+            String::new(),
+        );
+        sessions.set_board_path(Some(dir.path().join("caller-board.json")));
+        let identity = ParentIdentity {
+            session_id: Some("caller-sess-id".to_string()),
+            session_file: Some("/tmp/caller.jsonl".to_string()),
+            cwd: Some("/tmp".to_string()),
+            rlm_depth: 0,
+            rlm_max_depth: 2,
+            ..ParentIdentity::default()
+        };
+        sessions
+            .inner
+            .create_child(
+                "root",
+                Some("Frontier Research"),
+                None,
+                0,
+                "openai/gpt-6.3-astra",
+                Some("max"),
+                None,
+                RlmSpawnKind::Subagent,
+                "/tmp",
+                &sessions_dir,
+                None,
+                None,
+                &identity,
+                None,
+            )
+            .await
+            .expect("create depth-0 session");
+        let command = server.await.expect("server task");
+        let cfg = &command["config"];
+        assert_eq!(cfg["rlmDepth"], 0);
+        assert!(
+            cfg.get("parentSessionPath").is_none(),
+            "depth-0 create_session must not inherit caller parentSessionPath: {cfg}"
+        );
+        assert!(
+            cfg.get("boardPath").is_none(),
+            "depth-0 create_session must not inherit caller boardPath: {cfg}"
+        );
+        assert!(command.get("runtimeMetadata").is_none() || command["runtimeMetadata"].is_null());
     }
 }
