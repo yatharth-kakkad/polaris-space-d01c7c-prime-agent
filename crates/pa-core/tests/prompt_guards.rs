@@ -314,6 +314,7 @@ fn assembled_tools_match_host_and_role() {
             ("await rlm.plan.write([...])", [root; 4]),
             ("rlm.verify.status()", [true; 4]),
             ("rlm.verify.expect(", [root; 4]),
+            ("rlm.verify.challenge(", [root; 4]),
             ("goal.complete(", [root; 4]),
             ("rlm.ask", interactive),
             ("await rlm.ask(...)", interactive),
@@ -355,6 +356,68 @@ fn assembled_tools_match_host_and_role() {
             for (prompt, visible) in prompts.iter().zip(expected) {
                 assert_python_skill(prompt, name, visible);
             }
+        }
+    }
+}
+
+#[test]
+fn challenge_guidance_covers_optional_early_and_late_reviews() {
+    let core = core_base(/*is_child*/ false);
+    let verify = core
+        .lines()
+        .find(|line| line.contains("rlm.verify.challenge("))
+        .expect("the coordinator's verification API");
+    assert!(verify.contains(
+        r#"rlm.verify.challenge(spec: str, artifacts=None, *, focus=None, obligation=None, mode="auto", wait=True)"#
+    ));
+    for mode in ["`auto`", "`contract`", "`artifact`"] {
+        assert!(verify.contains(mode), "missing challenge mode {mode}");
+    }
+
+    let guidance = usage_base(/*is_child*/ false)
+        .lines()
+        .find(|line| line.contains("rlm.verify.challenge("))
+        .expect("the coordinator's challenge guidance");
+    let (early, late) = guidance
+        .split_once("For nontrivial multi-file patches")
+        .expect("late artifact review follows early contract review");
+    for (stage, text, cues) in [
+        (
+            "early",
+            early,
+            &[
+                "Without an authoritative suite",
+                "you may",
+                "before complex derivations",
+                "scientific work",
+                "spec is ambiguous",
+                "concise plan of base assumptions and planned edge cases",
+                "not your reasoning",
+                r#"rlm.verify.challenge(spec, plan, mode="contract")"#,
+                "clarified contract into `rlm.verify.expect(...)`",
+            ][..],
+        ),
+        (
+            "late",
+            late,
+            &[
+                "implementations relying on self-authored checks",
+                "you may",
+                "artifact or diff",
+                r#"mode="artifact""#,
+                "before finalizing",
+                "concrete counterexamples or spec gaps",
+                "not vague style criticism",
+                "validate findings locally",
+                "bounded without looping",
+            ][..],
+        ),
+    ] {
+        for cue in cues {
+            assert!(
+                text.contains(cue),
+                "{stage} challenge guidance lacks {cue:?}"
+            );
         }
     }
 }
