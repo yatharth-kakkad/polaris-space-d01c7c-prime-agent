@@ -12,6 +12,7 @@ import rlm
 class PlanApiUnitTest(unittest.TestCase):
     def test_write_show_clear_and_incremental_ops(self) -> None:
         calls: list[tuple[str, dict | None]] = []
+        review = {"title": "Review", "content": "Inspect the staged changes"}
 
         async def fake_host_request(request_type: str, payload: dict | None = None):
             calls.append((request_type, payload))
@@ -22,7 +23,7 @@ class PlanApiUnitTest(unittest.TestCase):
         async def exercise() -> None:
             with patch.object(rlm, "host_request", new=AsyncMock(side_effect=fake_host_request)):
                 await rlm.plan.write(["Inspect", "Implement", "Test"])
-                await rlm.plan.sync(["Inspect", "Implement"])
+                await rlm.plan.sync(["Inspect", review])
                 await rlm.plan.set(["Fresh"], replace=True)
                 await rlm.plan.done(1, start_next=True)
                 await rlm.plan.start(2, complete_previous=True)
@@ -35,8 +36,9 @@ class PlanApiUnitTest(unittest.TestCase):
                 await rlm.plan.insert_next("Review")
                 await rlm.plan.append("Publish", start=True)
                 await rlm.plan.insert(3, "Check", start=True)
-                await rlm.plan.insert_next("Review", "Revise", start=True)
+                await rlm.plan.insert_next(review, "Revise", start=True)
                 await rlm.plan.edit(1, "Inspect deeply", active_form="Inspecting", note="fast")
+                await rlm.plan.edit(1, **review)
                 await rlm.plan.remove(4)
                 await rlm.plan.show()
                 res = await rlm.plan.clear()
@@ -48,7 +50,7 @@ class PlanApiUnitTest(unittest.TestCase):
             calls,
             [
                 ("plan_write", {"op": "write", "items": ["Inspect", "Implement", "Test"]}),
-                ("plan_write", {"op": "write", "items": ["Inspect", "Implement"]}),
+                ("plan_write", {"op": "write", "items": ["Inspect", review]}),
                 ("plan_write", {"op": "set", "items": ["Fresh"], "replace": True}),
                 ("plan_write", {"op": "done", "steps": [1], "startNext": True}),
                 ("plan_write", {"op": "start", "steps": [2], "completePrevious": True}),
@@ -61,7 +63,7 @@ class PlanApiUnitTest(unittest.TestCase):
                 ("plan_write", {"op": "insert_next", "items": ["Review"]}),
                 ("plan_write", {"op": "append", "items": ["Publish"], "start": True}),
                 ("plan_write", {"op": "insert", "steps": [3], "items": ["Check"], "start": True}),
-                ("plan_write", {"op": "insert_next", "items": ["Review", "Revise"], "start": True}),
+                ("plan_write", {"op": "insert_next", "items": [review, "Revise"], "start": True}),
                 (
                     "plan_write",
                     {
@@ -72,6 +74,7 @@ class PlanApiUnitTest(unittest.TestCase):
                         "note": "fast",
                     },
                 ),
+                ("plan_write", {"op": "edit", "steps": [1], **review}),
                 ("plan_write", {"op": "remove", "steps": [4]}),
                 ("plan_get", {}),
                 ("plan_clear", {}),

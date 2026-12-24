@@ -619,7 +619,10 @@ pub(crate) fn append_active_plan_line(
         .enumerate()
         .filter(|(_, item)| item.status == pa_types::plan::PlanStepStatus::InProgress)
         .take(3)
-        .map(|(idx, item)| format!("{}: \"{}\"", idx + 1, item.content))
+        .map(|(idx, item)| {
+            let title = item.title.as_deref().unwrap_or(&item.content);
+            format!("{}: \"{title}\"", idx + 1)
+        })
         .collect();
     let active_clause = if active_preview.is_empty() {
         format!("{} pending", counts.pending)

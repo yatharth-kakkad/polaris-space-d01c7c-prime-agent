@@ -115,7 +115,7 @@ fn active_plan_compaction_line_is_zero_overhead_when_absent_or_terminal_and_list
                 "items": [
                     { "content": "Inspect logs", "status": "completed" },
                     { "content": "Patch status", "status": "in_progress" },
-                    { "content": "Cut release", "status": "pending" }
+                    { "title": "Ship", "content": "Cut release", "status": "in_progress" }
                 ]
             }),
             pa_types::plan::PlanUpdatedBy::Agent,
@@ -129,6 +129,7 @@ fn active_plan_compaction_line_is_zero_overhead_when_absent_or_terminal_and_list
         .expect("appended suffix when unfinished plan is active");
     assert!(suffix.contains("Active session plan: 1/3 completed"));
     assert!(suffix.contains("2: \"Patch status\""));
+    assert!(suffix.contains("3: \"Ship\""));
     assert!(suffix.contains("reconcile every step"));
 
     // Terminal plan (all completed/skipped) appends nothing (0 bytes).

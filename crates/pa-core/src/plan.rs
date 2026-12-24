@@ -13,7 +13,7 @@ use anyhow::{anyhow, bail, Result};
 use pa_types::plan::{
     plan_warnings, PersistedPlanState, PlanCounts, PlanItem, PlanStepStatus, PlanUpdatedBy,
     SessionPlan, PLAN_MAX_ACTIVE_FORM, PLAN_MAX_CONTENT, PLAN_MAX_ID, PLAN_MAX_NOTE,
-    PLAN_MAX_STEPS, PLAN_SCHEMA_VERSION, PLAN_STATE_CUSTOM_TYPE,
+    PLAN_MAX_STEPS, PLAN_MAX_TITLE, PLAN_SCHEMA_VERSION, PLAN_STATE_CUSTOM_TYPE,
 };
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
@@ -383,11 +383,31 @@ pub fn live_plan_context_prompt_row(
 #[derive(Debug, Clone)]
 struct DraftItem {
     id: Option<String>,
+    title: Option<String>,
     content: String,
     status: PlanStepStatus,
     active_form: Option<String>,
     note: Option<String>,
     updated_at: Option<u64>,
+}
+
+fn optional_step_text(
+    value: Option<&Value>,
+    label: &str,
+    field: &str,
+    max: usize,
+) -> Result<Option<String>> {
+    let Some(raw) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let text = raw
+        .as_str()
+        .ok_or_else(|| anyhow!("{label} {field} must be a string."))?;
+    let collapsed = collapse_text(text);
+    if collapsed.chars().count() > max {
+        bail!("{label} {field} exceeds {max} characters.");
+    }
+    Ok((!collapsed.is_empty()).then_some(collapsed))
 }
 
 fn normalize_step(value: &Value, label: &str) -> Result<DraftItem> {
@@ -401,6 +421,7 @@ fn normalize_step(value: &Value, label: &str) -> Result<DraftItem> {
         }
         return Ok(DraftItem {
             id: None,
+            title: None,
             content,
             status: PlanStepStatus::Pending,
             active_form: None,
@@ -433,32 +454,14 @@ fn normalize_step(value: &Value, label: &str) -> Result<DraftItem> {
             })?
         }
     };
-    let active_form = match obj.get("activeForm").or_else(|| obj.get("active_form")) {
-        None | Some(Value::Null) => None,
-        Some(raw) => {
-            let text = raw
-                .as_str()
-                .ok_or_else(|| anyhow!("{label} active_form must be a string."))?;
-            let collapsed = collapse_text(text);
-            if collapsed.chars().count() > PLAN_MAX_ACTIVE_FORM {
-                bail!("{label} active_form exceeds {PLAN_MAX_ACTIVE_FORM} characters.");
-            }
-            (!collapsed.is_empty()).then_some(collapsed)
-        }
-    };
-    let note = match obj.get("note") {
-        None | Some(Value::Null) => None,
-        Some(raw) => {
-            let text = raw
-                .as_str()
-                .ok_or_else(|| anyhow!("{label} note must be a string."))?;
-            let collapsed = collapse_text(text);
-            if collapsed.chars().count() > PLAN_MAX_NOTE {
-                bail!("{label} note exceeds {PLAN_MAX_NOTE} characters.");
-            }
-            (!collapsed.is_empty()).then_some(collapsed)
-        }
-    };
+    let title = optional_step_text(obj.get("title"), label, "title", PLAN_MAX_TITLE)?;
+    let active_form = optional_step_text(
+        obj.get("activeForm").or_else(|| obj.get("active_form")),
+        label,
+        "active_form",
+        PLAN_MAX_ACTIVE_FORM,
+    )?;
+    let note = optional_step_text(obj.get("note"), label, "note", PLAN_MAX_NOTE)?;
     let id = match obj.get("id") {
         None | Some(Value::Null) => None,
         Some(raw) => {
@@ -475,6 +478,7 @@ fn normalize_step(value: &Value, label: &str) -> Result<DraftItem> {
     let updated_at = obj.get("updatedAt").and_then(Value::as_u64);
     Ok(DraftItem {
         id,
+        title,
         content,
         status,
         active_form,
@@ -595,6 +599,7 @@ fn assign_ids(next: Vec<DraftItem>, previous: &[PlanItem], now: u64) -> Vec<Plan
         used.insert(id.clone());
         let unchanged = matched.is_some_and(|prev| {
             prev.content == item.content
+                && prev.title == item.title
                 && prev.status == item.status
                 && prev.active_form == item.active_form
                 && prev.note == item.note
@@ -606,6 +611,7 @@ fn assign_ids(next: Vec<DraftItem>, previous: &[PlanItem], now: u64) -> Vec<Plan
         };
         result.push(PlanItem {
             id,
+            title: item.title,
             content: item.content,
             status: item.status,
             active_form: item.active_form,
@@ -621,6 +627,7 @@ fn items_to_drafts(items: &[PlanItem]) -> Vec<DraftItem> {
         .iter()
         .map(|item| DraftItem {
             id: Some(item.id.clone()),
+            title: item.title.clone(),
             content: item.content.clone(),
             status: item.status,
             active_form: item.active_form.clone(),
@@ -936,7 +943,7 @@ impl PlanDriver {
                             index,
                             start,
                         )?;
-                        // Assign existing steps' IDs first so a matching title or explicit ID in
+                        // Assign existing steps' IDs first so matching content or an explicit ID in
                         // a middle insertion cannot take a later step's identity.
                         insertion = Some((index, added.len()));
                         drafts.extend(added);
@@ -953,6 +960,10 @@ impl PlanDriver {
                             .and_then(|map| map.get("content"))
                             .cloned()
                             .unwrap_or(Value::Null);
+                        let title = obj
+                            .and_then(|map| map.get("title"))
+                            .cloned()
+                            .or_else(|| existing_item.title.clone().map(Value::String));
                         let active_form = obj
                             .and_then(|map| {
                                 map.get("activeForm").or_else(|| map.get("active_form"))
@@ -965,6 +976,9 @@ impl PlanDriver {
                             .or_else(|| existing_item.note.clone().map(Value::String));
                         let mut edit_obj = serde_json::Map::new();
                         edit_obj.insert("content".to_string(), content);
+                        if let Some(title) = title {
+                            edit_obj.insert("title".to_string(), title);
+                        }
                         edit_obj.insert(
                             "status".to_string(),
                             serde_json::to_value(existing_item.status)?,
@@ -1539,6 +1553,26 @@ mod tests {
     }
 
     #[test]
+    fn edits_preserve_or_replace_titles_without_changing_step_identity() {
+        let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+        let before = apply_plan(
+            &mut driver,
+            &json!({"items": [{"title": "  Read   logs ", "content": "Check server errors"}]}),
+        );
+        let edit = json!({"op": "edit", "steps": [1], "content": "Trace server errors"});
+        let edited = apply_plan(&mut driver, &edit);
+        assert_eq!(edited.items[0].title.as_deref(), Some("Read logs"));
+        let mut rename = edit;
+        rename["title"] = json!("Trace failures");
+        let renamed = apply_plan(&mut driver, &rename);
+        assert_eq!(renamed.items[0].title.as_deref(), Some("Trace failures"));
+        assert_eq!(renamed.items[0].id, before.items[0].id);
+        rename["title"] = json!(" ");
+        let cleared = apply_plan(&mut driver, &rename);
+        assert_eq!(cleared.items[0].title, None);
+    }
+
+    #[test]
     fn additions_can_start_all_new_non_terminal_steps_in_one_revision() {
         use PlanStepStatus::{Completed, InProgress, Skipped};
 
@@ -1549,7 +1583,7 @@ mod tests {
                 "op": op, "start": true,
                 "items": [
                     "Fix",
-                    {"content": "Check", "status": "pending"},
+                    {"title": "Verify", "content": "Check", "status": "pending"},
                     {"content": "Found", "status": "completed"},
                     {"content": "Obsolete", "status": "skipped"}
                 ]
@@ -1559,6 +1593,7 @@ mod tests {
             }
             let mut after = apply_plan(&mut driver, &payload);
             assert_eq!(after.revision, before.revision + 1);
+            assert_eq!(after.items[index + 1].title.as_deref(), Some("Verify"));
             let added: Vec<_> = after
                 .items
                 .drain(index..index + 4)

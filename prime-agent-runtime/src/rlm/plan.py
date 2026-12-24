@@ -119,13 +119,16 @@ async def edit(
     step: int,
     content: str,
     *,
+    title: str | None = None,
     active_form: str | None = None,
     note: str | None = None,
 ) -> dict[str, Any]:
-    """Replace the text (and optional active_form/note) of a 1-based step, keeping its status."""
+    """Replace a 1-based step's content and any supplied title, active_form or note, keeping its status."""
     from . import host_request
 
     payload: dict[str, Any] = {"op": "edit", "steps": [step], "content": content}
+    if title is not None:
+        payload["title"] = title
     if active_form is not None:
         payload["activeForm"] = active_form
     if note is not None:
@@ -195,10 +198,11 @@ class _RLMPlanNamespace:
         step: int,
         content: str,
         *,
+        title: str | None = None,
         active_form: str | None = None,
         note: str | None = None,
     ) -> dict[str, Any]:
-        return await edit(step, content, active_form=active_form, note=note)
+        return await edit(step, content, title=title, active_form=active_form, note=note)
 
     async def remove(self, *steps: int) -> dict[str, Any]:
         return await remove(*steps)
