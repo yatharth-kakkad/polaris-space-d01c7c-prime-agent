@@ -329,20 +329,23 @@ fn environment_section(options: &BuildSystemPromptOptions, features: &PromptFeat
 }
 
 fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<String> {
-    let body = match effort {
+    let (lead, body) = match effort {
         pa_types::ai::SubagentEffort::Off => return None,
-        pa_types::ai::SubagentEffort::Low => {
+        pa_types::ai::SubagentEffort::Low => (
+            "Delegate only for independent evidence, disjoint deliverables, or a shorter critical path than one local Python pass. Try homogeneous work locally first. Do not repeat a worker's assigned search or implementation.",
             "Work directly by default; spawn at most 1-2 focused workers via `rlm.spawn` only for clearly isolated, context-heavy work that qualifies."
-        }
-        pa_types::ai::SubagentEffort::Medium => {
-            "When multiple independent parts qualify, launch them together with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\"}, ...])`. Keep routine batches local. Check results with `await rlm.collect(handles, timeout_ms=120000)` and share useful findings via `await rlm.board.post(topic, message)`."
-        }
-        pa_types::ai::SubagentEffort::High => {
-            "Look for qualifying independent work early. When parallel work meets the delegation test, do not work through multi-part tasks sequentially in the root session. Launch the smallest useful set of disjoint workers together via `rlm.spawn_many`; coordinate ownership with `await rlm.board.claim(key)` and share findings via `await rlm.board.post(topic, message)`. Use `await rlm.collect(handles, timeout_ms=120000)` for settlement. Synthesize and verify their results. If no split qualifies, work locally."
-        }
+        ),
+        pa_types::ai::SubagentEffort::Medium => (
+            "Use subagents for independent evidence, disjoint deliverables, or a shorter critical path than serial execution. Do not repeat a worker's assigned search or implementation.",
+            "When a task or plan has 2+ independent parts, launch them together with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\", \"isolate\": True}, ...])` (set `isolate=True` when parallel workers edit the same repo and merge with `rlm.sandbox.apply(handle)`). Keep single-step tasks local. Check results with `await rlm.collect(handles, timeout_ms=120000)` and share useful findings via `await rlm.board.post(topic, message)`."
+        ),
+        pa_types::ai::SubagentEffort::High => (
+            "Proactively parallelize independent evidence, disjoint deliverables, and multi-part work to shorten the critical path. Do not repeat a worker's assigned search or implementation.",
+            "Decompose multi-part tasks early: when a plan has 2+ disjoint deliverables, independent modules, or separate research/audit tracks, do not work through multi-part tasks sequentially in the root session. Launch the disjoint workers together via `rlm.spawn_many` (pass `isolate=True` whenever parallel workers edit the same repo and merge clean diffs with `rlm.sandbox.apply(handle)`); coordinate ownership with `await rlm.board.claim(key)` and share findings via `await rlm.board.post(topic, message)`. Use `await rlm.collect(handles, timeout_ms=120000)` for settlement, then synthesize and verify results. Keep trivial single-step tasks local."
+        ),
     };
     // Explicit effort also renders with a custom system prompt, without usage.md.
-    Some(format!("# Subagent effort: {effort}\n\nOnly spawn for independent evidence, disjoint deliverables, or a shorter critical path than one local Python pass. Try homogeneous work locally first. Do not repeat a worker's assigned search or implementation.\n\n{body}"))
+    Some(format!("# Subagent effort: {effort}\n\n{lead}\n\n{body}"))
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, features: &PromptFeatures) -> String {
@@ -774,9 +777,9 @@ mod tests {
         options.host = HostCapabilities::headless_print();
         let prompt = build_system_prompt(&options);
         for rule in [
-            "one local Python pass",
-            "File or item count alone is not a reason",
-            "For homogeneous work, run a local pass first",
+            "2+ disjoint deliverables",
+            "do not grind through them sequentially in the root session",
+            "isolate=True",
             "the root advances unassigned work",
             "Do not duplicate a worker's assigned search or implementation",
             "verify key claims and integration points",
@@ -795,7 +798,7 @@ mod tests {
         for unavailable in [refinement, build_system_prompt(&options)] {
             assert!(!unavailable.contains("rlm.spawn"));
             assert!(!unavailable.contains("# Subagent effort"));
-            assert!(!unavailable.contains("Before spawning"));
+            assert!(!unavailable.contains("2+ disjoint deliverables"));
         }
     }
 

@@ -266,7 +266,7 @@ mod tests {
             assert_eq!(rules.contains("await rlm.ask(...)"), ask);
             assert_eq!(tools.contains("rlm.inbox.read("), inbox);
             assert!(tools.contains("rlm.spawn_many("));
-            assert!(rules.contains("Before spawning"));
+            assert!(rules.contains("2+ disjoint deliverables"));
         }
     }
 
