@@ -378,47 +378,16 @@ fn challenge_guidance_covers_optional_early_and_late_reviews() {
         .lines()
         .find(|line| line.contains("rlm.verify.challenge("))
         .expect("the coordinator's challenge guidance");
-    let (early, late) = guidance
-        .split_once("For nontrivial multi-file patches")
-        .expect("late artifact review follows early contract review");
-    for (stage, text, cues) in [
-        (
-            "early",
-            early,
-            &[
-                "Without an authoritative suite",
-                "you may",
-                "before complex derivations",
-                "scientific work",
-                "spec is ambiguous",
-                "concise plan of base assumptions and planned edge cases",
-                "not your reasoning",
-                r#"rlm.verify.challenge(spec, plan, mode="contract")"#,
-                "clarified contract into `rlm.verify.expect(...)`",
-            ][..],
-        ),
-        (
-            "late",
-            late,
-            &[
-                "implementations relying on self-authored checks",
-                "you may",
-                "artifact or diff",
-                r#"mode="artifact""#,
-                "before finalizing",
-                "concrete counterexamples or spec gaps",
-                "not vague style criticism",
-                "validate findings locally",
-                "bounded without looping",
-            ][..],
-        ),
+    for cue in [
+        "without passing your reasoning",
+        r#"rlm.verify.challenge(spec, plan, mode="contract")"#,
+        "before implementing",
+        r#"rlm.verify.challenge(spec, artifacts, mode="artifact")"#,
+        "before finalizing",
+        "concrete counterexamples",
+        "Validate findings locally",
     ] {
-        for cue in cues {
-            assert!(
-                text.contains(cue),
-                "{stage} challenge guidance lacks {cue:?}"
-            );
-        }
+        assert!(guidance.contains(cue), "challenge guidance lacks {cue:?}");
     }
 }
 

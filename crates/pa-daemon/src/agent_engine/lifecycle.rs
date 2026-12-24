@@ -212,6 +212,7 @@ impl AgentSessionEngine {
             autonomous_awaits_rlm_work: std::sync::atomic::AtomicBool::new(false),
             self_weak: std::sync::Mutex::new(None),
             autonomous_queue_purge: std::sync::Mutex::new(None),
+            verification_input_veto: std::sync::Mutex::new(None),
             cwd,
             rlm_depth: std::sync::atomic::AtomicU32::new(0),
             factory_child: std::sync::atomic::AtomicBool::new(false),
@@ -431,6 +432,18 @@ impl AgentSessionEngine {
             .verification_mutation_hook
             .lock()
             .expect("verification mutation hook lock") = Some(hook);
+    }
+
+    /// Installs the worker's pending-input veto so queued human follow-ups
+    /// prevent hidden verification continuations from jumping ahead of them.
+    pub fn set_verification_input_veto(
+        &self,
+        veto: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        *self
+            .verification_input_veto
+            .lock()
+            .expect("verification input veto lock") = Some(veto);
     }
 
     /// Installs the worker's file-activity callback, receiving coalesced kernel write/cwd batches.
@@ -1640,6 +1653,16 @@ impl AgentSessionEngine {
                 .clone()
             {
                 engine.set_verification_mutation_hook(hook);
+            }
+            if let Some(veto) = self
+                .verification_input_veto
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                if let Ok(mut drv) = engine.verification_driver.try_lock() {
+                    drv.set_pending_input_veto(veto);
+                }
             }
         })
     }

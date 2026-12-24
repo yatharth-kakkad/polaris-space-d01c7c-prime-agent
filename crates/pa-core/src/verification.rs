@@ -49,10 +49,24 @@ fn normalize_text(raw: &str, max_chars: usize) -> String {
 }
 
 fn normalize_path_str(raw: &str) -> String {
-    raw.trim()
+    let s = raw
+        .trim()
         .replace('\\', "/")
         .trim_start_matches("./")
-        .to_string()
+        .to_string();
+    if cfg!(target_os = "macos") {
+        if let Some(rest) = s
+            .strip_prefix("/private/tmp/")
+            .map(|r| format!("/tmp/{r}"))
+            .or_else(|| {
+                s.strip_prefix("/private/var/folders/")
+                    .map(|r| format!("/var/folders/{r}"))
+            })
+        {
+            return rest;
+        }
+    }
+    s
 }
 
 fn paths_match(watched: &str, mutated: &str) -> bool {
@@ -76,12 +90,8 @@ fn is_ephemeral_scratch_path(norm: &str, cwd: Option<&Path>) -> bool {
         || norm.starts_with("/private/var/folders/");
     let path = Path::new(norm);
     let in_workspace = |root: &Path| {
-        // file_guard resolves macOS /tmp and /var symlinks; the cwd may not.
-        path.starts_with(root)
-            || (cfg!(target_os = "macos")
-                && norm
-                    .strip_prefix("/private")
-                    .is_some_and(|alias| Path::new(alias).starts_with(root)))
+        let norm_root = normalize_path_str(&root.to_string_lossy());
+        path.starts_with(Path::new(&norm_root)) || path.starts_with(root)
     };
     norm.is_empty()
         || (temporary && !cwd.is_some_and(in_workspace))
@@ -185,6 +195,26 @@ fn output_indicates_failure(output: &str) -> bool {
 }
 
 fn compact_failure_line(output: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    let mut saw_sig = false;
+    for line in output.lines() {
+        let t = line.trim();
+        if t.contains("FAILED")
+            || t.contains("AssertionError")
+            || t.contains("error[")
+            || t.contains("panicked at")
+        {
+            t.hash(&mut hasher);
+            saw_sig = true;
+        }
+    }
+    let tag = if saw_sig {
+        format!(" [#{:04x}]", hasher.finish() & 0xffff)
+    } else {
+        String::new()
+    };
+    let max_body = VERIFICATION_MAX_OBSERVATION.saturating_sub(tag.len());
     for line in output.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -195,7 +225,7 @@ fn compact_failure_line(output: &str) -> String {
             || trimmed.contains("failed")
             || trimmed.contains("not found")
         {
-            return normalize_text(trimmed, VERIFICATION_MAX_OBSERVATION);
+            return format!("{}{}", normalize_text(trimmed, max_body), tag);
         }
     }
     output
@@ -204,7 +234,7 @@ fn compact_failure_line(output: &str) -> String {
         .find(|l| !l.trim().is_empty())
         .map_or_else(
             || "check failed".to_string(),
-            |l| normalize_text(l, VERIFICATION_MAX_OBSERVATION),
+            |l| format!("{}{}", normalize_text(l, max_body), tag),
         )
 }
 
@@ -286,7 +316,6 @@ enum CodeEdits {
 }
 
 /// Stateful controller for one session's durable verification obligations.
-#[derive(Debug, Clone)]
 pub struct VerificationDriver {
     state: Option<SessionVerificationState>,
     last_revision: u64,
@@ -298,6 +327,39 @@ pub struct VerificationDriver {
     mutated_files: Vec<String>,
     /// Subset of `mutated_files` written since the last passing check.
     unverified_files: Vec<String>,
+    /// Explicit obligations touched during the current user request.
+    touched_obligations: std::collections::HashSet<String>,
+    /// Optional host-supplied probe returning `true` when external user input
+    /// (e.g. daemon steering/follow-up queue) is waiting and must veto a hidden
+    /// verification continuation turn.
+    pending_input_veto: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl std::fmt::Debug for VerificationDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerificationDriver")
+            .field("last_revision", &self.last_revision)
+            .field("is_coordinator", &self.is_coordinator)
+            .field("code_edits", &self.code_edits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for VerificationDriver {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            last_revision: self.last_revision,
+            is_coordinator: self.is_coordinator,
+            last_stop_gate_revision: self.last_stop_gate_revision,
+            stop_gate_sent_this_request: self.stop_gate_sent_this_request,
+            code_edits: self.code_edits,
+            mutated_files: self.mutated_files.clone(),
+            unverified_files: self.unverified_files.clone(),
+            touched_obligations: self.touched_obligations.clone(),
+            pending_input_veto: self.pending_input_veto.clone(),
+        }
+    }
 }
 
 impl VerificationDriver {
@@ -313,7 +375,20 @@ impl VerificationDriver {
             code_edits: CodeEdits::None,
             mutated_files: Vec::new(),
             unverified_files: Vec::new(),
+            touched_obligations: std::collections::HashSet::new(),
+            pending_input_veto: None,
         }
+    }
+
+    /// Install a host-level pending-input veto (e.g. daemon steering/follow-up
+    /// queue) so a queued user message is never bypassed by a hidden reminder.
+    pub fn set_pending_input_veto(&mut self, veto: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.pending_input_veto = Some(veto);
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_input_veto(&self) -> bool {
+        self.pending_input_veto.as_ref().is_some_and(|f| f())
     }
 
     /// Rehydrate from the active branch of a [`SessionManager`].
@@ -378,6 +453,7 @@ impl VerificationDriver {
     pub(crate) fn begin_request(&mut self) {
         self.code_edits = CodeEdits::None;
         self.stop_gate_sent_this_request = false;
+        self.touched_obligations.clear();
     }
 
     /// Offer at most one follow-up per ledger revision AND per user request.
@@ -405,6 +481,14 @@ impl VerificationDriver {
             ) && (self.code_edits == CodeEdits::None
                 || (item.status == ObligationStatus::Stale
                     && self.code_edits == CodeEdits::Checked))
+            {
+                continue;
+            }
+            if !matches!(
+                item.id.as_str(),
+                AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
+            ) && self.code_edits == CodeEdits::None
+                && !self.touched_obligations.contains(&item.id)
             {
                 continue;
             }
@@ -574,6 +658,7 @@ impl VerificationDriver {
                     }
                 }
                 existing.updated_at = ts;
+                self.touched_obligations.insert(id);
                 return self.finalize_mutation(ts, session);
             }
             bail!(
@@ -588,7 +673,7 @@ impl VerificationDriver {
         }
 
         state.obligations.push(VerificationObligation {
-            id,
+            id: id.clone(),
             statement,
             status: ObligationStatus::Pending,
             scope,
@@ -602,6 +687,7 @@ impl VerificationDriver {
             updated_at: ts,
             rest: JsonMap::new(),
         });
+        self.touched_obligations.insert(id);
         self.finalize_mutation(ts, session)
     }
 
@@ -693,6 +779,7 @@ impl VerificationDriver {
             None
         };
         item.artifact_digest = artifact_digest;
+        let touched_id = item.id.clone();
         item.last_result = if had_traceback && passed {
             Some(match observation {
                 Some(obs) => normalize_text(
@@ -705,6 +792,7 @@ impl VerificationDriver {
             observation
         };
         item.updated_at = ts;
+        self.touched_obligations.insert(touched_id);
         if let Some(watched) = watched_for_clear {
             if watched.is_empty() {
                 self.unverified_files.clear();
@@ -774,6 +862,7 @@ impl VerificationDriver {
         };
         let ts = now_ms();
         let mut changed = false;
+        let mut invalidated_ids = Vec::new();
         for item in &mut state.obligations {
             if item.status != ObligationStatus::Passed || item.watch_files.is_empty() {
                 continue;
@@ -785,12 +874,14 @@ impl VerificationDriver {
             if touched {
                 item.status = ObligationStatus::Stale;
                 item.updated_at = ts;
+                invalidated_ids.push(item.id.clone());
                 changed = true;
             }
         }
         if !changed {
             return Ok(None);
         }
+        self.touched_obligations.extend(invalidated_ids);
         Ok(Some(self.finalize_mutation(ts, session)?))
     }
 
@@ -967,7 +1058,7 @@ impl VerificationDriver {
             )
         } else {
             self.unverified_files.clear();
-            if self.code_edits == CodeEdits::Unchecked {
+            if scope == CheckScope::Real && self.code_edits == CodeEdits::Unchecked {
                 self.code_edits = CodeEdits::Checked;
             }
             (

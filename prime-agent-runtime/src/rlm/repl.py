@@ -1006,6 +1006,10 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send({"event": "result", "id": cell_id, "text": result_text})
         if error is not None:
             _send(error)
+        try:
+            file_guard.flush_activity()
+        except Exception:
+            pass
         _send({"event": "done", "id": cell_id, "status": status})
     finally:
         if suppress_token is not None:

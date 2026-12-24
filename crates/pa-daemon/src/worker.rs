@@ -623,6 +623,7 @@ impl Worker {
                         || !core.steering.is_empty()
                         || !core.follow_up.is_empty()
                 });
+                concrete.set_verification_input_veto(Arc::clone(&probe));
                 let sink_core = Arc::clone(&core);
                 let sink_events = events.clone();
                 let sink_notify = Arc::clone(&work_notify);

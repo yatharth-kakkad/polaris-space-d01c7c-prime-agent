@@ -413,6 +413,15 @@ def _looks_like_artifact(value: Any) -> bool:
             if _normalize_label(key) not in _CONTRACT_LABELS
         ):
             return True
+        for key, item in value.items():
+            if _normalize_label(key) in _CONTRACT_LABELS:
+                if isinstance(item, os.PathLike) or (
+                    isinstance(item, str)
+                    and (_looks_like_path(item) or "diff --git " in item)
+                ):
+                    return True
+            elif _looks_like_artifact(item):
+                return True
         if labels & _CONTRACT_LABELS:
             return False
         if labels & _OUTPUT_LABELS:
@@ -430,7 +439,10 @@ def _has_artifact_target(value: Any) -> bool:
     if isinstance(value, str):
         return bool(value.strip())
     if isinstance(value, os.PathLike):
-        return bool(os.fspath(value).strip())
+        raw = os.fspath(value)
+        return isinstance(raw, str) and bool(raw.strip())
+    if isinstance(value, (bytes, bytearray, bool, int, float)):
+        return False
     if isinstance(value, Mapping):
         generic_labels = _ARTIFACT_LABELS | _CONTRACT_LABELS | _OUTPUT_LABELS
         return any(
@@ -446,17 +458,26 @@ def _has_artifact_target(value: Any) -> bool:
 def _format_artifacts_block(artifacts: _ChallengeArtifacts) -> str:
     if artifacts is None:
         return "_None supplied._"
-    if isinstance(artifacts, (str, os.PathLike)):
+    if isinstance(artifacts, os.PathLike):
+        return f"- {os.fspath(artifacts)}"
+    if isinstance(artifacts, str):
         return f"- {artifacts}"
+    if isinstance(artifacts, (bytes, bytearray)):
+        raise TypeError("artifacts must be None, a string or path, a sequence, or a mapping.")
     if isinstance(artifacts, Mapping):
         parts: list[str] = []
         for label, content in artifacts.items():
-            if not isinstance(content, str):
+            if isinstance(content, os.PathLike):
+                content = str(os.fspath(content))
+            elif not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False, indent=2, default=str)
             parts.append(f"### {label}\n```\n{content}\n```")
         return "\n\n".join(parts)
     if isinstance(artifacts, Sequence):
-        return "\n".join(f"- {item}" for item in artifacts)
+        return "\n".join(
+            f"- {os.fspath(item) if isinstance(item, os.PathLike) else item}"
+            for item in artifacts
+        )
     raise TypeError("artifacts must be None, a string or path, a sequence, or a mapping.")
 
 

@@ -1158,6 +1158,11 @@ pub async fn create_session_for_client(
                     // Follow-ups run only when the loop would otherwise finish. The
                     // embedding owns the separate autonomous continuation hook.
                     let mut verification = verification.lock().await;
+                    if steering.as_ref().is_some_and(|probe| probe())
+                        || verification.has_pending_input_veto()
+                    {
+                        return Ok(false);
+                    }
                     let agent = agent_slot
                         .lock()
                         .expect("agent slot lock")
@@ -1216,7 +1221,28 @@ pub async fn create_session_for_client(
                         pa_agent::types::AgentEvent::MessageEnd { message }
                             if message.role() == "user" =>
                         {
-                            verify_driver.lock().await.begin_request();
+                            let is_autonomous = match message {
+                                pa_agent::types::AgentMessage::Standard(
+                                    pa_agent::types::Message::User(u),
+                                ) => match &u.content {
+                                    pa_agent::types::UserContent::Text(s) => {
+                                        s.trim_start().starts_with("[autonomous-continuation")
+                                    }
+                                    pa_agent::types::UserContent::Parts(parts) => {
+                                        parts.iter().any(|p| match p {
+                                            pa_agent::types::UserPart::Text(tc) => tc
+                                                .text
+                                                .trim_start()
+                                                .starts_with("[autonomous-continuation"),
+                                            _ => false,
+                                        })
+                                    }
+                                },
+                                _ => false,
+                            };
+                            if !is_autonomous {
+                                verify_driver.lock().await.begin_request();
+                            }
                         }
                         pa_agent::types::AgentEvent::ToolExecutionStart {
                             tool_call_id,
@@ -1510,6 +1536,18 @@ impl SessionEngine {
     pub fn set_verification_mutation_hook(&self, hook: super::runtime::VerificationMutationHook) {
         self.verification_runtime
             .set_verification_mutation_hook(hook);
+    }
+
+    /// Install a host-level pending-input veto on the verification stop gate so
+    /// queued human follow-ups are never bypassed by a hidden verification turn.
+    pub async fn set_verification_input_veto(
+        &self,
+        veto: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) {
+        self.verification_driver
+            .lock()
+            .await
+            .set_pending_input_veto(veto);
     }
 
     /// After a model switch, the `model.info` handler, the usage

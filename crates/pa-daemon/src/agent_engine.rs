@@ -346,6 +346,8 @@ pub struct AgentSessionEngine {
     pub(crate) self_weak: std::sync::Mutex<Option<std::sync::Weak<AgentSessionEngine>>>,
     pub(crate) autonomous_queue_purge:
         std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    pub(crate) verification_input_veto:
+        std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// The session's live working directory, shared with the MCP user-servers
     /// closure so a [`SessionEngine::set_cwd`] rebind is visible to it.
     cwd: std::sync::Arc<std::sync::RwLock<std::path::PathBuf>>,
