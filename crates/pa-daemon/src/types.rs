@@ -263,6 +263,10 @@ pub struct AgentConnectionState {
     pub thinking_level: String,
     pub service_tier: String,
     pub available_thinking_levels: Vec<String>,
+    #[serde(default)]
+    pub subagent_model: Option<String>,
+    #[serde(default)]
+    pub subagent_model_supported: bool,
     pub is_streaming: bool,
     pub is_compacting: bool,
     pub is_bash_running: bool,

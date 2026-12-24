@@ -92,6 +92,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "export_jsonl"
         | "get_rlm_max_depth_status"
         | "set_rlm_max_depth"
+        | "set_subagent_model"
         | "get_session_context"
         | "get_session_tree"
         | "get_user_messages_for_forking"
@@ -204,6 +205,7 @@ mod tests {
             "get_state",
             "get_last_assistant_text",
             "start_side_question",
+            "set_subagent_model",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
@@ -250,6 +252,7 @@ mod tests {
             "send_message",
             "compact",
             "set_model",
+            "set_subagent_model",
             "clear_queue",
             "rename",
             "prepare_update_restart",

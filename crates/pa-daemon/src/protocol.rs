@@ -144,6 +144,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "set_session_name",
     "get_rlm_max_depth_status",
     "set_rlm_max_depth",
+    "set_subagent_model",
     "rename_saved_session",
     "delete_saved_session",
     "get_session_context",
@@ -378,6 +379,8 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "file_activity_events",
                 "subagent_lifecycle_events",
                 "session_model_control",
+                "set_subagent_model",
+                "session_subagent_model",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -914,6 +917,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::SetRlmMaxDepth {
             active_session_id, ..
         }
+        | DaemonCommand::SetSubagentModel {
+            active_session_id, ..
+        }
         | DaemonCommand::GetSessionContext {
             active_session_id, ..
         }
@@ -1121,6 +1127,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::SetSessionName { .. } => "set_session_name",
         DaemonCommand::GetRlmMaxDepthStatus { .. } => "get_rlm_max_depth_status",
         DaemonCommand::SetRlmMaxDepth { .. } => "set_rlm_max_depth",
+        DaemonCommand::SetSubagentModel { .. } => "set_subagent_model",
         DaemonCommand::RenameSavedSession { .. } => "rename_saved_session",
         DaemonCommand::DeleteSavedSession { .. } => "delete_saved_session",
         DaemonCommand::GetSessionContext { .. } => "get_session_context",
@@ -1452,5 +1459,52 @@ mod tests {
             String::from_utf8(response_line_bytes(&shapes[0])).unwrap(),
             "{\"id\":\"k1\",\"type\":\"response\",\"command\":\"compact\",\"success\":true,\"data\":{\"x\":1}}"
         );
+    }
+
+    #[test]
+    fn set_subagent_model_is_session_scoped_and_advertised() {
+        for (command, expected_model) in [
+            (
+                json!({"type":"set_subagent_model","activeSessionId":"session","model":"auto"}),
+                Some("auto"),
+            ),
+            (
+                json!({"type":"set_subagent_model","activeSessionId":"session","model":"inherit"}),
+                Some("inherit"),
+            ),
+            (
+                json!({"type":"set_subagent_model","activeSessionId":"session","model":null}),
+                None,
+            ),
+            (
+                json!({"type":"set_subagent_model","activeSessionId":"session"}),
+                None,
+            ),
+        ] {
+            let line = json!({
+                "type": "command",
+                "id": "c1",
+                "protocol": current_protocol_info(),
+                "command": command,
+            })
+            .to_string();
+            let parsed = parse_daemon_command_line(&line).unwrap();
+            assert_eq!(command_type_name(&parsed.command), "set_subagent_model");
+            assert_eq!(command_active_session_id(&parsed.command), Some("session"));
+            if let DaemonCommand::SetSubagentModel { model, .. } = parsed.command {
+                assert_eq!(model.as_deref(), expected_model);
+            } else {
+                panic!("expected SetSubagentModel variant");
+            }
+        }
+        assert!(pa_types::daemon::is_session_plane_daemon_command(
+            "set_subagent_model"
+        ));
+        assert!(pa_types::daemon::is_daemon_mutating_command(
+            "set_subagent_model"
+        ));
+        let caps = default_server_capabilities();
+        assert!(caps.contains(&"set_subagent_model".to_string()));
+        assert!(caps.contains(&"session_subagent_model".to_string()));
     }
 }

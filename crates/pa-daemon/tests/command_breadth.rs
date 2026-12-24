@@ -329,6 +329,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "set_rlm_max_depth", "activeSessionId": "sess", "maxDepth": 2}"#,
     ),
     (
+        "set_subagent_model",
+        r#"{"type": "set_subagent_model", "activeSessionId": "sess", "model": "auto"}"#,
+    ),
+    (
         "rename_saved_session",
         r#"{"type": "rename_saved_session", "sessionPath": "/tmp/x.jsonl", "name": "x"}"#,
     ),

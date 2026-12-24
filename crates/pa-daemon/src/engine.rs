@@ -604,6 +604,17 @@ pub trait SessionEngine: Send + Sync {
         Ok(json!({ "maxDepth": max_depth, "source": "chat", "globalSaved": false }))
     }
 
+    /// Current session-level subagent model override (`"auto"`, `"inherit"`, or
+    /// `"provider/model-id"`), when set.
+    fn subagent_model(&self) -> Option<String> {
+        None
+    }
+
+    /// Update or clear the session-level subagent model override.
+    fn set_subagent_model(&self, model: Option<String>) {
+        let _ = model;
+    }
+
     /// Generate a concise title for a newly-started unnamed root chat from its
     /// first user prompt (best-effort; returns `None` on failure or when
     /// unsupported). The default returns `None` so offline/scripted test

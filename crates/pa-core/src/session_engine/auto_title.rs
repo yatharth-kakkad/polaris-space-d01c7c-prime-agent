@@ -14,9 +14,10 @@ use super::auxiliary_model::{
     resolve_auxiliary_model, session_fallback_with_headers, AuxiliaryModelContext,
 };
 
-const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate an ultra-concise 2-4 word chat title (max 36 characters) capturing the core topic. Reply with only the title in plain text—no quotes, markdown, filler words, or trailing punctuation.";
+const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate an ultra-concise 1 to 3 word chat title (strictly 1-3 words, no more, no less; max 36 characters) capturing the core topic. Reply with only the title in plain text—no quotes, markdown, filler words, or trailing punctuation.";
 
 const MAX_TITLE_CHARS: usize = 36;
+const MAX_TITLE_WORDS: usize = 3;
 const MAX_PROMPT_CHARS: usize = 1_200;
 const AUTO_TITLE_REQUIRED_CONTEXT_TOKENS: u64 = 2_000;
 const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,8 +79,8 @@ pub fn should_auto_title_prompt(message: &str) -> bool {
 
 /// Normalize a raw model-generated title into a short, clean single-line
 /// session name: first non-empty line, markdown/quote/prefix wrappers
-/// stripped, whitespace collapsed, trailing sentence punctuation removed,
-/// and truncated to at most 60 characters on a word boundary.
+/// stripped, whitespace collapsed, capped to 1–3 words and at most 36
+/// characters on a word boundary, with trailing punctuation removed.
 #[must_use]
 pub fn sanitize_auto_title(raw: &str) -> Option<String> {
     let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -130,16 +131,19 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
         }
     }
 
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
+    let capped_words = s
+        .split_whitespace()
+        .take(MAX_TITLE_WORDS)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if capped_words.is_empty() {
         return None;
     }
 
-    let truncated = truncate_on_word_boundary(&collapsed, MAX_TITLE_CHARS);
-    let cleaned = truncated
-        .trim()
-        .trim_end_matches(['.', '!', '?', ':', ';', ','])
-        .trim();
+    let truncated = truncate_on_word_boundary(&capped_words, MAX_TITLE_CHARS);
+    let cleaned = truncated.trim().trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | '!' | '?' | ':' | ';' | ',' | '-' | '–' | '—' | '/')
+    });
     if cleaned.is_empty() {
         None
     } else {
@@ -297,7 +301,7 @@ mod tests {
     fn sanitize_strips_quotes_backticks_and_markdown_prefixes() {
         assert_eq!(
             sanitize_auto_title("\"Fix login redirect loop.\""),
-            Some("Fix login redirect loop".to_string())
+            Some("Fix login redirect".to_string())
         );
         assert_eq!(
             sanitize_auto_title("'Debug OAuth refresh!'"),
@@ -309,7 +313,7 @@ mod tests {
         );
         assert_eq!(
             sanitize_auto_title("### Title: Fix daemon startup race:"),
-            Some("Fix daemon startup race".to_string())
+            Some("Fix daemon startup".to_string())
         );
         assert_eq!(
             sanitize_auto_title("- **Add auto-rename support**;"),
@@ -333,8 +337,40 @@ mod tests {
     #[test]
     fn sanitize_preserves_internal_apostrophes() {
         assert_eq!(
-            sanitize_auto_title("Don't break user's session."),
-            Some("Don't break user's session".to_string())
+            sanitize_auto_title("Fix user's session."),
+            Some("Fix user's session".to_string())
+        );
+    }
+
+    #[test]
+    fn sanitize_strictly_caps_titles_to_one_to_three_words() {
+        assert_eq!(
+            sanitize_auto_title("Authentication"),
+            Some("Authentication".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("OAuth Refresh"),
+            Some("OAuth Refresh".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("Subagent Model Routing"),
+            Some("Subagent Model Routing".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("Fix flaky daemon worker reconnect loop"),
+            Some("Fix flaky daemon".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("OAuth Refresh — Token Expiry Bug"),
+            Some("OAuth Refresh".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("Daemon / Worker : Socket Race"),
+            Some("Daemon / Worker".to_string())
+        );
+        assert_eq!(
+            sanitize_auto_title("Worker Socket / Reconnect Bug"),
+            Some("Worker Socket".to_string())
         );
     }
 
@@ -345,15 +381,15 @@ mod tests {
         assert_eq!(sanitize_auto_title("\"\"..."), None);
         assert_eq!(sanitize_auto_title("Title:   "), None);
         assert_eq!(sanitize_auto_title("###   "), None);
+        assert_eq!(sanitize_auto_title("— / :"), None);
     }
 
     #[test]
     fn sanitize_truncates_on_word_boundary_at_36_chars() {
-        let long =
-            "Investigate intermittent timeout when reconnecting to the supervisor socket after sleep";
+        let long = "Investigate intermittent reconnection";
         let title = sanitize_auto_title(long).expect("non-empty title");
         assert!(title.chars().count() <= MAX_TITLE_CHARS);
-        assert_eq!(title, "Investigate intermittent timeout");
+        assert_eq!(title, "Investigate intermittent");
     }
 
     #[test]

@@ -106,6 +106,8 @@ impl Worker {
             // a non-reasoning model reports ["off"], which the client treats as no
             // thinking surface.
             available_thinking_levels: inputs.available_thinking_levels,
+            subagent_model: inputs.subagent_model,
+            subagent_model_supported: true,
             is_bash_running: inputs.is_bash_running,
             retry_attempt: 0,
             steering_mode: core.steering_mode.clone(),
@@ -678,6 +680,7 @@ pub(crate) struct ConnectionStateInputs {
     model: Option<Value>,
     thinking_level: String,
     available_thinking_levels: Vec<String>,
+    subagent_model: Option<String>,
     is_bash_running: bool,
     goal: Value,
     model_context_window: Option<u64>,
@@ -715,6 +718,7 @@ impl ConnectionStateInputs {
             available_thinking_levels: details
                 .available_thinking_levels
                 .unwrap_or_else(|| vec!["off".to_string()]),
+            subagent_model: engine.subagent_model(),
             is_bash_running: user_bash.is_running(),
             goal: engine.goal_state_value(),
             model_context_window: details.model_context_window,

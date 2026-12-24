@@ -249,3 +249,118 @@ async fn enabled_routing_empty_pool_falls_back_to_parent_model() {
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("parent-model"));
 }
+
+#[tokio::test]
+async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let router_hits = Arc::new(AtomicUsize::new(0));
+    let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router_addr = router_listener.local_addr().unwrap();
+    let hits_clone = Arc::clone(&router_hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = router_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4_096];
+            let _ = stream.read(&mut buf).await;
+            let sse = concat!(
+                r#"data: {"id":"1","object":"chat.completion.chunk","#,
+                r#""choices":[{"index":0,"delta":{"role":"assistant","#,
+                r#""content":"{\"tier\":\"low\",\"model\":\"testroute/low-non-reasoning\"}"},"#,
+                r#""finish_reason":"stop"}]}"#,
+                "\n\n",
+                "data: [DONE]\n\n"
+            );
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let env = tempfile::tempdir().unwrap();
+    let agent_dir = env.path().join("agent");
+    let cwd = env.path().join("work");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "testroute": {
+                    "baseUrl": format!("http://{router_addr}"),
+                    "apiKey": "test-route-key",
+                    "api": "openai-completions",
+                    "models": [
+                        { "id": "parent-model", "name": "Parent Model", "reasoning": true, "contextWindow": 200_000 },
+                        { "id": "explicit-model", "name": "Explicit Model", "reasoning": false, "contextWindow": 128_000 },
+                        { "id": "low-non-reasoning", "name": "Low Non-Reasoning", "reasoning": false, "contextWindow": 128_000 },
+                        { "id": "router-model", "name": "Router Model", "reasoning": false, "contextWindow": 128_000 }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. "auto" routes per-spawn even when settings `subagentRouting.enabled == false`.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "subagentRouting": {
+                "enabled": false,
+                "routerModel": "testroute/router-model",
+                "tiers": { "low": ["testroute/low-non-reasoning"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (sessions, mut seen_rx) =
+        setup_sessions(&agent_dir, &cwd, Some("max"), Some("auto")).await;
+    sessions
+        .spawn(spawn_req("worker-auto", None))
+        .await
+        .expect("spawn with auto mode");
+    let created = seen_rx.recv().await.expect("create command");
+    assert_eq!(created["config"]["provider"], json!("testroute"));
+    assert_eq!(created["config"]["model"], json!("low-non-reasoning"));
+    assert_eq!(created["config"]["thinking"], json!("off"));
+    assert_eq!(router_hits.load(Ordering::SeqCst), 1);
+
+    // Explicit per-spawn `request.model` always wins over session "auto".
+    sessions
+        .spawn(spawn_req("worker-explicit-over-auto", Some("testroute/explicit-model")))
+        .await
+        .expect("spawn explicit over auto");
+    let created = seen_rx.recv().await.expect("create command");
+    assert_eq!(created["config"]["model"], json!("explicit-model"));
+    assert_eq!(router_hits.load(Ordering::SeqCst), 1);
+
+    // 2. "inherit" inherits parent model immediately even when `subagentRouting.enabled == true`.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        json!({
+            "subagentRouting": {
+                "enabled": true,
+                "routerModel": "testroute/router-model",
+                "tiers": { "low": ["testroute/low-non-reasoning"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sessions.set_subagent_model(Some("inherit".to_string()));
+    sessions
+        .spawn(spawn_req("worker-inherit", None))
+        .await
+        .expect("spawn with inherit mode");
+    let created = seen_rx.recv().await.expect("create command");
+    assert_eq!(created["config"]["provider"], json!("testroute"));
+    assert_eq!(created["config"]["model"], json!("parent-model"));
+    assert_eq!(router_hits.load(Ordering::SeqCst), 1);
+}

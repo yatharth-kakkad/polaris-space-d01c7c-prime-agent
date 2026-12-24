@@ -203,6 +203,7 @@ impl Worker {
             // The engine call blocks on the engine runtime, so it
             // runs on a blocking thread like every other engine call.
             "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
+            "set_subagent_model" => self.handle_set_subagent_model(payload).await,
             "acquire_session_input_pause" => self.handle_acquire_session_input_pause(payload),
             "release_session_input_pause" => self.handle_release_session_input_pause(payload),
             "cancel_prompt_admission" => self.handle_cancel_prompt_admission(payload),
@@ -515,6 +516,11 @@ impl Worker {
         // with a detached cell (or a queued completion) is not idle, and the
         // parent's busy check reads the count.
         if let Some(object) = data.as_object_mut() {
+            object.insert(
+                "subagentModel".to_string(),
+                json!(self.engine.subagent_model()),
+            );
+            object.insert("subagentModelSupported".to_string(), json!(true));
             object.insert(
                 "recoveryReviewRequired".to_string(),
                 json!(recovery_review_required),

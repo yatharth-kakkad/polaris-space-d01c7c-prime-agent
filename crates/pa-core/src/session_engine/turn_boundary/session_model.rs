@@ -489,12 +489,14 @@ fn parse_set_model_request(data: &Value) -> anyhow::Result<ParsedSetModelRequest
                 )
             {
                 Some(SubagentModelChange::Clear)
+            } else if trimmed.eq_ignore_ascii_case("auto") {
+                Some(SubagentModelChange::Set("auto".to_string()))
             } else {
                 Some(SubagentModelChange::Set(trimmed.to_string()))
             }
         }
         Some(_) => anyhow::bail!(
-            "rlm.session.set_model subagent_model must be a \"provider/model\" string, \"inherit\", or null"
+            "rlm.session.set_model subagent_model must be a \"provider/model\" string, \"auto\", \"inherit\", or null"
         ),
     };
 
@@ -852,6 +854,11 @@ impl TurnBoundaryRequests {
                     let resolved_subagent_model = match parsed.subagent_model {
                         None => None,
                         Some(SubagentModelChange::Clear) => Some(SubagentModelChange::Clear),
+                        Some(SubagentModelChange::Set(reference))
+                            if reference.eq_ignore_ascii_case("auto") =>
+                        {
+                            Some(SubagentModelChange::Set("auto".to_string()))
+                        }
                         Some(SubagentModelChange::Set(reference)) => {
                             let agent_dir = config.agent_dir.clone();
                             let cwd = config.cwd.clone();
@@ -1305,6 +1312,17 @@ mod tests {
         .unwrap();
         assert_eq!(cleared["status"], "applied");
         assert_eq!(cleared["current"]["subagent_model"], Value::Null);
+
+        // Setting subagent_model to "AUTO" normalizes case-insensitively to "auto".
+        let auto_mode = call(
+            &handlers,
+            "rlm.session.set_model",
+            json!({ "subagent_model": "AUTO" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_mode["status"], "applied");
+        assert_eq!(auto_mode["current"]["subagent_model"], "auto");
     }
 
     #[tokio::test]

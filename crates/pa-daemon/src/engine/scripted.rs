@@ -39,6 +39,7 @@ pub struct ScriptedEngine {
     /// model-dependent client behavior — the Anthropic subscription
     /// warning's provider gate — opts in).
     model: Option<Value>,
+    subagent_model: std::sync::Mutex<Option<String>>,
 }
 
 /// A scripted thread goal (the post-compaction goal-continue fixture):
@@ -168,6 +169,7 @@ impl ScriptedEngine {
             branch_summary,
             goal,
             model,
+            subagent_model: std::sync::Mutex::new(None),
         })
     }
 
@@ -224,6 +226,20 @@ impl SessionEngine for ScriptedEngine {
     /// message rows only.
     fn model_metadata(&self) -> Option<Value> {
         self.model.clone()
+    }
+
+    fn subagent_model(&self) -> Option<String> {
+        self.subagent_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_subagent_model(&self, model: Option<String>) {
+        *self
+            .subagent_model
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = model;
     }
 
     /// The scripted thread goal's state, or the empty state (no goal

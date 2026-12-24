@@ -65,28 +65,23 @@ const DEFAULT_OPENROUTER_DECISIONS_BASE_URL: &str = "https://openrouter.ai";
 /// `"openrouter"` API key is present (without a direct `"typesafe"` key).
 const DEFAULT_OPENROUTER_JEV_MODEL_ID: &str = "typesafe/jev-1.16";
 
-/// Instructions for Stage 1 (tier budgeting) in the single-shot System One / Decisions request.
-const TYPESAFE_TIER_INSTRUCTIONS: &str = "Choose the MINIMUM sufficient cost/capability tier for \
-this subagent task. Be strictly cost-conscious: default to 'low' or 'mid'. Reserve 'high' ONLY \
-as a rare exception when the core task is genuinely irreducible, deeply subtle work (e.g. \
-cryptographic/auth exploits, kernel/daemon deadlock & race proofs, cross-process wire protocol \
-invariants, or novel system architecture) that a strong mid-tier model would miss. Standard \
-code/UI/docs/scripts/CLI/packaging audits, read-only scans, tests, and routine sub-tasks belong \
-in 'low' or 'mid' even if boilerplate guidelines mention security or red-teaming.";
+/// Instructions for Stage 1 (task-driven tier matching) in the single-shot System One / Decisions request.
+const TYPESAFE_TIER_INSTRUCTIONS: &str = "Match the capability tier genuinely to what this \
+subagent task requires. Do not downgrade genuinely hard, subtle, or high-stakes tasks just to cut \
+cost, and do not assign 'high' to routine mechanical tasks where 'low' or 'mid' handles them \
+cleanly. Base the decision on the actual work requested rather than incidental boilerplate \
+keywords.";
 
-const TIER_CRITERION_LOW: &str = "Routine, mechanical, or bounded read-only work: docs/README/\
-changelog checks, scripts/packaging/release audits, CLI/TUI flag checks, simple lookups, \
-file/log counting, formatting, boilerplate edits, or straightforward summaries.";
+const TIER_CRITERION_LOW: &str = "Routine, mechanical, or bounded read-only work: docs/changelog/\
+README checks, formatting, simple lookups, counting, boilerplate edits, or straightforward \
+summaries.";
 
-const TIER_CRITERION_MID: &str = "Standard substantive engineering or research: UI/React/CSS/\
-panel audits, state-store/desktop-feature reviews, web/literature research, writing unit tests, \
-targeted bug fixes, or single-subsystem code/API audits (e.g. write/spaces/artifacts/skills/\
-python runtime).";
+const TIER_CRITERION_MID: &str = "Standard substantive engineering: single-subsystem code/UI/API \
+work, targeted bug fixes, research, refactoring, or writing tests.";
 
-const TIER_CRITERION_HIGH: &str = "RARE — genuinely hard, subtle, or high-stakes core work ONLY: \
-core daemon concurrency/locking/deadlock/process-lifecycle audits, cross-repo binary/IPC/\
-wire-protocol seam invariants, remote-relay/auth/sandbox security surfaces, or complex \
-multi-subsystem architecture/formal proofs.";
+const TIER_CRITERION_HIGH: &str = "Demanding reasoning, subtle debugging, concurrency/lifecycle/\
+security/correctness work, cross-repo or multi-subsystem architecture, complex synthesis, or \
+high-stakes audits where frontier capability measurably improves accuracy and efficiency.";
 
 /// Instructions for Stage 2 (within-tier model affinity) in the same single-shot request.
 const TYPESAFE_WITHIN_TIER_INSTRUCTIONS: &str = "Pick the single best model WITHIN this tier for \

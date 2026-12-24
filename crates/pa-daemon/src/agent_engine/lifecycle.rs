@@ -131,6 +131,9 @@ impl AgentSessionEngine {
         let initial_subagent_model =
             pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir)
                 .get_subagent_default_model();
+        if let Some(children) = &children {
+            children.set_subagent_model(initial_subagent_model.clone());
+        }
         let engine = Self {
             runtime,
             config,

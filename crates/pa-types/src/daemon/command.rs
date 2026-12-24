@@ -1222,6 +1222,15 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    SetSubagentModel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     RenameSavedSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1530,5 +1539,21 @@ mod tests {
             r#"{"type":"deactivate_skill_trigger","activeSessionId":"s1","triggerId":"offload"}"#,
         );
         rt::<DaemonCommand>(r#"{"type":"list_skill_triggers","activeSessionId":"s1"}"#);
+    }
+
+    #[test]
+    fn set_subagent_model_roundtrip() {
+        rt::<DaemonCommand>(
+            r#"{"type":"set_subagent_model","activeSessionId":"s1","model":"auto"}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"set_subagent_model","activeSessionId":"s1","model":"inherit"}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"set_subagent_model","activeSessionId":"s1","model":"anthropic/claude-sonnet-4-6"}"#,
+        );
+        rt::<DaemonCommand>(
+            r#"{"type":"set_subagent_model","activeSessionId":"s1","model":null}"#,
+        );
     }
 }

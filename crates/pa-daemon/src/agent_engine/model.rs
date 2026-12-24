@@ -370,7 +370,8 @@ impl AgentSessionEngine {
         *self.subagent_effort.read().expect("subagent effort lock")
     }
 
-    /// Current session-level subagent model override (`provider/model-id`), if set.
+    /// Current session-level subagent model override (`"auto"`, `"inherit"`, or
+    /// `"provider/model-id"`), if set.
     #[must_use]
     pub fn subagent_model(&self) -> Option<String> {
         self.subagent_model

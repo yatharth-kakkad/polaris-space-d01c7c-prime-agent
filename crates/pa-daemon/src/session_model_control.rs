@@ -59,6 +59,7 @@ pub(crate) fn session_state_event_value(state: &SessionModelState) -> Value {
         "thinkingLevel": state.thinking.wire_name(),
         "availableThinkingLevels": state.available_thinking_levels,
         "subagentModel": state.subagent_model,
+        "subagentModelSupported": true,
         "subagentDepth": state.subagent_depth,
         "serviceTier": service_tier_wire_name(state.service_tier),
     })

@@ -1499,6 +1499,14 @@ impl SessionEngine for AgentSessionEngine {
         Ok(result)
     }
 
+    fn subagent_model(&self) -> Option<String> {
+        AgentSessionEngine::subagent_model(self)
+    }
+
+    fn set_subagent_model(&self, model: Option<String>) {
+        AgentSessionEngine::set_subagent_model(self, model);
+    }
+
     fn run_prompt(
         &self,
         _prompt_index: usize,
