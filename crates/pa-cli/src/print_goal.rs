@@ -1448,9 +1448,10 @@ mod tests {
             .append_message(pa_types::session::AgentMessage::User(
                 pa_types::ai::UserMessage {
                     content: pa_types::ai::UserContent::Text(
-                        // A large history turn: it crosses the reserve headroom on the crossing
-                        // turn's request estimate, and the compaction summarizes it away.
-                        String::from("a resumed history turn ") + &"x".repeat(60000),
+                        // The previous assistant's zero usage anchors the pre-turn check.
+                        // On the next request, history alone crosses 25,904 faux tokens
+                        // (four chars per token), independent of the default prompt size.
+                        String::from("a resumed history turn ") + &"x".repeat(4 * 26_000),
                     ),
                     timestamp: 1,
                     rest: serde_json::Map::default(),
@@ -1500,7 +1501,8 @@ mod tests {
                     subagent_effort: None,
                     stream_fn: Some(stream_fn),
                     tools: Vec::new(),
-                    custom_system_prompt: None,
+                    // Keep the synthetic request within the 32k model window.
+                    custom_system_prompt: Some("Finish the goal.".to_string()),
                     prompt_guidelines: Vec::new(),
                     session_manager: Some(session_manager),
                     extra_host_handlers: None,

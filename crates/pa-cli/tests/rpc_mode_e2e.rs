@@ -363,6 +363,21 @@ fn rpc_prompt_streams_events_after_the_response() {
 }
 
 #[test]
+fn rpc_prompt_keeps_model_reads_without_advertising_children() {
+    let script = turn_script(&json!([{ "systemPrompt": true }]));
+    let mut client = RpcChild::spawn(&["--mode", "rpc", "--no-session"], &script);
+    let response = client.request(&json!({ "type": "prompt", "message": "hi" }));
+    assert_eq!(response["success"], true, "{response}");
+    client.wait_event("agent_end", TIMEOUT);
+    let reply = client.request(&json!({ "type": "get_last_assistant_text" }));
+    let prompt = reply["data"]["text"].as_str().unwrap();
+    assert!(prompt.contains("rlm.session.get_model("));
+    assert!(!prompt.contains("rlm.spawn("));
+    assert!(!prompt.contains("rlm.create_session("));
+    client.drain_stderr();
+}
+
+#[test]
 fn rpc_parse_and_unknown_command_errors() {
     let mut client = RpcChild::spawn(
         &["--mode", "rpc", "--no-session"],

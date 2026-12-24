@@ -97,8 +97,8 @@ pub(crate) struct CreateSessionResources {
     pub(crate) skill_triggers: Vec<pa_types::skill_triggers::SkillTriggerSpec>,
     pub(crate) prompt_templates: Vec<String>,
     pub(crate) autonomous: Option<pa_core::autonomous::AgentAutonomousConfig>,
-    /// The creating client's mode (`interactive`, `acp`, ...) for the
-    /// session's telemetry; absent reports `unknown` (TS parity).
+    /// The creating client's mode, independent of telemetry opt-out. Print,
+    /// JSON, ACP and A2A clients cannot answer structured user questions.
     pub(crate) execution_mode: Option<String>,
 }
 

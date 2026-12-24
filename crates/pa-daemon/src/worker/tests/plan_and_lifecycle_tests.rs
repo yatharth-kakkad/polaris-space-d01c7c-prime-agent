@@ -4,13 +4,11 @@ use pa_core::session_engine::rlm_host::RlmChildResult;
 use pa_types::daemon::DaemonOutbound;
 use pa_types::plan::{PlanStepStatus, PlanUpdatedBy, PLAN_STATE_CUSTOM_TYPE};
 
-async fn created_persisted_worker(
+fn worker_with_script(
     dir: &std::path::Path,
     active_session_id: &str,
-    session_file: Option<&std::path::Path>,
-) -> std::sync::Arc<Worker> {
-    let cwd = dir.join("workspace");
-    std::fs::create_dir_all(&cwd).unwrap();
+    script: Value,
+) -> Arc<Worker> {
     let config = WorkerConfig {
         socket_path: dir.join(format!("{active_session_id}.sock")),
         supervisor_socket_path: std::path::PathBuf::new(),
@@ -20,9 +18,19 @@ async fn created_persisted_worker(
         agent_dir: dir.join("agent"),
         recovery_journal_path: dir.join(format!("{active_session_id}-recovery.jsonl")),
         telemetry_disabled: Some(true),
-        script: Some(json!({ "responses": ["ack"] })),
+        script: Some(script),
     };
-    let worker = std::sync::Arc::new(Worker::new(config, None));
+    Arc::new(Worker::new(config, /*registration*/ None))
+}
+
+async fn created_persisted_worker(
+    dir: &std::path::Path,
+    active_session_id: &str,
+    session_file: Option<&std::path::Path>,
+) -> std::sync::Arc<Worker> {
+    let cwd = dir.join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let worker = worker_with_script(dir, active_session_id, json!({ "responses": ["ack"] }));
     let sessions_dir = dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
     let mut create_payload = json!({
@@ -51,6 +59,41 @@ fn drain_outbound(
         }
     }
     frames
+}
+
+// The worker registers an ask handler in each mode. Only the interactive
+// client can answer, regardless of whether the worker installed telemetry.
+#[allow(clippy::await_holding_lock)] // The faux registry is process-global for the whole build.
+#[tokio::test]
+async fn daemon_prompt_only_offers_questions_to_interactive_clients() {
+    let _faux = crate::agent_engine::tests::FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for mode in ["interactive", "print", "json", "acp", "a2a"] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = json!({ "engine": "faux", "responses": ["ack"] });
+        let worker = worker_with_script(dir.path(), mode, script);
+        let created = worker
+            .dispatch(
+                "create",
+                &json!({ "cwd": dir.path(), "noSession": true, "executionMode": mode }),
+            )
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+        let response = worker.dispatch("get_system_prompt", &json!({})).await;
+        assert!(response.success, "prompt read failed: {response:?}");
+        let data = response.data.unwrap();
+        let prompt = data["systemPrompt"].as_str().unwrap();
+        assert!(prompt.contains("rlm.create_session("), "{mode}");
+        assert_eq!(prompt.contains("rlm.ask("), mode == "interactive", "{mode}");
+        assert_eq!(
+            prompt.contains("plain-text clarification question"),
+            mode != "interactive",
+            "{mode}"
+        );
+        let killed = worker.dispatch("kill", &json!({})).await;
+        assert!(killed.success, "kill failed: {killed:?}");
+    }
 }
 
 #[tokio::test]

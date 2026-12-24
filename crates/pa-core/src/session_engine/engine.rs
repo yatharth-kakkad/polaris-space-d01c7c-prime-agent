@@ -10,6 +10,7 @@ use pa_agent::stream::StreamFn;
 use pa_agent::types::{Model, ThinkingLevel};
 use pa_types::ai::PYTHON_TOOL_NAME;
 
+use crate::prompts::HostCapabilities;
 use crate::resources::{load_resources, ResourceLoaderOptions};
 use crate::session::manager::SessionManager;
 use crate::skills::PromptTemplate;
@@ -21,6 +22,66 @@ use super::{AgentSession, PromptOptions, PromptOutcome};
 /// server; the settle is off every user-visible path, so the bound only
 /// keeps the background task from outliving a wedged server forever).
 const MCP_SETTLE_PER_SERVER_TIMEOUT_MS: u64 = 10_000;
+
+/// The client consuming a session's answers. A print client may be attached
+/// to a supervisor or running in-process; the kernel registrations alone
+/// cannot distinguish those cases from an interactive daemon session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptClient {
+    Supervisor { interactive_questions: bool },
+    InlinePrint,
+    Rpc,
+}
+
+impl PromptClient {
+    fn capabilities(
+        self,
+        handlers: &crate::kernel::shared::HostRequestHandlers,
+        child_host: Option<&dyn super::rlm_host::RlmSubagentHost>,
+        emit: Option<&super::rlm_host::RlmProgressNoteEmit>,
+        artifacts: Option<&Path>,
+    ) -> HostCapabilities {
+        let has = |name: &str| handlers.get(name).is_some();
+        let supervisor = matches!(self, Self::Supervisor { .. });
+        // The shared bridge registers these even for NoRlmChildren. The
+        // inline host can spawn but cannot create roots or read transcripts.
+        let children = self != Self::Rpc && child_host.is_some();
+        HostCapabilities {
+            daemonless: !supervisor,
+            spawn: children && has("rlm.run"),
+            create_session: supervisor && children && has("rlm.create_session"),
+            transcript: supervisor && children && has("rlm.session.messages"),
+            family_transcript: has("agent_observe.session_messages"),
+            message: has("agent_message.send"),
+            observe: has("agent_observe.list")
+                && has("agent_observe.get")
+                && has("agent_observe.recent"),
+            progress_relay: emit.is_some() && has("rlm.progress.note"),
+            ask: matches!(
+                self,
+                Self::Supervisor {
+                    interactive_questions: true
+                }
+            ) && has(super::user_question::ASK_REQUEST_TYPE),
+            inbox: has(super::inbox::INBOX_READ_REQUEST_TYPE)
+                && has(super::inbox::INBOX_COUNT_REQUEST_TYPE),
+            // Only a supervisor consumes a busy session's queued model change.
+            set_model: supervisor && has("rlm.session.set_model"),
+            heartbeat: has("rlm_heartbeat.create")
+                && has("rlm_heartbeat.list")
+                && has("rlm_heartbeat.update")
+                && has("rlm_heartbeat.delete"),
+            compact: has("compact.run") && has("compact.status"),
+            refine: has("refine.run") && has("refine.status"),
+            local_harness: artifacts.is_some(),
+            // Match RLM_SESSION_ID in runtime_wiring, not the display log.
+            persistent_shell: cfg!(unix)
+                && artifacts
+                    .and_then(Path::file_name)
+                    .is_some_and(|id| !id.is_empty()),
+        }
+    }
+}
 
 /// Everything needed to assemble a session.
 #[derive(Default)]
@@ -191,9 +252,8 @@ pub struct SessionEngine {
 
 /// Everything the session's system prompt is built from except the
 /// model, captured at creation: the creation and every model switch build
-/// through [`SystemPromptInputs::build`], so only the model-dependent parts
-/// (the image-input line, the per-model prompt extras) change.
-#[allow(clippy::struct_excessive_bools)] // the session-kind flags mirror the prompt options
+/// through [`SystemPromptInputs::build`], refreshing the attachment docs,
+/// inventory, image-input line, and per-model prompt extras together.
 struct SystemPromptInputs {
     settings: crate::settings::SettingsManager,
     /// Only the prompt fields: the replacement prompt, the appended
@@ -207,12 +267,11 @@ struct SystemPromptInputs {
     rlm_depth: u32,
     factory_child: Option<crate::prompts::FactoryChild>,
     refine_child: bool,
-    daemonless: bool,
+    host: HostCapabilities,
     /// Whether the `python_repl` cell wait budget is armed for this session
     /// (a completion lane exists): over-budget cells auto-background and
     /// their completion notice wakes the session.
     cell_wait_budget: bool,
-    can_spawn: bool,
     /// Explicit delegation effort (`subagentEffort`): the prompt layer that
     /// states how readily this session spawns subagents. `None` adds no
     /// layer at all.
@@ -241,9 +300,8 @@ impl SystemPromptInputs {
                 rlm_depth: self.rlm_depth,
                 factory_child: self.factory_child,
                 refine_child: self.refine_child,
-                daemonless: self.daemonless,
+                host: self.host,
                 cell_wait_budget: self.cell_wait_budget,
-                can_spawn: self.can_spawn,
                 subagent_effort: self.subagent_effort,
             },
         );
@@ -265,8 +323,22 @@ async fn mcp_gating(
         .map_err(|error| anyhow::anyhow!("MCP gating task failed: {error}"))
 }
 
-/// Assemble a session: load resources, build the system prompt, and start the
-/// loop with persistence wiring.
+/// Assemble an embedded session without assuming interactive client or
+/// child-session support. Product clients use [`create_session_for_client`].
+///
+/// # Errors
+///
+/// Returns the same bootstrap errors as [`create_session_for_client`].
+///
+/// # Panics
+///
+/// Panics if the MCP manager mutex is poisoned while wiring telemetry.
+pub async fn create_session(config: SessionEngineConfig) -> anyhow::Result<SessionEngine> {
+    create_session_for_client(config, PromptClient::Rpc).await
+}
+
+/// Load resources, build the client-specific prompt and start the loop with
+/// persistence wiring. The client affects documentation, not permissions.
 ///
 /// # Errors
 ///
@@ -277,7 +349,10 @@ async fn mcp_gating(
 ///
 /// Panics if the MCP manager mutex is poisoned while wiring telemetry
 /// reporting.
-pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<SessionEngine> {
+pub async fn create_session_for_client(
+    mut config: SessionEngineConfig,
+    client: PromptClient,
+) -> anyhow::Result<SessionEngine> {
     let cwd = config.cwd.clone();
     // Session persistence first: the conversation-log path and the resume
     // context both come from the session manager.
@@ -597,6 +672,12 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // the in-process bash notices are in): a controller-backed bundled
     // skill whose host request never registered drops out (TS
     // `_modelVisibleSkills`).
+    let host = client.capabilities(
+        &handlers,
+        config.rlm_subagent_host.as_deref(),
+        config.progress_note_emit.as_ref(),
+        session_artifact_dir.as_deref(),
+    );
     let model_visible_skills =
         super::runtime_wiring::model_visible_skills(resources.skills.clone(), &handlers);
     let python_skills = super::runtime_wiring::kernel_python_skills(&model_visible_skills);
@@ -748,11 +829,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             },
         ),
         refine_child: config.refine_child,
-        daemonless: config.daemonless,
+        host,
         // The daemonless cell-wait line must match the wiring: the
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
-        can_spawn: config.rlm_subagent_host.is_some(),
         subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
@@ -782,10 +862,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .any(|name| name == PYTHON_TOOL_NAME),
         include_shell_examples: active_tool_names.iter().any(|name| name == "bash"),
         include_refine: auto_refine_allowed
-            && model_visible_skills.iter().any(|skill| {
-                !skill.disable_model_invocation
-                    && skill.name == crate::prompts::system_prompt::REFINE_SKILL_NAME
-            }),
+            && model_visible_skills
+                .iter()
+                .any(|skill| host.can_refine(skill)),
     };
     let (existing_messages, has_thinking_entry, has_service_tier_entry) = {
         let session = wiring.session.lock().await;

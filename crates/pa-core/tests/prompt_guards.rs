@@ -15,14 +15,17 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use pa_core::prompts::layers::{core_layer, usage_layer, OPINIONATED_LAYER};
+use pa_core::prompts::layers::{core_base, core_layer, usage_base, usage_layer, OPINIONATED_LAYER};
 use pa_core::prompts::model_prompts::MODEL_PROMPTS_TOML;
 use pa_core::prompts::system_prompt::{
     system_prompt_breakdown, BuildSystemPromptOptions, FactoryChild, SegmentKind,
+    SystemPromptBreakdown,
 };
+use pa_core::prompts::HostCapabilities;
 use pa_core::resources::{ContextFile, LoadedResources};
 use pa_core::settings::{Settings, SettingsManager};
 use pa_core::skills::{load_skills_from_dir, Skill};
+use pa_types::ai::ModelInput;
 
 /// The workspace bundled skills directory (source-checkout layout):
 /// pa-core lives at `<root>/crates/pa-core`.
@@ -67,9 +70,8 @@ fn session_options<'a>(
         rlm_depth: 0,
         factory_child: None,
         refine_child: false,
-        daemonless: false,
+        host: HostCapabilities::daemon(),
         cell_wait_budget: false,
-        can_spawn: false,
         subagent_effort: None,
     }
 }
@@ -81,6 +83,7 @@ fn session_options<'a>(
 const DYNAMIC_ONLY_MARKERS: &[&str] = &[
     "Working directory:",
     "Conversation log:",
+    "Image input:",
     "Recursive agent depth:",
     "Current date:",
     "<available_skills>",
@@ -93,6 +96,10 @@ const DYNAMIC_ONLY_MARKERS: &[&str] = &[
 #[test]
 fn static_layers_contain_no_dynamic_content() {
     for (name, text) in [
+        ("core base(coordinator)", core_base(/*is_child*/ false)),
+        ("core base(child)", core_base(/*is_child*/ true)),
+        ("usage base(coordinator)", usage_base(/*is_child*/ false)),
+        ("usage base(child)", usage_base(/*is_child*/ true)),
         ("core(coordinator)", core_layer(false)),
         ("core(child)", core_layer(true)),
         ("usage(coordinator)", usage_layer(false)),
@@ -114,6 +121,24 @@ fn static_layers_contain_no_dynamic_content() {
     }
 }
 
+/// Host and modality choices belong after the same byte boundary as settings and paths.
+fn checked_breakdown(options: &BuildSystemPromptOptions<'_>) -> SystemPromptBreakdown {
+    let prompt = system_prompt_breakdown(options);
+    let child = options.rlm_depth > 0;
+    let mut layers = vec![
+        core_base(child),
+        usage_base(child),
+        OPINIONATED_LAYER.trim(),
+    ];
+    layers.extend(options.model_prompt_extras);
+    assert_eq!(
+        &prompt.assembled[..prompt.cached_prefix_len],
+        layers.join("\n\n")
+    );
+    assert!(!prompt.assembled.contains("<!--") && !prompt.assembled.contains("-->"));
+    prompt
+}
+
 #[test]
 fn cached_prefix_is_stable_across_sessions() {
     let skills = sorted_bundled_skills();
@@ -123,7 +148,7 @@ fn cached_prefix_is_stable_across_sessions() {
     options.cwd = "/first/cwd".to_string();
     options.messages_path = Some("/first/session.jsonl".to_string());
     options.model_prompt_extras = Some("model guidance.");
-    let first_root = system_prompt_breakdown(&options);
+    let first_root = checked_breakdown(&options);
 
     let other_settings = SettingsManager::in_memory(
         &serde_json::from_value(serde_json::json!({ "agentInbox": { "enabled": false } })).unwrap(),
@@ -139,24 +164,16 @@ fn cached_prefix_is_stable_across_sessions() {
     let mut second_root_opts = session_options(&other_settings, &other_resources, &skills);
     second_root_opts.cwd = "/completely/different".into();
     second_root_opts.messages_path = None;
+    second_root_opts.host = HostCapabilities::daemon().unsaved();
     second_root_opts.model_prompt_extras = Some("model guidance.");
     second_root_opts.generic_mcp_servers = vec!["slack".into(), "github".into()];
-    let second_root = system_prompt_breakdown(&second_root_opts);
+    let second_root = checked_breakdown(&second_root_opts);
 
     // Depth-0 root sessions share a byte-identical static prefix.
     assert_eq!(first_root.cached_prefix_len, second_root.cached_prefix_len);
     assert_eq!(
         &first_root.assembled[..first_root.cached_prefix_len],
         &second_root.assembled[..second_root.cached_prefix_len]
-    );
-    assert_eq!(
-        &first_root.assembled[..first_root.cached_prefix_len],
-        &format!(
-            "{}\n\n{}\n\n{}\n\nmodel guidance.",
-            core_layer(false),
-            usage_layer(false),
-            OPINIONATED_LAYER.trim()
-        )
     );
 
     let first_tail = &first_root.assembled[first_root.cached_prefix_len..];
@@ -176,34 +193,34 @@ fn cached_prefix_is_stable_across_sessions() {
     child_one_opts.cwd = "/child/one".into();
     child_one_opts.model_prompt_extras = Some("model guidance.");
     child_one_opts.rlm_depth = 1;
-    let child_one = system_prompt_breakdown(&child_one_opts);
+    let child_one = checked_breakdown(&child_one_opts);
 
     let mut child_two_opts = session_options(&other_settings, &other_resources, &skills);
     child_two_opts.cwd = "/child/two".into();
     child_two_opts.messages_path = None;
+    child_two_opts.host = HostCapabilities::daemon().unsaved();
     child_two_opts.model_prompt_extras = Some("model guidance.");
     child_two_opts.rlm_depth = 3;
     child_two_opts.generic_mcp_servers = vec!["slack".into(), "github".into()];
-    let child_two = system_prompt_breakdown(&child_two_opts);
+    let child_two = checked_breakdown(&child_two_opts);
 
     assert_eq!(child_one.cached_prefix_len, child_two.cached_prefix_len);
     assert_eq!(
         &child_one.assembled[..child_one.cached_prefix_len],
         &child_two.assembled[..child_two.cached_prefix_len]
     );
-    assert_eq!(
-        &child_one.assembled[..child_one.cached_prefix_len],
-        &format!(
-            "{}\n\n{}\n\n{}\n\nmodel guidance.",
-            core_layer(true),
-            usage_layer(true),
-            OPINIONATED_LAYER.trim()
-        )
-    );
     assert!(child_two.assembled[child_two.cached_prefix_len..]
         .contains("Recursive agent depth: 3 (not root)"));
     assert!(child_two.assembled[child_two.cached_prefix_len..]
         .contains("You are a child agent spawned by your parent agent."));
+
+    // Disabled routing must also remove the pull examples in Decision and wait instructions.
+    assert!(second_root.assembled.contains("kind=\"decision\""));
+    for disabled in [&second_root, &child_two] {
+        for marker in ["rlm.inbox", "RLMInbox", "kind=\"inbox\"", "queued inbox"] {
+            assert!(!disabled.assembled.contains(marker), "inbox off: {marker}");
+        }
+    }
 
     // Child prompt achieves >= 25% char reduction vs coordinator prompt.
     let root_chars = first_root.assembled.chars().count();
@@ -231,7 +248,159 @@ fn cached_prefix_is_stable_across_sessions() {
     }
 }
 
-// Tool surface
+// Rendered tool surface
+
+/// A module in XML does not prove its API bullet was rendered, or vice versa.
+fn assert_python_skill(prompt: &str, name: &str, visible: bool) {
+    let inventory = prompt
+        .split_once("<available_skills>")
+        .and_then(|(_, tail)| tail.split_once("</available_skills>"))
+        .expect("bundled skills inventory")
+        .0;
+    let module = name.replace('-', "_");
+    let id = format!("<name>{name}</name>");
+    let import = format!("<python_import>{module}</python_import>");
+    let entry = format!("<skill>{id}<type>python</type>{import}</skill>");
+    assert_eq!(
+        [
+            prompt.contains(&format!("- `{module}")),
+            inventory.contains(&entry),
+            inventory.contains(&id),
+            inventory.contains(&import),
+        ],
+        [visible; 4],
+        "{name}: API bullet, complete skill, name, import"
+    );
+}
+
+#[test]
+fn assembled_tools_match_host_and_role() {
+    let skills = sorted_bundled_skills();
+    let settings = default_settings();
+    let resources = LoadedResources::default();
+    let saved = Some("/session.jsonl");
+    for depth in [0, 1] {
+        let prompts = [
+            (HostCapabilities::daemon(), saved),
+            (HostCapabilities::attached_print(), saved),
+            (HostCapabilities::headless_print(), None),
+            (HostCapabilities::bare(), None),
+        ]
+        .map(|(host, path)| {
+            let mut options = session_options(&settings, &resources, &skills);
+            options.host = host;
+            options.rlm_depth = depth;
+            options.cell_wait_budget = true;
+            options.messages_path = path.map(str::to_owned);
+            checked_breakdown(&options).assembled
+        });
+
+        let root = depth == 0;
+        let interactive = [root, false, false, false];
+        let supervisor = [true, true, false, false];
+        let supervisor_root = [root, root, false, false];
+        let children = [true, true, true, false];
+        let saved_shell = [cfg!(unix), cfg!(unix), false, false];
+        for (marker, expected) in [
+            ("persistent=True", saved_shell),
+            ("persistent_shells", saved_shell),
+            ("rlm.end_turn()", [true; 4]),
+            ("rlm.bash_watchdog.status(", [true; 4]),
+            ("rlm.board.post(", [true; 4]),
+            ("rlm.find_models(", [true; 4]),
+            ("rlm.session.get_model(", [true; 4]),
+            ("rlm.plan.show()", [true; 4]),
+            ("rlm.plan.write(", [root; 4]),
+            ("await rlm.plan.write([...])", [root; 4]),
+            ("goal.complete(", [root; 4]),
+            ("rlm.ask", interactive),
+            ("await rlm.ask(...)", interactive),
+            ("rlm.spawn", children),
+            ("rlm.spawn_many(", children),
+            ("RLMSpawnHandle", children),
+            ("rlm.list_subagents(", children),
+            ("rlm.collect(", children),
+            ("agent_message.send(", children),
+            ("agent_observe.", supervisor),
+            ("rlm.inbox.read(", supervisor),
+            ("rlm.inbox.count(", supervisor),
+            ("RLMInboxMessage", supervisor),
+            ("RLMInboxCount", supervisor),
+            ("kind=\"decision\"", supervisor),
+            ("rlm.progress_note(", supervisor),
+            ("rlm.session.messages(", supervisor),
+            ("rlm.session.count(", supervisor),
+            ("RLMMessage", supervisor),
+            ("rlm.session.set_model(", supervisor_root),
+            ("rlm.create_session(", supervisor_root),
+            ("RLMCreateSessionHandle", supervisor_root),
+            ("refine.run(", supervisor_root),
+        ] {
+            assert_eq!(
+                prompts.each_ref().map(|text| text.contains(marker)),
+                expected,
+                "{marker:?}, depth={depth} (daemon, attached print, inline print, bare)"
+            );
+        }
+        for (name, expected) in [
+            ("compact", [true; 4]),
+            ("goal", [root; 4]),
+            ("agent-message", children),
+            ("agent-observe", supervisor),
+            ("rlm-heartbeat", supervisor_root),
+            ("refine", supervisor_root),
+        ] {
+            for (prompt, visible) in prompts.iter().zip(expected) {
+                assert_python_skill(prompt, name, visible);
+            }
+        }
+    }
+}
+
+#[test]
+fn attachment_docs_inventory_and_environment_follow_independent_model_inputs() {
+    let skills = sorted_bundled_skills();
+    let resources = LoadedResources::default();
+    let settings = default_settings();
+    let mut blocked = default_settings();
+    blocked.set_block_images(/*blocked*/ true).unwrap();
+    let no_image = "Image input: this model cannot see images.";
+    let vision = "Image input: this model can see images; `attach_image` loads them into context.";
+    let disabled = "Image input: images are disabled by settings.";
+    let both = &[ModelInput::Image, ModelInput::Video];
+    let cases: &[(&SettingsManager, &[ModelInput], bool, bool, &str)] = &[
+        (&settings, &[], false, false, no_image),
+        (&settings, &[ModelInput::Text], false, false, no_image),
+        (&settings, &[ModelInput::Image], true, false, vision),
+        (&settings, &[ModelInput::Video], false, true, no_image),
+        (&settings, both, true, true, vision),
+        (&blocked, both, false, true, disabled),
+        (&blocked, &[ModelInput::Text], false, false, disabled),
+    ];
+    for &(settings, inputs, image, video, environment) in cases {
+        for depth in [0, 1] {
+            let mut options = session_options(settings, &resources, &skills);
+            options.model_input = inputs;
+            options.rlm_depth = depth;
+            let prompt = checked_breakdown(&options).assembled;
+            assert_python_skill(&prompt, "attach-image", image);
+            assert_python_skill(&prompt, "attach-video", video);
+            assert_eq!(prompt.contains("attach_image"), image);
+            assert_eq!(prompt.contains("attach_video"), video);
+            let lines: Vec<_> = prompt
+                .lines()
+                .filter(|line| line.starts_with("Image input:"))
+                .collect();
+            assert_eq!(lines, [environment], "{inputs:?}, depth={depth}");
+            assert_eq!(
+                prompt.contains("only OpenAI-compatible chat-completions providers receive the video, others see a placeholder"),
+                video
+            );
+        }
+    }
+}
+
+// Tool surface across the full reference catalog
 
 /// Host-request types that are host-internal plumbing, not model-facing
 /// programmatic tools (the prompt must not document them).
@@ -550,20 +719,10 @@ fn required_surface_tokens() -> BTreeSet<String> {
     required
 }
 
-/// Surface tokens documented in the core layer and in a factory emit
-/// child's dynamic tail (the only prompt that needs `factory.emit` and
-/// `factory.inputs`): bullet entries whose first backtick token is a
-/// lowercase module path.
-fn documented_surface_tokens() -> BTreeSet<String> {
-    let settings = default_settings();
-    let resources = LoadedResources::default();
-    let mut emit_child = session_options(&settings, &resources, &[]);
-    emit_child.rlm_depth = 1;
-    emit_child.factory_child = Some(FactoryChild::Emit);
-    let breakdown = system_prompt_breakdown(&emit_child);
-    let dynamic_tail = &breakdown.assembled[breakdown.cached_prefix_len..];
+/// Bullet entries whose first backtick token is a lowercase module path.
+fn documented_surface_tokens(text: &str) -> BTreeSet<String> {
     let mut documented = BTreeSet::new();
-    for line in core_layer(false).lines().chain(dynamic_tail.lines()) {
+    for line in text.lines() {
         let Some(rest) = line.trim_start().strip_prefix("- `") else {
             continue;
         };
@@ -588,7 +747,26 @@ fn documented_surface_tokens() -> BTreeSet<String> {
 
 #[test]
 fn core_layer_documents_the_real_tool_surface() {
-    let documented = documented_surface_tokens();
+    let settings = default_settings();
+    let resources = LoadedResources::default();
+    let skills = sorted_bundled_skills();
+    let mut root = session_options(&settings, &resources, &skills);
+    root.model_input = &[ModelInput::Image, ModelInput::Video];
+    let mut documented = documented_surface_tokens(core_layer(/*is_child*/ false));
+    assert_eq!(
+        documented_surface_tokens(&checked_breakdown(&root).assembled),
+        documented,
+        "the fully enabled coordinator must render the documented tool catalog"
+    );
+
+    // Only a factory emit child documents `factory.emit` and `factory.inputs`.
+    let mut emit_child = session_options(&settings, &resources, &[]);
+    emit_child.rlm_depth = 1;
+    emit_child.factory_child = Some(FactoryChild::Emit);
+    let child = checked_breakdown(&emit_child);
+    documented.extend(documented_surface_tokens(
+        &child.assembled[child.cached_prefix_len..],
+    ));
     let allowed = allowed_surface_tokens();
     let required = required_surface_tokens();
 
@@ -683,13 +861,16 @@ fn bounded_await_contract_renders_in_daemon_and_daemonless_sessions() {
     let settings = default_settings();
     let resources = LoadedResources::default();
     let mut options = session_options(&settings, &resources, &skills);
-    for daemonless in [false, true] {
-        options.daemonless = daemonless;
+    for (label, host) in [
+        ("daemon", HostCapabilities::daemon()),
+        ("inline", HostCapabilities::headless_print()),
+        ("bare", HostCapabilities::bare()),
+    ] {
+        options.host = host;
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(
-            prompt.contains("`r.running` is True")
-                && prompt.contains("`r.exit_code` is None"),
-            "daemonless={daemonless}: the prompt must carry the bounded-await result contract: {prompt}"
+            prompt.contains("`r.running` is True") && prompt.contains("`r.exit_code` is None"),
+            "{label}: the prompt must carry the bounded-await result contract: {prompt}"
         );
     }
 }
@@ -822,13 +1003,13 @@ fn usage_layer_has_no_await_before_turn_end_rule() {
         serde_json::from_value(serde_json::json!({ "agentInbox": { "enabled": false } }))
             .expect("agentInbox settings");
     let inbox_off = SettingsManager::in_memory(&inbox_off_settings);
-    for (label, settings, daemonless) in [
-        ("daemonless", &inbox_on, true),
-        ("daemon-inbox-on", &inbox_on, false),
-        ("daemon-inbox-off", &inbox_off, false),
+    for (label, settings, host) in [
+        ("daemonless", &inbox_on, HostCapabilities::headless_print()),
+        ("daemon-inbox-on", &inbox_on, HostCapabilities::daemon()),
+        ("daemon-inbox-off", &inbox_off, HostCapabilities::daemon()),
     ] {
         let mut options = session_options(settings, &resources, &skills);
-        options.daemonless = daemonless;
+        options.host = host;
         options.cell_wait_budget = true;
         let prompt = system_prompt_breakdown(&options).assembled;
         assert!(

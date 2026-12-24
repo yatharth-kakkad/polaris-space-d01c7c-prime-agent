@@ -7,7 +7,9 @@ use crate::resources::{ContextFile, LoadedResources};
 use crate::settings::SettingsManager;
 use crate::skills::{format_skills_for_prompt, Skill};
 
-use super::layers;
+use super::capabilities::PromptFeatures;
+use super::layers::{self, Feature};
+use super::HostCapabilities;
 
 /// The bundled skill the refinement trigger guidance keys on.
 pub const REFINE_SKILL_NAME: &str = "refine";
@@ -75,11 +77,9 @@ pub enum FactoryChild {
     Emit,
 }
 
-/// Inputs for one session's prompt. Only `resources.system_prompt` and
-/// `model_prompt_extras` select the cached prefix; everything else,
-/// settings included, feeds the dynamic tail. A conditional tail piece
-/// reads its condition from these inputs where its text lives.
-#[allow(clippy::struct_excessive_bools)] // the session-kind flags are the deliberate flat surface
+/// Inputs for one session's prompt. Only the role, `resources.system_prompt`
+/// and `model_prompt_extras` select the cached prefix. All host, skill,
+/// modality and settings decisions feed the dynamic tail.
 pub struct BuildSystemPromptOptions<'a> {
     pub settings: &'a SettingsManager,
     /// The replacement prompt, the appended prompt, and the AGENTS.md
@@ -104,19 +104,13 @@ pub struct BuildSystemPromptOptions<'a> {
     /// Whether this child is a refinement child: its parent applies its
     /// final message as the refinement proposal.
     pub refine_child: bool,
-    /// Whether the session runs without a daemon (no scheduler, no
-    /// heartbeat firing). The wake-up facts the daemonless line states
-    /// must match the embedding's wiring.
-    pub daemonless: bool,
+    /// Runtime registrations and capabilities of the active client.
+    pub host: HostCapabilities,
     /// Whether the `python_repl` cell wait budget is armed for this session
     /// (a completion lane exists): over-budget cells auto-background and
     /// their completion notice wakes the session. Without it, a daemonless
     /// session's cell-wait line keeps the long-blocking-work warning.
     pub cell_wait_budget: bool,
-    /// Whether `rlm.spawn` can create children in this session (the
-    /// daemonless print host or a daemon worker); a daemonless session
-    /// without one cannot spawn at all.
-    pub can_spawn: bool,
     /// Explicit delegation effort (`subagentEffort`): the prompt layer that
     /// states how readily this session spawns subagents. `None` and
     /// `Some(SubagentEffort::Off)` add no layer at all.
@@ -137,37 +131,39 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
     let is_child = options.rlm_depth > 0;
 
     // The static prefix: the user's replacement prompt, or the layered files.
-    match options.resources.system_prompt.as_deref() {
-        Some(custom) if !custom.is_empty() => {
+    let replacement = options
+        .resources
+        .system_prompt
+        .as_deref()
+        .filter(|text| !text.is_empty());
+    if let Some(custom) = replacement {
+        segments.push(PromptSegment::static_segment(
+            "custom",
+            "--system-prompt",
+            custom.to_string(),
+        ));
+    } else {
+        segments.push(PromptSegment::static_segment(
+            "core",
+            layers::layer_source("core").unwrap_or_default(),
+            layers::core_base(is_child).to_string(),
+        ));
+        segments.push(PromptSegment::static_segment(
+            "usage",
+            layers::layer_source("usage").unwrap_or_default(),
+            layers::usage_base(is_child).to_string(),
+        ));
+        segments.push(PromptSegment::static_segment(
+            "opinionated",
+            layers::layer_source("opinionated").unwrap_or_default(),
+            layers::OPINIONATED_LAYER.trim().to_string(),
+        ));
+        if let Some(extras) = options.model_prompt_extras {
             segments.push(PromptSegment::static_segment(
-                "custom",
-                "--system-prompt",
-                custom.to_string(),
+                "model-prompts",
+                layers::layer_source("model-prompts").unwrap_or_default(),
+                extras.to_string(),
             ));
-        }
-        _ => {
-            segments.push(PromptSegment::static_segment(
-                "core",
-                layers::layer_source("core").unwrap_or_default(),
-                layers::core_layer(is_child).to_string(),
-            ));
-            segments.push(PromptSegment::static_segment(
-                "usage",
-                layers::layer_source("usage").unwrap_or_default(),
-                layers::usage_layer(is_child).to_string(),
-            ));
-            segments.push(PromptSegment::static_segment(
-                "opinionated",
-                layers::layer_source("opinionated").unwrap_or_default(),
-                layers::OPINIONATED_LAYER.trim().to_string(),
-            ));
-            if let Some(extras) = options.model_prompt_extras {
-                segments.push(PromptSegment::static_segment(
-                    "model-prompts",
-                    layers::layer_source("model-prompts").unwrap_or_default(),
-                    extras.to_string(),
-                ));
-            }
         }
     }
     let cached_prefix_len = segments
@@ -176,18 +172,28 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         .sum::<usize>()
         + 2 * segments.len().saturating_sub(1);
 
-    // The dynamic tail, in fixed order: packages -> project context ->
-    // skills inventory -> MCP servers -> environment -> session role ->
-    // additional guidance -> appended prompt.
-    let tools = &options.selected_tools;
-    let has_ipython = tools.contains(&pa_types::ai::PYTHON_TOOL_NAME);
-    let has_file_access = has_ipython || tools.contains(&"bash");
+    // Resolve once per assembly, including after a model switch. Never put
+    // host or model capability differences in the role-only static prefix.
+    let features = PromptFeatures::resolve(options);
+    let has_file_access = features.has_ipython || options.selected_tools.contains(&"bash");
 
     segments.push(PromptSegment::dynamic_segment(
         "packages",
         "kernel bootstrap defaults",
         packages_section(),
     ));
+
+    if replacement.is_none() {
+        for (name, text) in layers::session_layers(is_child, &features.enabled) {
+            if !text.is_empty() {
+                segments.push(PromptSegment::dynamic_segment(
+                    name,
+                    layers::layer_source(name).unwrap_or_default(),
+                    text,
+                ));
+            }
+        }
+    }
 
     let context = context_files_section(&options.resources.agents_files);
     if !context.is_empty() {
@@ -198,16 +204,10 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    let prompt_skills: Vec<Skill> = options
-        .skills
-        .iter()
-        .filter(|skill| {
-            !skill.disable_model_invocation && (!is_child || !skill.is_coordinator_only())
-        })
-        .cloned()
-        .collect();
-    if has_file_access && !prompt_skills.is_empty() {
-        let inventory = format_skills_for_prompt(&prompt_skills).trim().to_string();
+    if has_file_access && !features.skills.is_empty() {
+        let inventory = format_skills_for_prompt(&features.skills)
+            .trim()
+            .to_string();
         segments.push(PromptSegment::dynamic_segment(
             "skills-inventory",
             "skill discovery",
@@ -215,7 +215,7 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    if has_ipython {
+    if features.has_ipython {
         let mcp = format_generic_mcp_guidance(&options.generic_mcp_servers);
         if !mcp.is_empty() {
             segments.push(PromptSegment::dynamic_segment(
@@ -229,10 +229,10 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
     segments.push(PromptSegment::dynamic_segment(
         "environment",
         "session configuration",
-        environment_section(options),
+        environment_section(options, &features),
     ));
 
-    let role = session_role_section(options, has_ipython);
+    let role = session_role_section(options, &features);
     if !role.is_empty() {
         segments.push(PromptSegment::dynamic_segment(
             "session-role",
@@ -241,7 +241,11 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    if let Some(section) = options.subagent_effort.and_then(subagent_effort_section) {
+    if let Some(section) = options
+        .subagent_effort
+        .filter(|_| features.enabled.contains(&Feature::Spawn))
+        .and_then(subagent_effort_section)
+    {
         segments.push(PromptSegment::dynamic_segment(
             "subagent-effort",
             "explicit subagent effort",
@@ -299,7 +303,7 @@ fn context_files_section(context_files: &[ContextFile]) -> String {
     lines.join("\n")
 }
 
-fn environment_section(options: &BuildSystemPromptOptions) -> String {
+fn environment_section(options: &BuildSystemPromptOptions, features: &PromptFeatures) -> String {
     let cwd = options.cwd.replace('\\', "/");
     let messages_path = options
         .messages_path
@@ -312,12 +316,14 @@ fn environment_section(options: &BuildSystemPromptOptions) -> String {
         format!("Conversation log: {messages_path}"),
     ];
     lines.push(if options.settings.get_block_images() {
-        "Image input: images are disabled by settings; `attach_image` errors.".to_string()
-    } else if options.model_input.contains(&ModelInput::Image) {
+        "Image input: images are disabled by settings.".to_string()
+    } else if features.enabled.contains(&Feature::AttachImage) {
         "Image input: this model can see images; `attach_image` loads them into context."
             .to_string()
+    } else if options.model_input.contains(&ModelInput::Image) {
+        "Image input: this model can see images.".to_string()
     } else {
-        "Image input: this model cannot see images; `attach_image` errors for it.".to_string()
+        "Image input: this model cannot see images.".to_string()
     });
     lines.join("\n")
 }
@@ -326,39 +332,36 @@ fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<Strin
     let body = match effort {
         pa_types::ai::SubagentEffort::Off => return None,
         pa_types::ai::SubagentEffort::Low => {
-            "Work directly in this session by default; spawn at most 1-2 focused workers via `rlm.spawn` only for a clearly isolated, context-heavy subtask."
+            "Work directly by default; spawn at most 1-2 focused workers via `rlm.spawn` only for clearly isolated, context-heavy work that qualifies."
         }
         pa_types::ai::SubagentEffort::Medium => {
-            "1. When a task has 2 or more independent files, modules, or research questions, fan them out in parallel with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\"}, ...])`.\n\
-             2. Wait for workers with `await rlm.collect(handles, timeout_ms=120000)` and share intermediate findings via `await rlm.board.post(...)`.\n\
-             3. Keep single lookups inline in this session."
+            "When multiple independent parts qualify, launch them together with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\"}, ...])`. Keep routine batches local. Check results with `await rlm.collect(handles, timeout_ms=120000)` and share useful findings via `await rlm.board.post(topic, message)`."
         }
         pa_types::ai::SubagentEffort::High => {
-            "1. On your first or second turn, decompose any multi-part, multi-file, audit, or research task into 2-4 disjoint subtasks and launch them in parallel with `handles = await rlm.spawn_many([{\"name\": \"w1\", \"prompt\": \"...\"}, ...])` — do not work through multi-part tasks sequentially in the root session.\n\
-             2. Coordinate shared findings and avoid duplicate work via `await rlm.board.post(topic, message)` / `await rlm.board.claim(key)`, and wait for workers with `await rlm.collect(handles, timeout_ms=120000)`.\n\
-             3. Keep the root session focused on task decomposition, synthesis, and final verification; work solo only for trivial single-command or single-line lookups."
+            "Look for qualifying independent work early. When parallel work meets the delegation test, do not work through multi-part tasks sequentially in the root session. Launch the smallest useful set of disjoint workers together via `rlm.spawn_many`; coordinate ownership with `await rlm.board.claim(key)` and share findings via `await rlm.board.post(topic, message)`. Use `await rlm.collect(handles, timeout_ms=120000)` for settlement. Synthesize and verify their results. If no split qualifies, work locally."
         }
     };
-    Some(format!("# Subagent effort: {effort}\n\n{body}"))
+    // Explicit effort also renders with a custom system prompt, without usage.md.
+    Some(format!("# Subagent effort: {effort}\n\nOnly spawn for independent evidence, disjoint deliverables, or a shorter critical path than one local Python pass. Try homogeneous work locally first. Do not repeat a worker's assigned search or implementation.\n\n{body}"))
 }
 
-fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -> String {
+fn session_role_section(options: &BuildSystemPromptOptions, features: &PromptFeatures) -> String {
     let depth = options.rlm_depth;
     let mut lines = vec![format!(
         "Recursive agent depth: {depth}{}",
         if depth == 0 { " (root)" } else { " (not root)" }
     )];
-    if options.daemonless {
-        lines.push(if options.can_spawn {
+    if options.host.daemonless {
+        lines.push(if features.enabled.contains(&Feature::Spawn) {
             "This session has no daemon: heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for your subagents and live background cells before it exits, but never for a lingering background command. Subagent replies and exit notices still wake you."
                 .to_string()
         } else {
-            "This session has no daemon: `rlm.spawn` is unavailable, heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for live background cells before it exits, but never for a lingering background command."
+            "This session has no daemon: heartbeats never fire, and a background `bash()` completion that lands while the run is still open wakes you with a queued completion notice; the run waits for live background cells before it exits, but never for a lingering background command."
                 .to_string()
         });
     }
-    if has_ipython {
-        let agent_inbox = !options.daemonless && options.settings.get_agent_inbox_enabled();
+    if features.has_ipython {
+        let agent_inbox = features.enabled.contains(&Feature::Inbox);
         if agent_inbox {
             lines.push(
                 "This session has an agent inbox: bash completions, agent messages, child exits, heartbeats, and factory milestones deliver inline at low volume and route to the pull-mode inbox under bursts or large swarms (announced by a `<harness_notice kind=\"inbox\" ...>` wake). When a notice says messages are waiting, read them with `msgs = await rlm.inbox.read()`. Your own `bash-done` messages need no reply; when nothing else needs action, end the turn silently."
@@ -376,18 +379,20 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             }
             None => "`await bash(cmd)` waits for the command to finish, tightening the wait window when multiple background jobs or subagents are active.".to_string(),
         };
-        let completion_notice = if options.daemonless {
+        let completion_notice = if options.host.daemonless {
             "end the turn and wait for the harness completion notice — it arrives only while the run is still open; once you give your final answer, the run exits without waiting for a lingering background command and reaps its process group."
-        } else {
+        } else if agent_inbox {
             "end the turn and wait for the harness completion notice (delivered inline at low volume, or via `rlm.inbox.read()` during high-concurrency bursts)."
+        } else {
+            "end the turn and wait for the harness completion notice."
         };
         lines.push(format!(
             "{bash_wait_lead} A completed result returns `BashResult` (`r.running` False, integer `r.exit_code`). If the command is still running when the wait window expires, it returns a `BashSnapshot` (`r.running` is True, `r.exit_code` is None, `r.output` is the output so far, and `r.handle` is the live handle) while the command keeps running; {completion_notice}"
         ));
         lines.push(
-            if options.daemonless && !options.cell_wait_budget {
+            if options.host.daemonless && !options.cell_wait_budget {
                 "Do not run long blocking work in a cell; start long Python work as an asyncio task and check on it in later cells."
-            } else if options.daemonless {
+            } else if options.host.daemonless {
                 "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run. A cell that outlives its wait budget auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes."
             } else if agent_inbox {
                 "Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for completion notices for background work, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`, because blocking code holds the kernel once the cell is backgrounded, so no other cell can run. A user message or incoming harness notice ends the wait early: the cell auto-backgrounds (it keeps running; nothing is killed) and its completion notice is delivered when it finishes (inline at low volume, or via `rlm.inbox.read()` during bursts). A cell that outlives its wait budget auto-backgrounds the same way."
@@ -425,14 +430,14 @@ fn session_role_section(options: &BuildSystemPromptOptions, has_ipython: bool) -
             lines.push(
                 "Your final message is the refinement proposal your parent applies; do not message the parent.".to_string(),
             );
-        } else if has_ipython {
+        } else if features.enabled.contains(&Feature::Message) {
             lines.push(
                 "When a task calls for an answer, reply explicitly with `await agent_message.send(message, receiver_role=\"parent\")`. Not every message or task needs a reply; continue cleanup after sending and go idle normally.".to_string(),
             );
         }
-        if has_ipython {
+        if features.enabled.contains(&Feature::Progress) {
             lines.push(
-                "For long-running work, report brief progress with `await rlm.progress_note('...')` (at most 512 characters, throttled to about one note per 10 seconds); the parent sees notes without needing a reply.".to_string(),
+                "For long-running work, report brief progress with `await rlm.progress_note('...')` (at most 512 UTF-16 code units, throttled to about one note per 10 seconds); the parent sees notes without needing a reply.".to_string(),
             );
         }
     }
@@ -554,9 +559,8 @@ mod tests {
                 rlm_depth: 0,
                 factory_child: None,
                 refine_child: false,
-                daemonless: false,
+                host: HostCapabilities::daemon(),
                 cell_wait_budget: false,
-                can_spawn: false,
                 subagent_effort: None,
             }
         }
@@ -582,16 +586,23 @@ mod tests {
             .map(|segment| segment.name)
             .collect();
         assert_eq!(
-            names[..4],
-            ["core", "usage", "opinionated", "packages"],
+            names[..6],
+            [
+                "core",
+                "usage",
+                "opinionated",
+                "packages",
+                "session-tools",
+                "session-usage"
+            ],
             "core/usage/opinionated layers, then the dynamic tail"
         );
         assert_eq!(
             &prompt[..breakdown.cached_prefix_len],
             format!(
                 "{}\n\n{}\n\n{}",
-                layers::core_layer(false),
-                layers::usage_layer(false),
+                layers::core_base(/*is_child*/ false),
+                layers::usage_base(/*is_child*/ false),
                 layers::OPINIONATED_LAYER.trim()
             )
         );
@@ -704,6 +715,13 @@ mod tests {
                 .expect("the effort layer renders");
             assert_eq!(segment.kind, SegmentKind::Dynamic);
             assert!(segment.text.contains(marker), "{}", segment.text);
+            for condition in [
+                "independent evidence",
+                "disjoint deliverables",
+                "critical path",
+            ] {
+                assert!(segment.text.contains(condition), "{effort}: {condition}");
+            }
             assert!(segment
                 .text
                 .starts_with(&format!("# Subagent effort: {effort}\n\n")));
@@ -750,6 +768,69 @@ mod tests {
     }
 
     #[test]
+    fn delegation_rules_apply_before_effort_and_only_where_spawning_is_available() {
+        let fixture = Fixture::new();
+        let mut options = fixture.options();
+        options.host = HostCapabilities::headless_print();
+        let prompt = build_system_prompt(&options);
+        for rule in [
+            "one local Python pass",
+            "File or item count alone is not a reason",
+            "For homogeneous work, run a local pass first",
+            "the root advances unassigned work",
+            "Do not duplicate a worker's assigned search or implementation",
+            "verify key claims and integration points",
+            "only to resolve a gap, failure, or conflict",
+        ] {
+            assert!(prompt.contains(rule), "missing delegation rule: {rule}");
+        }
+
+        options.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
+        options.rlm_depth = 1;
+        options.refine_child = true;
+        let refinement = build_system_prompt(&options);
+        assert!(refinement.contains("Your final message is the refinement proposal"));
+        options.host = HostCapabilities::bare();
+        options.refine_child = false;
+        for unavailable in [refinement, build_system_prompt(&options)] {
+            assert!(!unavailable.contains("rlm.spawn"));
+            assert!(!unavailable.contains("# Subagent effort"));
+            assert!(!unavailable.contains("Before spawning"));
+        }
+    }
+
+    #[test]
+    fn attachments_require_visible_executable_skills_and_a_repl() {
+        let mut fixture = Fixture::new();
+        let mut disabled = skill("attach-image", Some("attach_image"));
+        disabled.disable_model_invocation = true;
+        let mut project = skill("attach-video", Some("attach_video"));
+        project.source_info.scope = SourceScope::Project;
+        for (tools, image, video) in [
+            (vec!["python_repl"], disabled, project),
+            (
+                vec!["python_repl"],
+                skill("attach-image", None),
+                skill("attach-video", Some("other")),
+            ),
+            (
+                vec!["bash"],
+                skill("attach-image", Some("attach_image")),
+                skill("attach-video", Some("attach_video")),
+            ),
+        ] {
+            fixture.skills = vec![image, video];
+            let mut options = fixture.options();
+            options.selected_tools = tools;
+            options.model_input = &[ModelInput::Image, ModelInput::Video];
+            let prompt = build_system_prompt(&options);
+            assert!(prompt.contains("Image input: this model can see images."));
+            assert!(!prompt.contains("attach_image") && !prompt.contains("attach_video"));
+            assert!(!prompt.contains("<available_skills>"));
+        }
+    }
+
+    #[test]
     fn factory_child_gets_the_factory_line_instead_of_the_reply_line() {
         const REPLY: &str = "reply explicitly with `await agent_message.send(";
         const FINAL_MESSAGE: &str = "Your final message is this state's output";
@@ -786,6 +867,12 @@ mod tests {
         assert!(prompt.contains("Current date: "));
         assert!(!prompt.contains("# prime-agent harness"));
         assert!(!prompt.contains("Tier-2 guidance."));
+        assert!(breakdown
+            .segments
+            .iter()
+            .all(|segment| !matches!(segment.name, "session-tools" | "session-usage")));
+        assert!(!prompt.contains("rlm.ask("));
+        assert!(!prompt.contains("rlm.spawn_many("));
     }
 
     #[test]
@@ -811,7 +898,7 @@ mod tests {
         let fixture = Fixture::new();
         assert!(build_system_prompt(&fixture.options()).contains("the cell auto-backgrounds"));
         let mut daemonless = fixture.options();
-        daemonless.daemonless = true;
+        daemonless.host = HostCapabilities::bare();
         let daemonless = build_system_prompt(&daemonless);
         assert!(
             !daemonless.contains("auto-backgrounds"),
@@ -826,12 +913,11 @@ mod tests {
         // agents that background completions never wake them.
         let fixture = Fixture::new();
         let mut spawning = fixture.options();
-        spawning.daemonless = true;
-        spawning.can_spawn = true;
+        spawning.host = HostCapabilities::headless_print();
         assert!(!build_system_prompt(&spawning).contains("completions do not wake you"));
 
         let mut bare = fixture.options();
-        bare.daemonless = true;
+        bare.host = HostCapabilities::bare();
         assert!(!build_system_prompt(&bare).contains("completions do not wake you"));
     }
 
@@ -851,6 +937,7 @@ mod tests {
             ..Default::default()
         });
         let no_inbox = build_system_prompt(&fixture.options());
+        assert!(!no_inbox.contains("rlm.inbox."));
         assert!(
             no_inbox.contains(DIRECT) && !no_inbox.contains(INBOX),
             "an inbox-disabled session gets direct completion notices"
@@ -858,14 +945,45 @@ mod tests {
     }
 
     #[test]
+    fn disabled_compaction_and_refinement_do_not_advertise_their_tools() {
+        let mut fixture = Fixture::new();
+        fixture.skills.push(skill("compact", Some("compact")));
+        fixture.settings = SettingsManager::in_memory(&crate::settings::Settings {
+            compaction: Some(crate::settings::types::CompactionSettings {
+                agent_callable: Some(false),
+                ..Default::default()
+            }),
+            harness_refinements: Some(false),
+            ..Default::default()
+        });
+        let prompt = build_system_prompt(&fixture.options());
+        assert!(prompt.contains("## Compaction"));
+        for unavailable in [
+            "compact.run(",
+            "compact.status(",
+            "refine.run(",
+            "refine.status(",
+            "<name>compact</name>",
+            "<name>refine</name>",
+        ] {
+            assert!(!prompt.contains(unavailable), "unexpected {unavailable}");
+        }
+    }
+
+    #[test]
     fn blocked_images_replace_the_vision_line_on_an_image_capable_model() {
         let mut fixture = Fixture::new();
+        fixture
+            .skills
+            .push(skill("attach-image", Some("attach_image")));
         fixture.settings.set_block_images(true).unwrap();
         let mut options = fixture.options();
         options.model_input = &[ModelInput::Text, ModelInput::Image];
         let prompt = build_system_prompt(&options);
         assert!(prompt.contains("Image input: images are disabled by settings"));
         assert!(!prompt.contains("this model can see images"));
+        assert!(!prompt.contains("attach_image"));
+        assert!(!prompt.contains("<name>attach-image</name>"));
     }
 
     #[test]
@@ -875,7 +993,7 @@ mod tests {
         // contract instead of the no-lane long-blocking-work warning.
         let fixture = Fixture::new();
         let mut budgeted = fixture.options();
-        budgeted.daemonless = true;
+        budgeted.host = HostCapabilities::headless_print();
         budgeted.cell_wait_budget = true;
         let budgeted_prompt = build_system_prompt(&budgeted);
         assert!(
@@ -886,7 +1004,7 @@ mod tests {
         // The no-lane daemonless embedding keeps #3523's warning, and a
         // daemon session keeps its user-message wake claim.
         let mut bare = fixture.options();
-        bare.daemonless = true;
+        bare.host = HostCapabilities::bare();
         assert!(build_system_prompt(&bare).contains("Do not run long blocking work in a cell"));
         let mut daemon = fixture.options();
         daemon.cell_wait_budget = true;

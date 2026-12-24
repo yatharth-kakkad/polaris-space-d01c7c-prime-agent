@@ -45,6 +45,24 @@ fn print_mode_text_output_matches_the_scripted_response() {
 }
 
 #[test]
+fn inline_print_advertises_delegation_but_not_daemon_services() {
+    let script = serde_json::json!({ "responses": [{ "systemPrompt": true }] });
+    for args in [&["-p", "hi"][..], &["-p", "--no-session", "hi"]] {
+        let home = isolated_home();
+        let (prompt, stderr, code) = run_in_home(home.path(), args, &script);
+        assert_eq!(code, 0, "stderr: {stderr}");
+        let saved = !args.contains(&"--no-session");
+        assert_eq!(prompt.contains("persistent=True"), cfg!(unix) && saved);
+        assert_eq!(prompt.contains("refine.run("), saved);
+        assert!(prompt.contains("rlm.spawn_many("));
+        assert!(prompt.contains("rlm.collect("));
+        assert!(!prompt.contains("rlm.ask("));
+        assert!(!prompt.contains("rlm.create_session("));
+        assert!(!prompt.contains("rlm.inbox."));
+    }
+}
+
+#[test]
 fn print_mode_multi_prompt_consumes_responses_in_order() {
     let script = serde_json::json!({ "responses": ["first answer", "second answer"] });
     let (stdout, _, code) = run(&["-p", "one", "two"], &script);

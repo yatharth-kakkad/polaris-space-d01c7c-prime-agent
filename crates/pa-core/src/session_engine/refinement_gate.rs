@@ -205,12 +205,15 @@ mod tests {
             // Re-enable without a reload (the busy-session case): the next admission loads state.
             settings.set_harness_refinements(true).unwrap();
             assert!(engine.session.auto_refine_allowed());
-            assert!(engine
-                .session
-                .pending_digest_prompt_row()
-                .await
+            let Some(pa_agent::types::AgentMessage::Custom(row)) =
+                engine.session.pending_digest_prompt_row().await.unwrap()
+            else {
+                panic!("the re-enabled session must receive its deferred digest");
+            };
+            assert!(row.payload["content"]
+                .as_str()
                 .unwrap()
-                .is_some());
+                .contains("await refine.run()"));
             settings.set_harness_refinements(false).unwrap();
             assert!(engine
                 .session

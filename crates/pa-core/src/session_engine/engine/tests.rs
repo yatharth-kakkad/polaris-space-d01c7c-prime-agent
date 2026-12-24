@@ -624,7 +624,7 @@ fn cron_wiring(dir: &std::path::Path) -> KernelCronWiring {
 async fn engine_over(
     extra_host_handlers: Option<crate::kernel::shared::HostRequestHandlers>,
     cron_store: Option<KernelCronWiring>,
-    daemonless: bool,
+    client: PromptClient,
 ) -> (SessionEngine, tempfile::TempDir) {
     let model = pa_agent::types::Model {
         id: "m".into(),
@@ -642,18 +642,21 @@ async fn engine_over(
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let engine = create_session(SessionEngineConfig {
-        cell_wake: None,
-        on_background_cell: None,
-        cron_store,
-        cwd: cwd.clone(),
-        agent_dir: tmp.path().join("agent"),
-        model: Some(model),
-        stream_fn: Some(provider.stream_fn()),
-        extra_host_handlers,
-        daemonless,
-        ..Default::default()
-    })
+    let engine = create_session_for_client(
+        SessionEngineConfig {
+            cell_wake: None,
+            on_background_cell: None,
+            cron_store,
+            cwd: cwd.clone(),
+            agent_dir: tmp.path().join("agent"),
+            model: Some(model),
+            stream_fn: Some(provider.stream_fn()),
+            extra_host_handlers,
+            daemonless: !matches!(client, PromptClient::Supervisor { .. }),
+            ..Default::default()
+        },
+        client,
+    )
     .await
     .unwrap();
     (engine, tmp)
@@ -695,24 +698,28 @@ async fn model_visible_skills_follow_the_embedding_wiring() {
             "print",
             &["agent_message.send"][..],
             None,
-            true,
+            PromptClient::InlinePrint,
             &["agent-message"][..],
         ),
-        ("rpc", &[][..], None, true, &[][..]),
+        ("rpc", &[][..], None, PromptClient::Rpc, &[][..]),
         (
             "daemon",
             &[
                 "agent_message.send",
                 "agent_observe.list",
+                "agent_observe.get",
+                "agent_observe.recent",
                 "rlm_heartbeat.create",
             ][..],
-            daemon_cron.clone(),
-            false,
+            daemon_cron,
+            PromptClient::Supervisor {
+                interactive_questions: true,
+            },
             &["agent-message", "agent-observe", "rlm-heartbeat"][..],
         ),
     ];
-    for (label, wired, cron, daemonless, visible) in cases {
-        let (engine, _tmp) = engine_over(Some(handlers(wired)), cron, daemonless).await;
+    for (label, wired, cron, client, visible) in cases {
+        let (engine, _tmp) = engine_over(Some(handlers(wired)), cron, client).await;
         // The bundled fixtures loaded at all.
         assert!(prompt_lists_skill(&engine, "compact").await, "{label}");
         for skill in all {
@@ -730,6 +737,49 @@ async fn model_visible_skills_follow_the_embedding_wiring() {
                 "{label}: {import}"
             );
         }
+    }
+}
+
+/// A handler key alone does not establish a usable feature: some belong to
+/// a stub bridge, others need a complete controller or a progress relay.
+#[tokio::test]
+async fn incomplete_controllers_do_not_advertise_apis_or_remove_kernel_imports() {
+    let partial = handlers(&[
+        "agent_observe.list",
+        "rlm_heartbeat.create",
+        "rlm.inbox.read",
+    ]);
+    let (engine, _tmp) = engine_over(
+        Some(partial),
+        /*cron_store*/ None,
+        PromptClient::Supervisor {
+            interactive_questions: true,
+        },
+    )
+    .await;
+    let prompt = engine.system_prompt().await;
+    for api in [
+        "rlm.ask(",
+        "rlm.inbox.",
+        "rlm.progress_note(",
+        "rlm.spawn(",
+        "rlm.create_session(",
+        "rlm.session.messages(",
+        "agent_observe.",
+        "rlm_heartbeat.",
+        "refine.run(",
+        "<name>agent-observe</name>",
+        "<name>rlm-heartbeat</name>",
+        "<name>refine</name>",
+    ] {
+        assert!(!prompt.contains(api), "unexpected {api}");
+    }
+    let imports = kernel_skill_imports(&engine);
+    for module in ["agent_observe", "rlm_heartbeat", "refine"] {
+        assert!(
+            imports.iter().any(|import| import == module),
+            "missing {module}"
+        );
     }
 }
 
@@ -1280,6 +1330,7 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
         vec![
             pa_types::ai::ModelInput::Text,
             pa_types::ai::ModelInput::Image,
+            pa_types::ai::ModelInput::Video,
         ],
     );
     let agent_model =
@@ -1291,7 +1342,7 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
         cwd,
         agent_dir,
         model: crate::session_engine::provider_adapter::json_round_trip(&text_model),
-        model_info: Some(text_model),
+        model_info: Some(text_model.clone()),
         stream_fn: Some(provider.stream_fn()),
         daemonless: true,
         prewarm_ipython_kernel: Some(false),
@@ -1331,6 +1382,30 @@ async fn a_model_switch_rebuilds_the_system_prompt_for_the_next_request() {
         calls[1].messages[..calls[0].messages.len()],
         calls[0].messages[..]
     );
+
+    engine
+        .session
+        .set_model(&text_model, "test", "text")
+        .await
+        .unwrap();
+    engine.update_model_facts(&text_model).await;
+    let restored = engine.system_prompt().await;
+    for marker in [
+        "attach_image(",
+        "attach_video(",
+        "<name>attach-image</name>",
+        "<name>attach-video</name>",
+    ] {
+        assert_eq!(
+            [
+                first.contains(marker),
+                second.contains(marker),
+                restored.contains(marker)
+            ],
+            [false, true, false],
+            "{marker}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -3,6 +3,9 @@
 //! cache it), then a **dynamic tail** with everything session-specific, in
 //! that order.
 
+mod capabilities;
+pub use capabilities::HostCapabilities;
+
 pub mod layers;
 
 pub mod model_prompts;

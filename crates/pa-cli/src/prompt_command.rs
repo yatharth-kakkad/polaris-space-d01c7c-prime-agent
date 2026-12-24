@@ -146,8 +146,7 @@ fn assemble_breakdown(
         &pa_core::prompts::BuildSystemPromptOptions {
             settings: &settings,
             resources: &resources,
-            // A daemon worker registers the host request of every
-            // controller-backed skill, so all loaded skills stay visible.
+            // Let the assembler apply the preview's host and model filters.
             skills: &resources.skills,
             // The shipped model-tool surface: `python_repl` only; bash/edit are kernel-resident
             // programmatic tools.
@@ -158,14 +157,13 @@ fn assemble_breakdown(
             // A dump has no session file; the tail states the value it uses.
             messages_path: None,
             generic_mcp_servers: generic_servers,
-            // A fresh daemon root session.
+            // Preview an unsaved interactive daemon root, not a print run.
+            host: pa_core::prompts::HostCapabilities::daemon().unsaved(),
             rlm_depth: 0,
             factory_child: None,
             refine_child: false,
-            daemonless: false,
             // A daemon root session's prompt: the cell wait budget arms.
             cell_wait_budget: true,
-            can_spawn: true,
             // A prompt dump renders no delegation-effort layer.
             subagent_effort: None,
         },
@@ -282,6 +280,12 @@ mod tests {
         assert!(breakdown
             .assembled
             .contains("Image input: this model cannot see images"));
+        assert!(breakdown.assembled.contains("rlm.ask("));
+        assert!(breakdown.assembled.contains("rlm.create_session("));
+        assert!(!breakdown.assembled.contains("persistent_shells("));
+        assert!(!breakdown.assembled.contains("rlm.harness.create_memory("));
+        assert!(!breakdown.assembled.contains("refine.run("));
+        assert!(!breakdown.assembled.contains("attach_image"));
         // Every static segment sits inside the cached prefix.
         for segment in &breakdown.segments {
             let inside = breakdown

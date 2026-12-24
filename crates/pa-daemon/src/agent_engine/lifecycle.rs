@@ -13,6 +13,7 @@ use super::{
     SupervisorChildSessions, Value,
 };
 use crate::engine::SessionEngine as _;
+use pa_core::session_engine::engine::{create_session_for_client, PromptClient};
 
 /// The instruction the floor appends to a bare skill invocation: ask what
 /// the user wants first, never an imperative to execute.
@@ -1216,6 +1217,13 @@ impl AgentSessionEngine {
             .read()
             .expect("create resources lock")
             .clone();
+        // These daemon-backed clients have the ask handler but no answering loop.
+        let prompt_client = PromptClient::Supervisor {
+            interactive_questions: !matches!(
+                create_resources.execution_mode.as_deref(),
+                Some("print" | "json" | "acp" | "a2a")
+            ),
+        };
 
         // The session's stream reads its target from the live slot:
         // `set_model` swaps it so the built session follows without a
@@ -1441,7 +1449,7 @@ impl AgentSessionEngine {
             .lock()
             .expect("plan mutation hook lock")
             .clone();
-        pa_core::session_engine::engine::create_session(SessionEngineConfig {
+        let config = SessionEngineConfig {
             cell_wake: Some(std::sync::Arc::clone(&self.cell_wake)),
             on_background_cell: {
                 let weak = self
@@ -1580,9 +1588,9 @@ impl AgentSessionEngine {
                 wiring.binding = self.kernel_cron_binding().or(wiring.binding);
                 wiring
             }),
-        })
-        .await
-        .inspect(|engine| {
+        };
+        let session = create_session_for_client(config, prompt_client).await;
+        session.inspect(|engine| {
             // A queue-mode switch that landed mid-build wrote only the live slot: re-apply the
             // modes so the first build never serves a stale one.
             let (steering_mode, follow_up_mode) = {

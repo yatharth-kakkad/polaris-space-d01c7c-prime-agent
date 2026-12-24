@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 use crate::headless_autonomous::{autonomous_runtime_config, HeadlessAutonomous};
 use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
+use pa_core::session_engine::engine::PromptClient;
 use pa_core::session_engine::goal_continuation::{ContinuationTrigger, GoalContinuationDecision};
 use pa_core::session_engine::provider_adapter::{
     image_downgrade_hook, json_round_trip, map_thinking_level,
@@ -250,7 +251,7 @@ pub(crate) fn headless_daemon_create(
     let mut create_config = serde_json::json!({
         "cwd": cwd.display().to_string(),
         "sessionDir": session_dir.display().to_string(),
-        // The telemetry execution mode (TS main.ts `executionMode: appMode`).
+        // These headless clients cannot answer user questions, even with telemetry disabled.
         "executionMode": options.app_mode.as_str(),
     });
     if let Some(provider) = &config.provider {
@@ -702,6 +703,7 @@ pub(crate) enum ChildLane {
 /// background-settle callback), and the late agent-message receipt sink
 /// print sessions record through.
 pub(crate) struct HeadlessEmbeddingFields {
+    pub(crate) prompt_client: PromptClient,
     pub(crate) rlm_subagent_host:
         Option<Arc<dyn pa_core::session_engine::rlm_host::RlmSubagentHost>>,
     pub(crate) extra_host_handlers: Option<pa_core::kernel::shared::HostRequestHandlers>,
@@ -727,12 +729,12 @@ pub(crate) fn headless_embedding_fields(embedding: &HeadlessEmbedding) -> Headle
         HeadlessEmbedding::Child(overrides) => Some(Arc::clone(&overrides.node)),
         HeadlessEmbedding::Rpc { .. } => None,
     };
-    let (rlm_subagent_host, extra_host_handlers) = match &node {
+    let (prompt_client, rlm_subagent_host, extra_host_handlers) = match &node {
         Some(node) => {
             let (host, handlers) = crate::print_rlm::inline_subagent_wiring(node);
-            (Some(host), Some(handlers))
+            (PromptClient::InlinePrint, Some(host), Some(handlers))
         }
-        None => (None, None),
+        None => (PromptClient::Rpc, None, None),
     };
     let (bash_wake, rpc_bash_wake) = if let Some(node) = &node {
         let node = Arc::clone(node);
@@ -754,6 +756,7 @@ pub(crate) fn headless_embedding_fields(embedding: &HeadlessEmbedding) -> Headle
         .as_ref()
         .map(crate::print_rlm::late_sent_agent_message_sink);
     HeadlessEmbeddingFields {
+        prompt_client,
         rlm_subagent_host,
         extra_host_handlers,
         rlm_depth: match embedding {
@@ -965,6 +968,7 @@ pub(crate) async fn build_headless_engine_with(
     let session_manager = session_manager
         .unwrap_or_else(|| pa_core::session::manager::SessionManager::in_memory(&config.cwd));
     let HeadlessEmbeddingFields {
+        prompt_client,
         rlm_subagent_host,
         extra_host_handlers,
         rlm_depth,
@@ -1008,7 +1012,7 @@ pub(crate) async fn build_headless_engine_with(
             resolve_subagent_effort(config),
         ),
     };
-    let engine = pa_core::session_engine::engine::create_session(
+    let engine = pa_core::session_engine::engine::create_session_for_client(
         pa_core::session_engine::engine::SessionEngineConfig {
             cell_wake: None,
             on_background_cell: None,
@@ -1074,6 +1078,7 @@ pub(crate) async fn build_headless_engine_with(
             should_stop_after_turn: None,
             image_model_router,
         },
+        prompt_client,
     )
     .await
     .map_err(|error| format!("{error:#}"))?;

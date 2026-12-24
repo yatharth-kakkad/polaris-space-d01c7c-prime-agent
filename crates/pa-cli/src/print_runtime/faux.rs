@@ -134,6 +134,7 @@ pub(crate) async fn build_faux_engine_with(
     // The faux path shares the session-manager wiring with the real provider
     // path so binary-level tests can verify persistence without the network.
     let HeadlessEmbeddingFields {
+        prompt_client,
         rlm_subagent_host,
         extra_host_handlers,
         rlm_depth,
@@ -144,7 +145,7 @@ pub(crate) async fn build_faux_engine_with(
         on_late_sent_agent_message,
         kernel_ready_gate,
     } = super::headless_embedding_fields(embedding);
-    let engine = pa_core::session_engine::engine::create_session(
+    let engine = pa_core::session_engine::engine::create_session_for_client(
         pa_core::session_engine::engine::SessionEngineConfig {
             cell_wake: None,
             on_background_cell: None,
@@ -200,6 +201,7 @@ pub(crate) async fn build_faux_engine_with(
             should_stop_after_turn: None,
             image_model_router: None,
         },
+        prompt_client,
     )
     .await
     .map_err(|error| format!("{error:#}"))?;

@@ -1,0 +1,1 @@
+- The agent now recommends tools that fit the session and model, and tries uniform batches locally before delegating work that benefits from separate workers.

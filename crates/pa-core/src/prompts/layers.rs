@@ -1,87 +1,211 @@
-//! Static system-prompt layers assembled into the cache-stable prefix. Layers must never
-//! contain session-specific values (the cache-safety guard test pins the boundary).
-//!
-//! `core.md` and `usage.md` use single-source-of-truth HTML comment markers
-//! (`<!-- coordinator-only:start -->` / `<!-- coordinator-only:end -->` and
-//! `<!-- child-only: ... -->`) compiled once into coordinator (depth 0) and
-//! child (depth >= 1) static variants with all markers stripped.
+//! Compile role-only base text and ordered optional fragments from the same
+//! Markdown. Only the base goes into the cacheable prefix. Tests and tooling
+//! can also inspect the complete role catalog (all guards enabled).
 
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
+
+use anyhow::{ensure, Context};
+use serde::de::IntoDeserializer;
+use serde::Deserialize;
 
 pub const CORE_LAYER: &str = include_str!("layers/core.md");
 pub const USAGE_LAYER: &str = include_str!("layers/usage.md");
 pub const OPINIONATED_LAYER: &str = include_str!("layers/opinionated.md");
 
-const COORDINATOR_ONLY_START: &str = "<!-- coordinator-only:start -->";
-const COORDINATOR_ONLY_END: &str = "<!-- coordinator-only:end -->";
-const CHILD_ONLY_PREFIX: &str = "<!-- child-only:";
-const HTML_COMMENT_SUFFIX: &str = "-->";
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Feature {
+    PersistentShell,
+    Edit,
+    ApplyPatch,
+    AttachImage,
+    AttachVideo,
+    Inbox,
+    Ask,
+    Noninteractive,
+    Spawn,
+    Decision,
+    DecisionInbox,
+    CreateSession,
+    Message,
+    Observe,
+    Progress,
+    Harness,
+    Refine,
+    Compact,
+    Transcript,
+    FamilyTranscript,
+    SetModel,
+    Goal,
+    Heartbeat,
+    Artifact,
+}
 
-static CORE_COORDINATOR: LazyLock<String> = LazyLock::new(|| compile_layer(CORE_LAYER, false));
-static CORE_CHILD: LazyLock<String> = LazyLock::new(|| compile_layer(CORE_LAYER, true));
-static USAGE_COORDINATOR: LazyLock<String> = LazyLock::new(|| compile_layer(USAGE_LAYER, false));
-static USAGE_CHILD: LazyLock<String> = LazyLock::new(|| compile_layer(USAGE_LAYER, true));
+#[derive(Default)]
+struct CompiledLayer {
+    base: String,
+    catalog: String,
+    fragments: Vec<(Feature, String)>,
+}
 
-fn compile_layer(raw: &str, is_child: bool) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut in_coordinator_only = false;
+impl CompiledLayer {
+    fn session_text(&self, heading: &str, enabled: &BTreeSet<Feature>) -> String {
+        let mut out = String::new();
+        for (feature, text) in &self.fragments {
+            if enabled.contains(feature) {
+                if out.is_empty() {
+                    out.push_str(heading);
+                }
+                out.push_str("\n\n");
+                out.push_str(text);
+            }
+        }
+        out
+    }
+}
+
+fn append_line(out: &mut String, line: &str) {
+    if line.trim().is_empty() {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+    } else {
+        out.push_str(line);
+        out.push('\n');
+    }
+}
+
+// A feature may sit inside a role block, but guards cannot nest or cross.
+// Validate markers even in text that the current role will not see.
+fn compile_layer(raw: &str, is_child: bool) -> anyhow::Result<CompiledLayer> {
+    let mut layer = CompiledLayer::default();
+    let mut coordinator_only = false;
+    let mut feature = None;
+    let mut fragment = String::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed == COORDINATOR_ONLY_START {
-            in_coordinator_only = true;
-            continue;
-        }
-        if trimmed == COORDINATOR_ONLY_END {
-            in_coordinator_only = false;
-            continue;
-        }
-        if let Some(inner) = trimmed
-            .strip_prefix(CHILD_ONLY_PREFIX)
-            .and_then(|rest| rest.strip_suffix(HTML_COMMENT_SUFFIX))
-        {
-            if is_child {
-                let indent_len = line.len() - line.trim_start().len();
-                out.push(format!("{}{}", &line[..indent_len], inner.trim()));
+        match trimmed {
+            "<!-- coordinator-only:start -->" => {
+                ensure!(!coordinator_only && feature.is_none(), "nested role guard");
+                coordinator_only = true;
+                continue;
             }
+            "<!-- coordinator-only:end -->" => {
+                ensure!(coordinator_only && feature.is_none(), "unmatched role end");
+                coordinator_only = false;
+                continue;
+            }
+            "<!-- /feature -->" => {
+                let tag = feature.take().context("unmatched feature end")?;
+                if !fragment.is_empty() {
+                    layer.fragments.push((tag, fragment.trim_end().to_owned()));
+                    fragment.clear();
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(name) = trimmed
+            .strip_prefix("<!-- feature:")
+            .and_then(|s| s.strip_suffix(" -->"))
+        {
+            ensure!(feature.is_none(), "nested feature guard: {name}");
+            feature = Some(Feature::deserialize(name.into_deserializer()).map_err(
+                |err: serde::de::value::Error| anyhow::anyhow!("invalid prompt feature: {err}"),
+            )?);
             continue;
         }
-        if is_child && in_coordinator_only {
+        let note = trimmed
+            .strip_prefix("<!-- child-only:")
+            .and_then(|s| s.strip_suffix("-->"));
+        let child_line;
+        let text = if let Some(inner) = note {
+            ensure!(!coordinator_only, "child note in coordinator block");
+            let indent = &line[..line.len() - line.trim_start().len()];
+            child_line = format!("{indent}{}", inner.trim());
+            child_line.as_str()
+        } else {
+            line
+        };
+        ensure!(
+            !text.contains("<!--") && !text.contains("-->"),
+            "unrecognized prompt marker: {line}"
+        );
+        if (is_child && coordinator_only) || (!is_child && note.is_some()) {
             continue;
         }
-        if trimmed.is_empty() && out.last().is_some_and(|prev| prev.trim().is_empty()) {
-            continue;
+        append_line(&mut layer.catalog, text);
+        if feature.is_some() {
+            append_line(&mut fragment, text);
+        } else {
+            append_line(&mut layer.base, text);
         }
-        out.push(line.to_string());
     }
-    out.join("\n").trim().to_string()
+    ensure!(
+        !coordinator_only && feature.is_none(),
+        "unclosed prompt guard"
+    );
+    layer.base.truncate(layer.base.trim_end().len());
+    layer.catalog.truncate(layer.catalog.trim_end().len());
+    Ok(layer)
 }
 
-/// Compiled `core.md` layer for coordinator (`is_child = false`) or child (`is_child = true`).
+fn compile_roles(raw: &str) -> [CompiledLayer; 2] {
+    [false, true]
+        .map(|is_child| compile_layer(raw, is_child).expect("invalid bundled prompt layer"))
+}
+
+static CORE: LazyLock<[CompiledLayer; 2]> = LazyLock::new(|| compile_roles(CORE_LAYER));
+static USAGE: LazyLock<[CompiledLayer; 2]> = LazyLock::new(|| compile_roles(USAGE_LAYER));
+
+/// The complete role catalog, including every guarded tool.
 #[must_use]
 pub fn core_layer(is_child: bool) -> &'static str {
-    if is_child {
-        CORE_CHILD.as_str()
-    } else {
-        CORE_COORDINATOR.as_str()
-    }
+    &CORE[usize::from(is_child)].catalog
 }
 
-/// Compiled `usage.md` layer for coordinator (`is_child = false`) or child (`is_child = true`).
+/// The complete role catalog, including every guarded rule.
 #[must_use]
 pub fn usage_layer(is_child: bool) -> &'static str {
-    if is_child {
-        USAGE_CHILD.as_str()
-    } else {
-        USAGE_COORDINATOR.as_str()
-    }
+    &USAGE[usize::from(is_child)].catalog
+}
+
+/// Session-invariant part of the tool documentation.
+#[must_use]
+pub fn core_base(is_child: bool) -> &'static str {
+    &CORE[usize::from(is_child)].base
+}
+
+/// Session-invariant part of the usage instructions.
+#[must_use]
+pub fn usage_base(is_child: bool) -> &'static str {
+    &USAGE[usize::from(is_child)].base
+}
+
+pub(super) fn session_layers(
+    is_child: bool,
+    enabled: &BTreeSet<Feature>,
+) -> [(&'static str, String); 2] {
+    let role = usize::from(is_child);
+    [
+        (
+            "session-tools",
+            CORE[role].session_text("# Session tools", enabled),
+        ),
+        (
+            "session-usage",
+            USAGE[role].session_text("# Mandatory session rules", enabled),
+        ),
+    ]
 }
 
 /// Source file of one layer (breakdown provenance).
 #[must_use]
 pub fn layer_source(name: &str) -> Option<&'static str> {
     match name {
-        "core" => Some("prompts/layers/core.md"),
-        "usage" => Some("prompts/layers/usage.md"),
+        "core" | "session-tools" => Some("prompts/layers/core.md"),
+        "usage" | "session-usage" => Some("prompts/layers/usage.md"),
         "opinionated" => Some("prompts/layers/opinionated.md"),
         "model-prompts" => Some("prompts/layers/model_prompts.toml"),
         _ => None,
@@ -91,6 +215,60 @@ pub fn layer_source(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_and_feature_guards_partition_the_catalog() {
+        let raw = "first\n\n<!-- coordinator-only:start -->\n<!-- feature:ask -->\nquestion\n<!-- /feature -->\n<!-- coordinator-only:end -->\n  <!-- child-only: note -->\n\nlast";
+        let [root, child] = compile_roles(raw);
+        assert_eq!(root.catalog, "first\n\nquestion\n\nlast");
+        assert_eq!(root.base, "first\n\nlast");
+        assert_eq!(child.base, "first\n\n  note\n\nlast");
+        assert_eq!(child.base, child.catalog);
+        let ask = BTreeSet::from([Feature::Ask]);
+        assert_eq!(root.session_text("# Tools", &ask), "# Tools\n\nquestion");
+        assert_eq!(child.session_text("# Tools", &ask), "");
+        assert_eq!(root.session_text("# Tools", &BTreeSet::new()), "");
+    }
+
+    #[test]
+    fn invalid_markers_fail_even_in_hidden_blocks() {
+        for raw in [
+            "<!-- feature:not-a-tool -->\n<!-- /feature -->",
+            "<!-- feature:ask -->",
+            "<!-- /feature -->",
+            "<!-- feature:ask -->\n<!-- feature:spawn -->\n<!-- /feature -->\n<!-- /feature -->",
+            "<!-- coordinator-only:start -->\n<!-- feature:ask -->\n<!-- coordinator-only:end -->\n<!-- /feature -->",
+            "<!-- coordinator-only:end -->",
+            "<!-- coordinator-only:start -->",
+            "<!-- coordinator-only:start -->\n<!-- feature:typo -->\n<!-- /feature -->\n<!-- coordinator-only:end -->",
+            "inline <!-- feature:ask -->",
+        ] {
+            for is_child in [false, true] {
+                assert!(compile_layer(raw, is_child).is_err(), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_tool_and_usage_fragments_move_together() {
+        // Interactive supervisor, attached print, and inline print all admit
+        // ordinary children; only the first has an answering client.
+        for (ask, inbox) in [(true, true), (false, true), (false, false)] {
+            let mut enabled = BTreeSet::from([Feature::Spawn]);
+            if ask {
+                enabled.insert(Feature::Ask);
+            }
+            if inbox {
+                enabled.insert(Feature::Inbox);
+            }
+            let [(_, tools), (_, rules)] = session_layers(/*is_child*/ false, &enabled);
+            assert_eq!(tools.contains("rlm.ask("), ask);
+            assert_eq!(rules.contains("await rlm.ask(...)"), ask);
+            assert_eq!(tools.contains("rlm.inbox.read("), inbox);
+            assert!(tools.contains("rlm.spawn_many("));
+            assert!(rules.contains("Before spawning"));
+        }
+    }
 
     #[test]
     fn compiled_layers_strip_all_html_markers() {
