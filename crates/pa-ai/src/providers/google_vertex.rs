@@ -31,6 +31,7 @@ use crate::utils_inner::stream_failure::{
 
 pub const VERTEX_API_VERSION: &str = "v1";
 const GCP_VERTEX_CREDENTIALS_MARKER: &str = "gcp-vertex-credentials";
+const DEFAULT_ADC_TIMEOUT_MS: u64 = 30_000;
 
 /// Provider-native options.
 #[derive(Clone, Default)]
@@ -95,25 +96,74 @@ fn resolve_location(options: &GoogleVertexOptions) -> Result<String, String> {
 /// Divergence from the TS google-auth-library ADC: the token comes from an explicit
 /// `GOOGLE_OAUTH_ACCESS_TOKEN` env var or the gcloud CLI's credential source; failures surface as
 /// provider errors.
-fn resolve_adc_access_token() -> Result<String, String> {
+async fn resolve_adc_access_token(
+    signal: Option<&tokio_util::sync::CancellationToken>,
+    timeout_ms: Option<u64>,
+) -> Result<String, ProviderError> {
+    if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(ProviderError::Aborted);
+    }
     if let Ok(token) = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN") {
         if !token.trim().is_empty() {
             return Ok(token.trim().to_string());
         }
     }
-    let output = std::process::Command::new("gcloud")
-        .args(["auth", "print-access-token"])
-        .output()
-        .map_err(|error| format!("Failed to run gcloud for ADC access token: {error}"))?;
+    run_adc_token_command(
+        "gcloud",
+        &["auth", "print-access-token"],
+        signal,
+        timeout_ms,
+    )
+    .await
+}
+
+async fn run_adc_token_command(
+    program: &str,
+    args: &[&str],
+    signal: Option<&tokio_util::sync::CancellationToken>,
+    timeout_ms: Option<u64>,
+) -> Result<String, ProviderError> {
+    if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(ProviderError::Aborted);
+    }
+    let adc_timeout_ms =
+        timeout_ms.map_or(DEFAULT_ADC_TIMEOUT_MS, |ms| ms.min(DEFAULT_ADC_TIMEOUT_MS));
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).kill_on_drop(true);
+    let child_future = tokio::time::timeout(
+        std::time::Duration::from_millis(adc_timeout_ms),
+        command.output(),
+    );
+    let timed = match signal {
+        Some(signal) => {
+            tokio::select! {
+                () = signal.cancelled() => return Err(ProviderError::Aborted),
+                result = child_future => result,
+            }
+        }
+        None => child_future.await,
+    };
+    let Ok(result) = timed else {
+        return Err(ProviderError::Message(format!(
+            "Timed out after {adc_timeout_ms}ms running {program} for ADC access token"
+        )));
+    };
+    let output = result.map_err(|error| {
+        ProviderError::Message(format!(
+            "Failed to run {program} for ADC access token: {error}"
+        ))
+    })?;
     if !output.status.success() {
-        return Err(format!(
-            "gcloud auth print-access-token failed: {}",
+        return Err(ProviderError::Message(format!(
+            "{program} auth print-access-token failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        )));
     }
     let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if token.is_empty() {
-        return Err("gcloud returned an empty access token".to_string());
+        return Err(ProviderError::Message(format!(
+            "{program} returned an empty access token"
+        )));
     }
     Ok(token)
 }
@@ -327,7 +377,8 @@ async fn run_stream(
     if let Some(api_key) = api_key {
         headers.push(("x-goog-api-key".into(), api_key));
     } else {
-        let token = resolve_adc_access_token().map_err(ProviderError::Message)?;
+        let token =
+            resolve_adc_access_token(options.base.signal.as_ref(), options.base.timeout_ms).await?;
         headers.push(("Authorization".into(), format!("Bearer {token}")));
     }
 
@@ -367,7 +418,7 @@ async fn run_stream(
         return Err(error);
     }
 
-    writer.push(AssistantMessageEvent::Start {
+    writer.push_partial(|| AssistantMessageEvent::Start {
         partial: output.clone(),
     });
 
@@ -421,6 +472,9 @@ async fn run_stream(
             stream_failure_from_stop_reason(output.stop_reason_raw.as_deref(), None),
         ));
     }
+    state
+        .verify_completed(output)
+        .map_err(ProviderError::StreamFailure)?;
 
     Ok(())
 }
@@ -616,5 +670,34 @@ mod tests {
         assert!(thinking.enabled);
         assert_eq!(thinking.level, None);
         assert_eq!(thinking.budget_tokens, Some(32768));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn adc_command_is_non_blocking_cancellable_and_deadline_bounded() {
+        let token =
+            run_adc_token_command("sh", &["-c", "printf 'vertex-token\n'"], None, Some(1_000))
+                .await
+                .expect("token output");
+        assert_eq!(token, "vertex-token");
+
+        // On a single-threaded runtime, a synchronous child wait would starve the cancel task.
+        let signal = tokio_util::sync::CancellationToken::new();
+        let cancel_handle = signal.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            cancel_handle.cancel();
+        });
+        let aborted =
+            run_adc_token_command("sh", &["-c", "sleep 10"], Some(&signal), Some(5_000)).await;
+        assert_eq!(aborted, Err(ProviderError::Aborted));
+
+        let timed_out = run_adc_token_command("sh", &["-c", "sleep 10"], None, Some(40))
+            .await
+            .expect_err("stalled ADC command must time out");
+        assert!(
+            timed_out.to_string().contains("Timed out after 40ms"),
+            "unexpected timeout error: {timed_out}"
+        );
     }
 }

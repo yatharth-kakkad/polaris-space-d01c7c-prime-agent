@@ -254,6 +254,53 @@ class McpRegistryTest(unittest.TestCase):
 
         run(scenario())
 
+    def test_unused_per_name_locks_are_pruned_while_contended_waiters_serialize(self):
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        in_flight = 0
+        max_in_flight = 0
+
+        async def config(server):
+            nonlocal in_flight, max_in_flight
+            if server.startswith("missing-"):
+                raise KeyError(f"unknown connection: {server}")
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            entered.set()
+            await gate.wait()
+            in_flight -= 1
+            return {"type": "http", "url": f"https://{server}"}
+
+        async def open_generation(generation):
+            generation.session = FakeSession([])
+
+        async def scenario():
+            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
+                for idx in range(10):
+                    with self.assertRaises(KeyError):
+                        await mcp._registry.get(f"missing-{idx}")
+                self.assertEqual(mcp._registry._locks, {})
+                self.assertEqual(mcp._registry._lock_refs, {})
+
+                first = asyncio.create_task(mcp._registry.get("shared"))
+                await entered.wait()
+                second = asyncio.create_task(mcp._registry.get("shared"))
+                await asyncio.sleep(0)
+                self.assertEqual(list(mcp._registry._locks), ["shared"])
+                self.assertEqual(mcp._registry._lock_refs["shared"], 2)
+                gate.set()
+                await asyncio.gather(first, second)
+                self.assertEqual(max_in_flight, 1)
+                self.assertEqual(mcp._registry._locks, {})
+                self.assertEqual(mcp._registry._lock_refs, {})
+
+                await mcp._registry.reload("never-opened")
+                await mcp._registry.reload()
+                self.assertEqual(mcp._registry._locks, {})
+                self.assertEqual(mcp._registry._generations, {})
+
+        run(scenario())
+
     def test_call_timeout_cancels_request(self):
         cancelled = False
 

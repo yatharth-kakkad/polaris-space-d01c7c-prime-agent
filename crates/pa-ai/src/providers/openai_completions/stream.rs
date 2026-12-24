@@ -84,7 +84,7 @@ impl StreamingState {
             }));
         let index = self.output.content.len() - 1;
         self.text_block = Some(index);
-        writer.push(AssistantMessageEvent::TextStart {
+        writer.push_partial(|| AssistantMessageEvent::TextStart {
             content_index: index as u64,
             partial: self.output.clone(),
         });
@@ -109,7 +109,7 @@ impl StreamingState {
             }));
         let index = self.output.content.len() - 1;
         self.thinking_block = Some(index);
-        writer.push(AssistantMessageEvent::ThinkingStart {
+        writer.push_partial(|| AssistantMessageEvent::ThinkingStart {
             content_index: index as u64,
             partial: self.output.clone(),
         });
@@ -154,7 +154,7 @@ impl StreamingState {
         if let Some(id) = id {
             self.tool_call_blocks_by_id.insert(id.to_string(), index);
         }
-        writer.push(AssistantMessageEvent::ToolcallStart {
+        writer.push_partial(|| AssistantMessageEvent::ToolcallStart {
             content_index: index as u64,
             partial: self.output.clone(),
         });
@@ -192,13 +192,15 @@ fn extract_tool_call_extra_content(tool_call: &Value) -> Option<Value> {
 fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWriter) {
     for index in 0..state.output.content.len() {
         match &state.output.content[index] {
-            AssistantContent::Text(text) => writer.push(AssistantMessageEvent::TextEnd {
-                content_index: index as u64,
-                content: text.text.clone(),
-                partial: state.output.clone(),
-            }),
+            AssistantContent::Text(text) => {
+                writer.push_partial(|| AssistantMessageEvent::TextEnd {
+                    content_index: index as u64,
+                    content: text.text.clone(),
+                    partial: state.output.clone(),
+                });
+            }
             AssistantContent::Thinking(thinking) => {
-                writer.push(AssistantMessageEvent::ThinkingEnd {
+                writer.push_partial(|| AssistantMessageEvent::ThinkingEnd {
                     content_index: index as u64,
                     content: thinking.thinking.clone(),
                     partial: state.output.clone(),
@@ -214,14 +216,18 @@ fn finish_blocks(state: &mut StreamingState, writer: &AssistantMessageEventWrite
                 if let AssistantContent::ToolCall(tool_call) = &mut state.output.content[index] {
                     tool_call.arguments = arguments;
                 }
-                let tool_call = match &state.output.content[index] {
-                    AssistantContent::ToolCall(tool_call) => tool_call.clone(),
-                    _ => unreachable!("index points at a tool call"),
-                };
-                writer.push(AssistantMessageEvent::ToolcallEnd {
-                    content_index: index as u64,
-                    tool_call,
-                    partial: state.output.clone(),
+                writer.push_partial(|| {
+                    let tool_call = match &state.output.content[index] {
+                        AssistantContent::ToolCall(tool_call) => tool_call.clone(),
+                        AssistantContent::Text(_) | AssistantContent::Thinking(_) => {
+                            unreachable!("index points at a tool call")
+                        }
+                    };
+                    AssistantMessageEvent::ToolcallEnd {
+                        content_index: index as u64,
+                        tool_call,
+                        partial: state.output.clone(),
+                    }
                 });
             }
         }
@@ -309,7 +315,7 @@ fn handle_chunk(
         if let Some(AssistantContent::Thinking(thinking)) = state.output.content.get_mut(index) {
             thinking.thinking.push_str(reasoning_delta);
         }
-        writer.push(AssistantMessageEvent::ThinkingDelta {
+        writer.push_partial(|| AssistantMessageEvent::ThinkingDelta {
             content_index: index as u64,
             delta: reasoning_delta.to_string(),
             partial: state.output.clone(),
@@ -322,7 +328,7 @@ fn handle_chunk(
             if let Some(AssistantContent::Text(text)) = state.output.content.get_mut(index) {
                 text.text.push_str(content);
             }
-            writer.push(AssistantMessageEvent::TextDelta {
+            writer.push_partial(|| AssistantMessageEvent::TextDelta {
                 content_index: index as u64,
                 delta: content.to_string(),
                 partial: state.output.clone(),
@@ -379,7 +385,7 @@ fn handle_chunk(
                     }
                 }
             }
-            writer.push(AssistantMessageEvent::ToolcallDelta {
+            writer.push_partial(|| AssistantMessageEvent::ToolcallDelta {
                 content_index: index as u64,
                 delta: delta_text,
                 partial: state.output.clone(),
@@ -462,7 +468,7 @@ fn handle_chunk(
                 }));
             let index = state.output.content.len() - 1;
             state.reasoning_details_block = Some(index);
-            writer.push(AssistantMessageEvent::ThinkingStart {
+            writer.push_partial(|| AssistantMessageEvent::ThinkingStart {
                 content_index: index as u64,
                 partial: state.output.clone(),
             });
@@ -671,7 +677,7 @@ async fn run_stream(
         ));
     }
 
-    writer.push(AssistantMessageEvent::Start {
+    writer.push_partial(|| AssistantMessageEvent::Start {
         partial: output.clone(),
     });
 

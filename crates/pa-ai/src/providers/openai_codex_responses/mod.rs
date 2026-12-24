@@ -25,6 +25,7 @@ use crate::providers::openai_codex_responses::session::{
 };
 use crate::providers::openai_codex_responses::websocket::{
     acquire_websocket, build_cached_websocket_request_body, release_connection, ContinuationState,
+    WebSocketDeadlines,
 };
 use crate::providers::openai_responses_shared::{
     convert_responses_messages, convert_responses_tools, ConvertResponsesMessagesOptions,
@@ -41,7 +42,9 @@ use crate::utils_inner::diagnostics::now_ms;
 use crate::utils_inner::http::{send, HttpResponse, RequestOptions};
 use crate::utils_inner::json_parse::parse_json_with_repair;
 use crate::utils_inner::sse::SseDecoder;
-use crate::utils_inner::stream_failure::{record_stream_failure, ProviderError};
+use crate::utils_inner::stream_failure::{
+    record_stream_failure, stream_failure_from_stop_reason, ProviderError,
+};
 
 mod errors;
 pub(crate) mod request;
@@ -291,7 +294,9 @@ async fn run_stream(
                     // reach the SSE fallback.
                     let transport_error = match &error {
                         CodexStreamError::Transport(transport) => transport,
-                        CodexStreamError::Api(_) | CodexStreamError::Protocol(_) => {
+                        CodexStreamError::Api(_)
+                        | CodexStreamError::Protocol(_)
+                        | CodexStreamError::StreamFailure(_) => {
                             return Err(error.into_provider_error());
                         }
                         CodexStreamError::Aborted => return Err(error.into_provider_error()),
@@ -353,7 +358,7 @@ async fn run_stream(
         return Err(api_error.into_provider_error());
     }
 
-    writer.push(AssistantMessageEvent::Start {
+    writer.push_partial(|| AssistantMessageEvent::Start {
         partial: output.clone(),
     });
     run_sse_stream(&mut response, model, &options, output, writer).await?;
@@ -404,11 +409,13 @@ async fn run_websocket_attempt(
 ) -> Result<(), CodexStreamError> {
     let session_id = options.base.session_id.as_deref();
     let url = resolve_codex_websocket_url(&model.base_url);
+    let deadlines = WebSocketDeadlines::from_timeout_ms(options.base.timeout_ms);
     let connection = acquire_websocket(
         &url,
         websocket_headers,
         session_id,
         options.base.signal.clone(),
+        deadlines,
     )
     .await?;
 
@@ -442,7 +449,7 @@ async fn run_websocket_attempt(
     }
 
     let sent = connection
-        .send_request(&request_body, options.base.signal.clone())
+        .send_request(&request_body, options.base.signal.clone(), deadlines)
         .await;
 
     let mut keep_connection = true;
@@ -471,7 +478,7 @@ async fn run_websocket_attempt(
                         if !start_emitted && is_codex_visible_response_event(&event) {
                             start_emitted = true;
                             *websocket_started = true;
-                            writer.push(AssistantMessageEvent::Start {
+                            writer.push_partial(|| AssistantMessageEvent::Start {
                                 partial: start_partial.clone(),
                             });
                         }
@@ -487,7 +494,7 @@ async fn run_websocket_attempt(
                     }
                 }
             }
-            processor.finish()?;
+            finish_codex_stream(&processor, options.base.signal.as_ref())?;
             Ok(())
         }
         .await;
@@ -594,7 +601,7 @@ async fn run_sse_stream(
                 .map_err(CodexStreamError::into_provider_error)?;
             processor.handle_event(&mapped.event)?;
         }
-        processor.finish()?;
+        finish_codex_stream(&processor, options.base.signal.as_ref())?;
         Ok(())
     }
     .await;
@@ -602,6 +609,25 @@ async fn run_sse_stream(
         processor.settle_partial_tool_calls();
     }
     stream_result
+}
+
+fn finish_codex_stream(
+    processor: &ResponsesStreamProcessor<'_>,
+    signal: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<(), ProviderError> {
+    processor.finish()?;
+    if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return Err(ProviderError::Aborted);
+    }
+    if matches!(
+        processor.stop_reason(),
+        StopReason::Aborted | StopReason::Error
+    ) {
+        return Err(ProviderError::StreamFailure(
+            stream_failure_from_stop_reason(processor.stop_reason_raw(), None),
+        ));
+    }
+    Ok(())
 }
 
 /// Map one Codex stream event, first retaining a `response.failed` event's reported usage on
@@ -2194,5 +2220,77 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn failed_and_cancelled_response_done_emit_error_without_panicking() {
+        for status in ["failed", "cancelled"] {
+            let terminal = json!({
+                "type": "response.done",
+                "response": {
+                    "id": "resp_term",
+                    "status": status,
+                    "usage": { "input_tokens": 4, "output_tokens": 2, "total_tokens": 6 }
+                }
+            });
+
+            // 1. WebSocket transport.
+            let ws_server = spawn_scripted_codex_server(vec![vec![vec![terminal.clone()]]]).await;
+            let ws_model = codex_test_model(ws_server.port);
+            let ws_session = format!("session-done-{status}-{}", std::process::id());
+            let ws_opts = codex_test_options(&ws_server, &ws_session);
+            let mut ws_stream =
+                stream_openai_codex_responses(&ws_model, &codex_test_context("hi"), Some(&ws_opts));
+            let mut ws_terminals = 0usize;
+            while let Some(ev) = ws_stream.next_event().await {
+                if matches!(ev, AssistantMessageEvent::Error { .. }) {
+                    ws_terminals += 1;
+                }
+                assert!(
+                    !matches!(ev, AssistantMessageEvent::Done { .. }),
+                    "status={status} must never emit Done"
+                );
+            }
+            assert_eq!(ws_terminals, 1);
+            let ws_result = ws_stream.result().await;
+            assert_eq!(ws_result.stop_reason, StopReason::Error);
+            assert_eq!(ws_result.stop_reason_raw.as_deref(), Some(status));
+            assert_eq!(ws_result.usage.total_tokens, 6);
+
+            // 2. SSE transport.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sse_port = listener.local_addr().unwrap().port();
+            let sse_payload = format!("data: {terminal}\n\ndata: [DONE]\n\n");
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_payload}",
+                    sse_payload.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+            let sse_model = codex_test_model(sse_port);
+            let sse_opts = OpenAICodexResponsesOptions {
+                base: StreamOptions {
+                    api_key: Some(mock_codex_token()),
+                    transport: Some(Transport::Sse),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let sse_result = stream_openai_codex_responses(
+                &sse_model,
+                &codex_test_context("hi"),
+                Some(&sse_opts),
+            )
+            .result()
+            .await;
+            assert_eq!(sse_result.stop_reason, StopReason::Error);
+            assert_eq!(sse_result.stop_reason_raw.as_deref(), Some(status));
+            assert_eq!(sse_result.usage.total_tokens, 6);
+        }
     }
 }

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator
 from dataclasses import dataclass
@@ -260,33 +261,50 @@ def _note_degrade(snapshot: "BashSnapshot") -> None:
 
 
 async def _bounded_wait(
-    wait: Awaitable[BashResult], bound: float | None
+    handle: "BashHandle", *, owned: bool, bound: float | None
 ) -> BashResult | None:
-    """Await a command wait, abandoning it after `bound` seconds.
+    """Await a command wait, returning None on yield-window degrade.
 
-    Returns None only on the degrade: the wait task keeps running (cancelling
-    an owned wait would kill the command — the degrade must not), and its
-    late result is consumed silently by the done callback.
+    Wait tasks and done callbacks are cleaned up immediately on both degrade
+    and cancellation; owned commands are terminated only when the caller's own
+    await is cancelled, never on a yield-window degrade.
     """
     if bound is None:
-        return await wait
-    wait_task = asyncio.ensure_future(wait)
+        try:
+            return await handle._wait()
+        except asyncio.CancelledError:
+            if owned:
+                await handle._terminate_owned_on_cancel()
+            raise
+    wait_task = asyncio.ensure_future(handle._wait())
     try:
         done, _pending = await asyncio.wait({wait_task}, timeout=bound)
     except asyncio.CancelledError:
-        # An interrupt inside the window: the wait must observe the cancel
-        # (an owned await runs its kill dance in _wait_owned) before the
-        # CancelledError propagates.
         wait_task.cancel()
         while not wait_task.done():
             try:
                 await asyncio.shield(wait_task)
             except asyncio.CancelledError:
                 continue
+        if owned:
+            await handle._terminate_owned_on_cancel()
         raise
-    if wait_task in done:
+    if wait_task in done or wait_task.done():
         return wait_task.result()
-    wait_task.add_done_callback(_consume_notice_task)
+    caller = asyncio.current_task()
+    cancelling_before = caller.cancelling() if caller is not None else 0
+    wait_task.cancel()
+    while not wait_task.done():
+        try:
+            await asyncio.shield(wait_task)
+        except asyncio.CancelledError:
+            continue
+    if caller is not None and caller.cancelling() > cancelling_before:
+        if owned:
+            await handle._terminate_owned_on_cancel()
+        raise asyncio.CancelledError()
+    if not wait_task.cancelled():
+        return wait_task.result()
     return None
 
 
@@ -305,15 +323,190 @@ _hook_lock = threading.Lock()
 # session id the host exports), plus <id>.out and <id>.rc.
 _PERSISTENT_DIR = "persistent-shells"
 _PERSISTENT_POLL = 1.0
-# Gate on stdin, then run the command in its own shell so exit/exec/set -e
-# cannot skip the atomic status write.
-_PERSISTENT_WRAPPER = (
-    "read -r _prime_agent_gate || exit 127\n"
-    "exec 0</dev/null\n"
-    '"$1" -c "$2"\n'
-    "__prime_status=$?\n"
-    "printf '%s\\n' \"$__prime_status\" > \"$3.tmp\" && mv -f \"$3.tmp\" \"$3\"\n"
-)
+# Self-contained runner for persistent shells: gates on stdin, executes the
+# shell script in the persistent process group, keeps on-disk `<id>.out`
+# bounded to `head_cap + marker + tail_cap` even across kernel restarts, and
+# atomically records `<id>.rc` on normal exit.
+_PERSISTENT_RUNNER = """\
+import os, selectors, signal, subprocess, sys, threading, time
+from collections import deque
+
+shell, script, head_cap_s, tail_cap_s, out_path, rc_path = sys.argv[1:7]
+head_cap = int(head_cap_s)
+tail_cap = int(tail_cap_s)
+cap = head_cap + tail_cap
+
+if not sys.stdin.buffer.readline():
+    os._exit(127)
+try:
+    sys.stdin.close()
+except OSError:
+    pass
+
+out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT, 0o600)
+r_fd, w_fd = os.pipe()
+wake_r, wake_w = os.pipe()
+os.set_blocking(r_fd, False)
+os.set_blocking(wake_r, False)
+
+sigs = [
+    s for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT")
+    if (s := getattr(signal, name, None)) is not None
+]
+for s in sigs:
+    signal.signal(s, signal.SIG_IGN)
+
+def _restore_signals():
+    for s in sigs:
+        signal.signal(s, signal.SIG_DFL)
+
+try:
+    child = subprocess.Popen(
+        [shell, "-c", script],
+        stdin=subprocess.DEVNULL,
+        stdout=w_fd,
+        stderr=w_fd,
+        close_fds=True,
+        preexec_fn=_restore_signals,
+    )
+except BaseException:
+    for fd in (w_fd, r_fd, wake_r, wake_w, out_fd):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    os._exit(127)
+os.close(w_fd)
+
+def _pwrite_all(fd, data, offset):
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, offset)
+        view = view[n:]
+        offset += n
+
+def _pump():
+    written_raw = 0
+    capped = False
+    tail_chunks = deque()
+    tail_size = 0
+    dropped = 0
+    dirty = False
+    last_flush = 0.0
+
+    def flush_capped():
+        nonlocal dirty, last_flush
+        marker = f"\\n... [{dropped} bytes dropped] ...\\n".encode("ascii")
+        _pwrite_all(out_fd, marker + b"".join(tail_chunks), head_cap)
+        dirty = False
+        last_flush = time.monotonic()
+
+    def ingest(chunk):
+        nonlocal written_raw, capped, tail_size, dropped, dirty
+        if not capped:
+            if written_raw + len(chunk) <= cap:
+                start = written_raw
+                _pwrite_all(out_fd, chunk, start)
+                written_raw += len(chunk)
+                if written_raw > head_cap:
+                    tail_part = chunk[max(0, head_cap - start):]
+                    if tail_part:
+                        tail_chunks.append(tail_part)
+                        tail_size += len(tail_part)
+                return
+            if written_raw < head_cap:
+                need_head = head_cap - written_raw
+                _pwrite_all(out_fd, chunk[:need_head], written_raw)
+                written_raw = head_cap
+                chunk = chunk[need_head:]
+            capped = True
+        if chunk:
+            tail_chunks.append(chunk)
+            tail_size += len(chunk)
+            while tail_size > tail_cap:
+                excess = tail_size - tail_cap
+                oldest = tail_chunks[0]
+                if len(oldest) <= excess:
+                    tail_chunks.popleft()
+                    tail_size -= len(oldest)
+                    dropped += len(oldest)
+                else:
+                    tail_chunks[0] = oldest[excess:]
+                    tail_size -= excess
+                    dropped += excess
+            dirty = True
+
+    def drain_available():
+        while True:
+            try:
+                chunk = os.read(r_fd, 65536)
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+            if not chunk:
+                return True
+            ingest(chunk)
+            if dirty and time.monotonic() - last_flush >= 0.05:
+                flush_capped()
+
+    with selectors.DefaultSelector() as sel:
+        sel.register(r_fd, selectors.EVENT_READ)
+        sel.register(wake_r, selectors.EVENT_READ)
+        while True:
+            ready = {key.fd for key, _ in sel.select(0.05 if dirty else None)}
+            eof = False
+            if r_fd in ready:
+                eof = drain_available()
+            if eof:
+                if dirty:
+                    flush_capped()
+                break
+            if wake_r in ready:
+                deadline = time.monotonic() + 0.02
+                while not drain_available():
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or not sel.select(rem):
+                        break
+                if dirty:
+                    flush_capped()
+                break
+            if dirty and (not ready or time.monotonic() - last_flush >= 0.05):
+                flush_capped()
+
+pump_thread = threading.Thread(target=_pump, daemon=True)
+pump_thread.start()
+rc = child.wait()
+try:
+    os.write(wake_w, b"x")
+except OSError:
+    pass
+os.close(wake_w)
+pump_thread.join()
+for fd in (r_fd, wake_r, out_fd):
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+if rc >= 0:
+    tmp_rc = f"{rc_path}.tmp"
+    rc_fd = os.open(tmp_rc, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(rc_fd, f"{rc}\\n".encode("ascii"))
+    finally:
+        os.close(rc_fd)
+    os.replace(tmp_rc, rc_path)
+    os._exit(0)
+
+sig = -rc
+try:
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+except OSError:
+    pass
+os._exit(128 + sig)
+"""
 
 
 def _current_cell_completion_context() -> tuple[asyncio.Event, asyncio.Task[Any] | None] | None:
@@ -601,7 +794,11 @@ class BashHandle:
         self._activity_id = secrets.token_hex(16)
         completion_context = _current_cell_completion_context()
         self._creating_cell_finished = completion_context[0] if completion_context else None
-        self._creating_cell_task = completion_context[1] if completion_context else None
+        self._creating_cell_task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = (
+            weakref.ref(completion_context[1])
+            if completion_context and completion_context[1] is not None
+            else None
+        )
         self._awaited_by_creating_cell = False
         self._buffer = _BoundedBuffer()
         self._done = threading.Event()
@@ -760,6 +957,17 @@ class BashHandle:
         self._stall_watcher_task: asyncio.Task[None] | None = None
 
     @property
+    def _creating_cell_task(self) -> asyncio.Task[Any] | None:
+        ref = getattr(self, "_creating_cell_task_ref", None)
+        if ref is None:
+            return None
+        task = ref()
+        if task is None or task.done():
+            self._creating_cell_task_ref = None
+            return None
+        return task
+
+    @property
     def started_at(self) -> float:
         """Monotonic start timestamp for this command."""
         return self._started
@@ -913,9 +1121,13 @@ class BashHandle:
             self._stall_resolved = False
             self._stall_resolve_note = ""
         self._wake_stall_watcher()
+        self._stall_watcher_task = None
 
     def _refresh_persistent_output_activity(self, now: float) -> None:
         del now
+
+    def _passive_stall_poll_interval(self) -> float | None:
+        return None
 
     def _schedule_stall_watcher(self) -> None:
         if self._stall_timeout_s is None or self._done.is_set() or self._reaped:
@@ -947,7 +1159,7 @@ class BashHandle:
                     if self._done.is_set() or self._reaped:
                         return
                     if self._stall_resolved or self._stall_alert_count >= _MAX_STALL_ALERTS:
-                        sleep_s: float | None = None
+                        sleep_s = self._passive_stall_poll_interval()
                     else:
                         if self._stall_alerted and self._stall_last_alert_at is not None:
                             deadline = self._stall_last_alert_at + repeat_s
@@ -1001,6 +1213,7 @@ class BashHandle:
             with self._stall_lock:
                 self._stall_loop = None
                 self._stall_wakeup = None
+            self._stall_watcher_task = None
 
     async def _emit_stall_notice(self, *, idle_s: float, duration_s: float) -> None:
         from . import repl
@@ -1169,12 +1382,20 @@ class BashHandle:
         if not _IS_POSIX:
             try:
                 while chunk := stdout.read1(_READ_CHUNK):
-                    self._buffer.write(chunk)
-                    self._note_output_activity()
+                    self._pump_transfer = True
+                    try:
+                        self._buffer.write(chunk)
+                        self._note_output_activity()
+                    finally:
+                        self._pump_transfer = False
             except (OSError, ValueError):
                 pass
-            stdout.close()
-            self._eof.set()
+            finally:
+                try:
+                    stdout.close()
+                except OSError:
+                    pass
+                self._eof.set()
             return
         fd = stdout.fileno()
         try:
@@ -1291,13 +1512,16 @@ class BashHandle:
         finalize_callbacks: list[Callable[[], None]] = []
         if delivered is None and not self._done.is_set():
             if not _IS_POSIX:
-                self._abandon_completion()
-                self._drain_grace()
                 with self._kill_lock:
                     reaped = self._reap_group()
                     self._reaped = True
                     # Reaped: pid fallbacks are gone, so the handle may finally close.
                     cast("_winjob.JobProcess", self._proc).close()
+                # All job members are now terminated; drain final pipe bytes
+                # before abandoning completion framing and freezing the result.
+                self._drain_grace()
+                self._abandon_completion()
+                with self._kill_lock:
                     # Serialize finalization with any in-flight Windows kill() so
                     # _stop_requested reflects confirmed termination before _stopped
                     # freezes, without holding _kill_lock across done callbacks.
@@ -1341,6 +1565,8 @@ class BashHandle:
             callback()
         if reaped:
             _record_journal(self._pid, active=False)
+        self._creating_cell_task_ref = None
+        self._stall_watcher_task = None
         with _live_lock:
             _live_handles.discard(self)
             _activity_order.append(self._activity_id)
@@ -1488,6 +1714,13 @@ class BashHandle:
                 return
         callback()
 
+    def _remove_done_callback(self, callback: Callable[[], None]) -> None:
+        with self._callback_lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                pass
+
     def _note_result_consumed(self) -> None:
         """Record a read of the finished result from any cell or task while a
         cell is live: a read before completion does not count, and neither does
@@ -1583,6 +1816,8 @@ class BashHandle:
             # the bridge while a process is finishing. Shell results stay usable.
             return
         finally:
+            if self._done.is_set():
+                self._creating_cell_finished = None
             # Reap and deliver (or report rejection) before releasing kernel residency.
             repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
 
@@ -1644,6 +1879,9 @@ class BashHandle:
     async def _wait(self) -> BashResult:
         # Asyncio-native wakeup: no executor thread is parked for the command's
         # duration, so many concurrent awaits cannot exhaust the default pool.
+        if self._done.is_set():
+            assert self._result is not None
+            return self._result
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[None] = loop.create_future()
 
@@ -1654,7 +1892,10 @@ class BashHandle:
                 pass  # awaiting loop already closed
 
         self._add_done_callback(_wake)
-        await fut
+        try:
+            await fut
+        finally:
+            self._remove_done_callback(_wake)
         assert self._result is not None
         return self._result
 
@@ -1817,9 +2058,8 @@ class BashHandle:
                     raise
             else:
                 bound = None
-            wait = self._wait_owned() if owned else self._wait()
             try:
-                result = yield from _bounded_wait(wait, bound).__await__()
+                result = yield from _bounded_wait(self, owned=owned, bound=bound).__await__()
             except asyncio.CancelledError:
                 cancelled = True
                 raise
@@ -1903,6 +2143,35 @@ class BashHandle:
         return f"<BashHandle pid={self._pid} {state} command={self.command!r}>"
 
 
+def _parse_dropped_marker(middle: bytes) -> int | None:
+    if (
+        len(middle) <= 128
+        and middle.startswith(b"\n... [")
+        and middle.endswith(b" bytes dropped] ...\n")
+        and middle[6:-20].isdigit()
+    ):
+        return int(middle[6:-20])
+    return None
+
+
+def _persistent_output_total_bytes(path: str) -> int | None:
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return None
+    with f:
+        size = os.fstat(f.fileno()).st_size
+        if size <= _HEAD_CAP + _TAIL_CAP:
+            return size
+        extra = size - _HEAD_CAP - _TAIL_CAP
+        if extra <= 128:
+            middle = os.pread(f.fileno(), extra, _HEAD_CAP)
+            dropped = _parse_dropped_marker(middle)
+            if dropped is not None:
+                return _HEAD_CAP + _TAIL_CAP + dropped
+        return size
+
+
 class _OutputFile:
     """Bounded view of a persistent shell's output file: first _HEAD_CAP plus last _TAIL_CAP bytes.
 
@@ -1928,9 +2197,14 @@ class _OutputFile:
             if size <= _HEAD_CAP + _TAIL_CAP:
                 return f.read(size).decode("utf-8", errors="replace")
             head = f.read(_HEAD_CAP)
+            extra = size - _HEAD_CAP - _TAIL_CAP
+            dropped: int | None = None
+            if extra <= 128:
+                dropped = _parse_dropped_marker(f.read(extra))
             f.seek(size - _TAIL_CAP)
             tail = f.read(_TAIL_CAP)
-        marker = f"\n... [{size - _HEAD_CAP - _TAIL_CAP} bytes dropped] ...\n"
+        dropped_bytes = extra if dropped is None else dropped
+        marker = f"\n... [{dropped_bytes} bytes dropped] ...\n"
         return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
 
 
@@ -1963,7 +2237,11 @@ class PersistentBashHandle(BashHandle):
         self._activity_id = shell_id
         completion_context = _current_cell_completion_context()
         self._creating_cell_finished = completion_context[0] if completion_context else None
-        self._creating_cell_task = completion_context[1] if completion_context else None
+        self._creating_cell_task_ref = (
+            weakref.ref(completion_context[1])
+            if completion_context and completion_context[1] is not None
+            else None
+        )
         self._awaited_by_creating_cell = False
         self._home = home
         self._buffer = _OutputFile(_persistent_file(home, shell_id, "out"))  # type: ignore[assignment]
@@ -1987,10 +2265,8 @@ class PersistentBashHandle(BashHandle):
             0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(started_at)).total_seconds()
         )
         self._init_stall_state(stall_timeout_s)
-        try:
-            self._persistent_out_size = os.stat(cast("_OutputFile", self._buffer)._path).st_size
-        except OSError:
-            self._persistent_out_size = 0
+        initial_total = _persistent_output_total_bytes(cast("_OutputFile", self._buffer)._path)
+        self._persistent_out_size = 0 if initial_total is None else initial_total
         self._pid = pid
         self._start_id = start_id
         self._proc = proc  # type: ignore[assignment]
@@ -2006,13 +2282,17 @@ class PersistentBashHandle(BashHandle):
         del now
         if self._done.is_set() or self._reaped:
             return
-        try:
-            size = os.stat(cast("_OutputFile", self._buffer)._path).st_size
-        except OSError:
+        total = _persistent_output_total_bytes(cast("_OutputFile", self._buffer)._path)
+        if total is None:
             return
-        if size > self._persistent_out_size:
-            self._persistent_out_size = size
+        if total > self._persistent_out_size:
+            self._persistent_out_size = total
             self._note_output_activity()
+
+    def _passive_stall_poll_interval(self) -> float | None:
+        if self._stall_timeout_s is None:
+            return None
+        return min(_PERSISTENT_POLL, max(0.05, self._stall_timeout_s / 2.0))
 
     def kill(self, sig: int = signal.SIGTERM, grace: float = 5.0) -> None:
         # Even a fresh Popen may have been reaped by the watcher before it
@@ -2087,6 +2367,8 @@ class PersistentBashHandle(BashHandle):
             callback, self._reap_callback = self._reap_callback, None
         if callback is not None:
             callback()
+        self._creating_cell_task_ref = None
+        self._stall_watcher_task = None
         with _live_lock:
             _activity_order.append(self._activity_id)
             while len(_activity_order) > _ACTIVITY_HISTORY_CAP:
@@ -2145,6 +2427,9 @@ class PersistentBashHandle(BashHandle):
                 self._arm_consumed_notice(command)
         except (OSError, RuntimeError):
             return
+        finally:
+            if self._done.is_set():
+                self._creating_cell_finished = None
 
     def __repr__(self) -> str:
         state = f"exit_code={self._result.exit_code}" if self._result else "running"
@@ -2460,23 +2745,43 @@ def _spawn_persistent(
     os.makedirs(home, mode=0o700, exist_ok=True)
     shell = _shell()
     script = f'{{\n{_with_prefix(command)}\n}}\n__prime_status=$?\nwait\nexit "$__prime_status"\n'
-    out_fd = os.open(_persistent_file(home, shell_id, "out"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    out_path = _persistent_file(home, shell_id, "out")
+    rc_path = _persistent_file(home, shell_id, "rc")
     launch_cwd = os.getcwd()
+    out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(out_fd)
     from . import file_guard
 
     file_guard.record_cwd(launch_cwd)
-    with open(out_fd, "wb") as out:
+    try:
         proc = subprocess.Popen(
-            [shell, "-c", _PERSISTENT_WRAPPER, "prime-agent-persistent", shell, script,
-             _persistent_file(home, shell_id, "rc")],
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                _PERSISTENT_RUNNER,
+                shell,
+                script,
+                str(_HEAD_CAP),
+                str(_TAIL_CAP),
+                out_path,
+                rc_path,
+            ],
             cwd=launch_cwd,
             env=_child_env(),
             stdin=subprocess.PIPE,
-            stdout=out,
-            stderr=subprocess.STDOUT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+    except BaseException:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+        raise
     gate = cast("Any", proc.stdin)
+    released = False
     try:
         # The wrapper runs nothing until the shell is registered: a failure
         # (or a kernel death) before the gate byte closes the pipe instead.
@@ -2494,8 +2799,15 @@ def _spawn_persistent(
             json.dump(record, f)
         os.replace(temp, path)
         gate.write(b"\n")
+        released = True
     finally:
         gate.close()
+        if not released:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.SubprocessError:
+                pass
+            _remove_shell_files(home, shell_id)
     return PersistentBashHandle(
         command,
         shell_id,

@@ -56,33 +56,49 @@ pub fn parse_command_args(args_string: &str) -> Vec<String> {
 
 /// Substitute `$1`, `$@`, `$ARGUMENTS`, and `${@:N:L}` placeholders.
 /// No recursive substitution of argument values.
+#[must_use]
 pub fn substitute_args(content: &str, args: &[String]) -> String {
     let all_args = args.join(" ");
     let mut out = String::with_capacity(content.len());
-    let bytes: Vec<char> = content.chars().collect();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != '$' {
-            out.push(bytes[i]);
-            i += 1;
+    let mut pos = 0;
+    while pos < content.len() {
+        let tail = &content[pos..];
+        let Some(ch) = tail.chars().next() else {
+            break;
+        };
+        if ch != '$' {
+            out.push(ch);
+            pos += ch.len_utf8();
             continue;
         }
-        // $ at end of string.
-        if i + 1 >= bytes.len() {
+        if tail.len() == 1 {
             out.push('$');
             break;
         }
-        let next = bytes[i + 1];
-        // ${@:N[:L]}
-        if next == '{' {
-            if let Some(close) = bytes[i + 2..].iter().position(|c| *c == '}') {
-                let inner: String = bytes[i + 2..i + 2 + close].iter().collect();
-                if let Some(rest) = inner.strip_prefix("@:") {
-                    let mut parts = rest.splitn(2, ':');
-                    let start = parts.next().unwrap_or("0").parse::<usize>().unwrap_or(1);
-                    let start = start.saturating_sub1_or_zero();
-                    let length = parts.next().and_then(|l| l.parse::<usize>().ok());
-                    let slice: Vec<&str> = match length {
+        // ${@:N[:L]} — digits only so malformed slices stay literal.
+        if let Some(after_open) = tail.strip_prefix("${@:") {
+            if let Some(close) = after_open.find('}') {
+                let spec = &after_open[..close];
+                let parsed_slice = match spec.split_once(':') {
+                    Some((start_s, len_s))
+                        if !start_s.is_empty()
+                            && start_s.bytes().all(|b| b.is_ascii_digit())
+                            && !len_s.is_empty()
+                            && len_s.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        Some((
+                            start_s.parse::<usize>().ok(),
+                            Some(len_s.parse::<usize>().unwrap_or(usize::MAX)),
+                        ))
+                    }
+                    None if !spec.is_empty() && spec.bytes().all(|b| b.is_ascii_digit()) => {
+                        Some((spec.parse::<usize>().ok(), None))
+                    }
+                    _ => None,
+                };
+                if let Some((start_opt, length_opt)) = parsed_slice {
+                    let start = start_opt.map_or(args.len(), |n| n.saturating_sub(1));
+                    let slice: Vec<&str> = match length_opt {
                         Some(length) => args
                             .iter()
                             .skip(start)
@@ -92,55 +108,43 @@ pub fn substitute_args(content: &str, args: &[String]) -> String {
                         None => args.iter().skip(start).map(String::as_str).collect(),
                     };
                     out.push_str(&slice.join(" "));
-                    i += 2 + close + 1;
+                    pos += "${@:".len() + close + 1;
                     continue;
                 }
             }
             out.push('$');
-            i += 1;
+            pos += 1;
             continue;
         }
-        // ARGUMENTS
-        if content[i..].starts_with("$ARGUMENTS") {
+        if tail.starts_with("$ARGUMENTS") {
             out.push_str(&all_args);
-            i += "$ARGUMENTS".len();
+            pos += "$ARGUMENTS".len();
             continue;
         }
-        if next == '@' {
+        if tail.starts_with("$@") {
             out.push_str(&all_args);
-            i += 2;
+            pos += 2;
             continue;
         }
-        if next.is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
+        let digits = &tail[1..];
+        let digit_len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0 {
+            if let Some(index) = digits[..digit_len]
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+            {
+                if let Some(value) = args.get(index) {
+                    out.push_str(value);
+                }
             }
-            let number: String = bytes[i + 1..j].iter().collect();
-            let index: usize = number.parse().unwrap_or(0);
-            if let Some(value) = args.get(index.saturating_sub(1)) {
-                out.push_str(value);
-            }
-            i = j;
+            pos += 1 + digit_len;
             continue;
         }
         out.push('$');
-        i += 1;
+        pos += 1;
     }
     out
-}
-
-trait SaturatingSub1OrZero {
-    fn saturating_sub1_or_zero(self) -> usize;
-}
-impl SaturatingSub1OrZero for usize {
-    fn saturating_sub1_or_zero(self) -> usize {
-        if self == 0 {
-            0
-        } else {
-            self - 1
-        }
-    }
 }
 
 fn load_template_from_file(file_path: &Path, source_info: SourceInfo) -> Option<PromptTemplate> {
@@ -355,6 +359,17 @@ mod tests {
         assert_eq!(substitute_args("plain text", &args), "plain text");
         // TS regex greedily matches $10 as positional 10 (missing -> empty).
         assert_eq!(substitute_args("cost is $10", &args), "cost is ");
+        // Unicode prefix must never slice mid-codepoint and must still expand tokens.
+        assert_eq!(substitute_args("é$1", &args), "éone");
+        assert_eq!(substitute_args("é $ARGUMENTS", &args), "é one two three");
+        assert_eq!(
+            substitute_args("🚀 ${@:2:1} 日本語 $@", &args),
+            "🚀 two 日本語 one two three"
+        );
+        // Invalid selectors ($0, overflow, malformed slice) must not substitute args[0].
+        assert_eq!(substitute_args("$0", &args), "");
+        assert_eq!(substitute_args("$999999999999999999999999999", &args), "");
+        assert_eq!(substitute_args("${@:abc}", &args), "${@:abc}");
     }
 
     #[test]

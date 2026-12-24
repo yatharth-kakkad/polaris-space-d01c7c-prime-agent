@@ -9,7 +9,84 @@ use super::{
 /// How long the shutdown waits for the connections' fan-outs to flush.
 const SHUTDOWN_FLUSH_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
+fn eviction_pending_tokens() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 impl Worker {
+    pub(super) fn is_eviction_pending(&self) -> bool {
+        eviction_pending_tokens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&self.config.token)
+    }
+
+    pub(super) fn clear_eviction_pending(&self) {
+        eviction_pending_tokens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.config.token);
+    }
+
+    /// Under-fence idle passivation confirmation: verifies all idle gates and
+    /// optional expected idle generation before entering eviction-pending state.
+    pub(super) async fn handle_prepare_idle_passivation(
+        &self,
+        payload: &Value,
+    ) -> DaemonResponse {
+        if !self.engine.can_passivate_worker().await {
+            return response_failure(
+                None,
+                "prepare_idle_passivation",
+                "Worker engine is not passivatable",
+                None,
+            );
+        }
+        let expected_seq = payload.get("expectedEventSequence").and_then(Value::as_u64);
+        let expected_activity = payload
+            .get("expectedLastActivityMs")
+            .and_then(Value::as_u64);
+        let core = self.core.lock().unwrap();
+        let still_idle = core.created
+            && !core.busy
+            && !core.compacting
+            && !core.shutdown_requested
+            && !core.queued_input_suspended
+            && !core.recovery_review_required
+            && core.store.is_some()
+            && core.eviction_blocking_client_ids.is_empty()
+            && core.steering.is_empty()
+            && core.follow_up.is_empty()
+            && core.pending_next_turn.is_empty()
+            && !self.input_pauses.paused()
+            && !self.user_bash.is_running()
+            && self.user_questions.list().is_empty()
+            && !self.side_questions.has_active_runs()
+            && expected_seq.is_none_or(|seq| core.last_event_sequence == seq)
+            && expected_activity.is_none_or(|ts| core.last_activity_ms == ts);
+        if !still_idle {
+            return response_failure(
+                None,
+                "prepare_idle_passivation",
+                "Worker is no longer idle",
+                None,
+            );
+        }
+        eviction_pending_tokens()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(self.config.token.clone());
+        drop(core);
+        response_success(None, "prepare_idle_passivation", None)
+    }
+
+    pub(super) fn handle_cancel_idle_passivation(&self) -> DaemonResponse {
+        self.clear_eviction_pending();
+        response_success(None, "cancel_idle_passivation", None)
+    }
+
     /// `update_snapshot` (supervisor plane, update flow spec §8): a read-only
     /// capture; the queue lanes persist BEFORE replying, so the reported queue
     /// and the durable respawn state agree (`busy` is the continuation signal).
@@ -66,6 +143,7 @@ impl Worker {
     /// Graceful stop: the connection loop exits the process after
     /// replying. The session's telemetry finalizes first.
     pub(crate) async fn handle_shutdown(&self, payload: &Value) -> DaemonResponse {
+        self.clear_eviction_pending();
         let daemon_wide = payload.get("daemonShutdown").and_then(Value::as_bool) == Some(true);
         // The session is closing: the continuation mint sites and their
         // settle-hook retries bail, but unlike a kill the close KEEPS the
@@ -171,12 +249,42 @@ impl Worker {
         // The verdict is durable BEFORE the reply: the supervisor may escalate
         // the stop as soon as the reply lands. Parked (suspended) lanes are not
         // busy: they wait for an explicit resume.
-        let busy = {
-            let core = self.core.lock().unwrap();
-            !core.queued_input_suspended
-                && (!core.steering.is_empty() || !core.follow_up.is_empty())
-        };
-        let _ = self.record_recovery(busy, "shutdown");
+        {
+            let mut guard = self.recovery.lock().unwrap();
+            let (active_session_id, session_id, session_file, lanes, busy, suspended, review) = {
+                let core = self.core.lock().unwrap();
+                let lanes = queue_lanes(&core);
+                let busy = !core.queued_input_suspended
+                    && (!lanes.steering.is_empty() || !lanes.follow_up.is_empty());
+                (
+                    core.active_session_id.clone(),
+                    core.store
+                        .as_ref()
+                        .map(|store| store.session_id().to_string())
+                        .unwrap_or_default(),
+                    core.store
+                        .as_ref()
+                        .map(|store| store.path.to_string_lossy().to_string()),
+                    lanes,
+                    busy,
+                    core.queued_input_suspended,
+                    core.recovery_review_required,
+                )
+            };
+            if let Some(journal) = guard.as_mut() {
+                let _ = journal.record_queue_checkpoint_review(
+                    &active_session_id,
+                    &session_id,
+                    session_file.as_deref(),
+                    busy,
+                    "shutdown",
+                    &lanes.steering,
+                    &lanes.follow_up,
+                    suspended,
+                    review,
+                );
+            }
+        }
         // The reply unlocks the process exit (and the supervisor's stop
         // escalation), so every connection's fan-out first writes the
         // frames broadcast so far - the kill's `session_closed` among them:

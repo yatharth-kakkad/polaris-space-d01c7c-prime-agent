@@ -781,10 +781,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .iter()
             .any(|name| name == PYTHON_TOOL_NAME),
         include_shell_examples: active_tool_names.iter().any(|name| name == "bash"),
-        include_refine: model_visible_skills.iter().any(|skill| {
-            !skill.disable_model_invocation
-                && skill.name == crate::prompts::system_prompt::REFINE_SKILL_NAME
-        }),
+        include_refine: auto_refine_allowed
+            && model_visible_skills.iter().any(|skill| {
+                !skill.disable_model_invocation
+                    && skill.name == crate::prompts::system_prompt::REFINE_SKILL_NAME
+            }),
     };
     let (existing_messages, has_thinking_entry, has_service_tier_entry) = {
         let session = wiring.session.lock().await;
@@ -975,7 +976,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .map(super::loop_guard::LoopGuard::before_tool_call_hook),
         after_tool_call,
         should_stop_after_turn: {
-            let steering = config.queued_steering_probe.take();
+            let steering = config.queued_steering_probe.clone();
             let boundary = config.should_stop_after_turn.take();
             let guard = loop_guard.clone();
             Some(std::sync::Arc::new(move |context| {
@@ -999,7 +1000,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
                 })
             }))
         },
-        should_stop_before_turn: config.queued_steering_probe.clone(),
+        should_stop_before_turn: config.queued_steering_probe.take(),
         steering_mode: config.steering_mode,
         follow_up_mode: config.follow_up_mode,
         on_run_start: {

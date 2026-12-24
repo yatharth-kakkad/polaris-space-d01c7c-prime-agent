@@ -2264,6 +2264,127 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.handle_for(gone.pid))
         self.assertEqual(self.files(), [])
 
+    async def test_persistent_output_log_is_bounded_on_disk(self):
+        with (
+            mock.patch.object(bash_module, "_HEAD_CAP", 256),
+            mock.patch.object(bash_module, "_TAIL_CAP", 512),
+        ):
+            cmd = f"{shlex.quote(sys.executable)} -c \"import sys; sys.stdout.write('H'*300 + 'M'*4000 + 'T'*600)\""
+            handle = bash(cmd, persistent=True)
+            self.pgids.append(handle.pid)
+            out_path = os.path.join(self.home, f"{handle._activity_id}.out")
+            with mock.patch.object(bash_module, "_remove_shell_files"):
+                result = await asyncio.wait_for(handle, 5)
+                disk_size = os.stat(out_path).st_size
+            bash_module._remove_shell_files(self.home, handle._activity_id)
+            self.assertLessEqual(disk_size, 256 + 512 + 64)
+            self.assertTrue(result.output.startswith("H" * 256))
+            self.assertTrue(result.output.endswith("T" * 512))
+            self.assertIn("[4132 bytes dropped]", result.output)
+
+    async def test_finished_history_and_degraded_cancelled_awaits_release_tasks_and_callbacks(self):
+        import gc
+        import weakref
+
+        cell_done = asyncio.Event()
+
+        async def fake_cell():
+            return bytearray(64 * 1024)
+
+        async def spawn_in_cell():
+            t = asyncio.create_task(fake_cell())
+            await t
+            ref = weakref.ref(t)
+            ctx = (cell_done, t)
+            with mock.patch.object(
+                bash_module, "_current_cell_completion_context", side_effect=lambda: ctx
+            ):
+                handle = bash("sleep 2", stall_timeout_s=0.5)
+            ctx = None
+            del t
+            return handle, ref
+
+        h, owner_ref = await spawn_in_cell()
+        cell_done.set()
+        await asyncio.sleep(0)
+        gc.collect()
+        self.assertIsNone(owner_ref())
+
+        # Degraded and cancelled awaits must not accumulate dormant callbacks.
+        _ = h.pid  # mark background (unowned)
+        bash_module._set_completion_notices_wired(True)
+        self.addCleanup(bash_module._set_completion_notices_wired, False)
+        with mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.05):
+            snap = await h
+            self.assertIsInstance(snap, bash_module.BashSnapshot)
+        waiter = asyncio.create_task(h._wait())
+        await asyncio.sleep(0.02)
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        with h._callback_lock:
+            # Only the single background completion notice waiter remains.
+            self.assertLessEqual(len(h._callbacks), 1)
+        h.kill()
+        await asyncio.wait_for(h._wait(), 5)
+        self.assertIsNone(h._stall_watcher_task)
+
+    def test_windows_watch_drains_late_stdout_before_freezing_result(self):
+        handle = object.__new__(bash_module.BashHandle)
+        handle.command = "echo late"
+        handle._activity_id = "w" * 32
+        handle._buffer = bash_module._BoundedBuffer()
+        handle._done = threading.Event()
+        handle._eof = threading.Event()
+        handle._completion_terminal = threading.Event()
+        handle._completion_output = None
+        handle._completion_lock = threading.Lock()
+        handle._completion_pending = b""
+        handle._status = None
+        handle._status_known = threading.Event()
+        handle._status_known.set()
+        handle._reaped = False
+        handle._stop_requested = False
+        handle._stop_signals = set()
+        handle._stopped = False
+        handle._result = None
+        handle._callbacks = []
+        handle._reap_callback = None
+        handle._callback_lock = threading.Lock()
+        handle._kill_lock = threading.Lock()
+        handle._started = time.monotonic()
+        handle._init_stall_state(0.0)
+        handle._pid = 99999
+        handle._job = None
+        handle._wake_write = -1
+        handle._pump_transfer = False
+        handle._creating_cell_task_ref = None
+
+        class FakeWinProc:
+            stdout = None
+
+            def wait(self):
+                return 0
+
+            def close(self):
+                # Simulate late pipe bytes arriving right after reap/close before EOF.
+                def _late():
+                    time.sleep(0.02)
+                    handle._buffer.write(b"late-windows-stdout\n")
+                    handle._eof.set()
+
+                threading.Thread(target=_late, daemon=True).start()
+
+        handle._proc = FakeWinProc()
+        with (
+            mock.patch.object(bash_module, "_IS_POSIX", False),
+            mock.patch.object(bash_module, "_taskkill_tree", return_value=True),
+            mock.patch.object(bash_module, "_record_journal"),
+        ):
+            handle._watch()
+        self.assertIsNotNone(handle._result)
+        self.assertEqual(handle._result.output, "late-windows-stdout\n")
+
 class BashInventedKwargsTest(unittest.TestCase):
     """The invented-kwarg teaching surface: `timeout=` (the eval trace's
     recurring invention) is declined with the real signature and the

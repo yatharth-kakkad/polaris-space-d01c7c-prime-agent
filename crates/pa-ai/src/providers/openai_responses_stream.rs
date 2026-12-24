@@ -22,8 +22,8 @@ use crate::types::{
 };
 use crate::utils_inner::json_parse::{parse_streaming_json, StreamingJsonAccumulator};
 use crate::utils_inner::stream_failure::{
-    classify_stream_failure, ProviderError, ProviderErrorObject, StreamFailureError,
-    StreamFailureInfo, StreamFailureKind,
+    classify_stream_failure, stream_drop_failure, OpenStreamBlock, ProviderError,
+    ProviderErrorObject, StreamFailureError, StreamFailureInfo,
 };
 
 /// Streaming slot state for one output item.
@@ -121,10 +121,11 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 redacted: None,
                                 rest: Map::default(),
                             }));
-                        self.writer.push(AssistantMessageEvent::ThinkingStart {
-                            content_index: content_index as u64,
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ThinkingStart {
+                                content_index: content_index as u64,
+                                partial: self.output.clone(),
+                            });
                         if let Some(index) = output_index {
                             self.slots.insert(
                                 index,
@@ -144,10 +145,11 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 text_signature: None,
                                 rest: Map::default(),
                             }));
-                        self.writer.push(AssistantMessageEvent::TextStart {
-                            content_index: content_index as u64,
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::TextStart {
+                                content_index: content_index as u64,
+                                partial: self.output.clone(),
+                            });
                         if let Some(index) = output_index {
                             self.slots.insert(
                                 index,
@@ -186,10 +188,11 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 thought_signature: None,
                                 rest: Map::default(),
                             }));
-                        self.writer.push(AssistantMessageEvent::ToolcallStart {
-                            content_index: content_index as u64,
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ToolcallStart {
+                                content_index: content_index as u64,
+                                partial: self.output.clone(),
+                            });
                         if let Some(index) = output_index {
                             self.slots.insert(
                                 index,
@@ -264,11 +267,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         {
                             block.thinking.push_str(delta);
                         }
-                        self.writer.push(AssistantMessageEvent::ThinkingDelta {
-                            content_index: content_index as u64,
-                            delta: delta.to_string(),
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ThinkingDelta {
+                                content_index: content_index as u64,
+                                delta: delta.to_string(),
+                                partial: self.output.clone(),
+                            });
                     }
                 }
             }
@@ -299,11 +303,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         {
                             block.thinking.push_str("\n\n");
                         }
-                        self.writer.push(AssistantMessageEvent::ThinkingDelta {
-                            content_index: content_index as u64,
-                            delta: "\n\n".to_string(),
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ThinkingDelta {
+                                content_index: content_index as u64,
+                                delta: "\n\n".to_string(),
+                                partial: self.output.clone(),
+                            });
                     }
                 }
             }
@@ -322,11 +327,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         {
                             block.thinking.push_str(delta);
                         }
-                        self.writer.push(AssistantMessageEvent::ThinkingDelta {
-                            content_index: content_index as u64,
-                            delta: delta.to_string(),
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ThinkingDelta {
+                                content_index: content_index as u64,
+                                delta: delta.to_string(),
+                                partial: self.output.clone(),
+                            });
                     }
                 }
             }
@@ -386,11 +392,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                             {
                                 block.text.push_str(delta);
                             }
-                            self.writer.push(AssistantMessageEvent::TextDelta {
-                                content_index: content_index as u64,
-                                delta: delta.to_string(),
-                                partial: self.output.clone(),
-                            });
+                            self.writer
+                                .push_partial(|| AssistantMessageEvent::TextDelta {
+                                    content_index: content_index as u64,
+                                    delta: delta.to_string(),
+                                    partial: self.output.clone(),
+                                });
                         }
                     }
                 }
@@ -431,11 +438,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                             {
                                 block.text.push_str(delta);
                             }
-                            self.writer.push(AssistantMessageEvent::TextDelta {
-                                content_index: content_index as u64,
-                                delta: delta.to_string(),
-                                partial: self.output.clone(),
-                            });
+                            self.writer
+                                .push_partial(|| AssistantMessageEvent::TextDelta {
+                                    content_index: content_index as u64,
+                                    delta: delta.to_string(),
+                                    partial: self.output.clone(),
+                                });
                         }
                     }
                 }
@@ -462,11 +470,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                     parsed.as_object().cloned().unwrap_or_default();
                             }
                         }
-                        self.writer.push(AssistantMessageEvent::ToolcallDelta {
-                            content_index: content_index as u64,
-                            delta: delta.to_string(),
-                            partial: self.output.clone(),
-                        });
+                        self.writer
+                            .push_partial(|| AssistantMessageEvent::ToolcallDelta {
+                                content_index: content_index as u64,
+                                delta: delta.to_string(),
+                                partial: self.output.clone(),
+                            });
                     }
                 }
             }
@@ -496,11 +505,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         }
                         if let Some(delta) = arguments.strip_prefix(&previous_partial) {
                             if !delta.is_empty() {
-                                self.writer.push(AssistantMessageEvent::ToolcallDelta {
-                                    content_index: content_index as u64,
-                                    delta: delta.to_string(),
-                                    partial: self.output.clone(),
-                                });
+                                self.writer
+                                    .push_partial(|| AssistantMessageEvent::ToolcallDelta {
+                                        content_index: content_index as u64,
+                                        delta: delta.to_string(),
+                                        partial: self.output.clone(),
+                                    });
                             }
                         }
                     }
@@ -570,11 +580,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                     block.thinking.clone_from(&final_text);
                                     block.thinking_signature = Some(item.to_string());
                                 }
-                                self.writer.push(AssistantMessageEvent::ThinkingEnd {
-                                    content_index: content_index as u64,
-                                    content: final_text,
-                                    partial: self.output.clone(),
-                                });
+                                self.writer
+                                    .push_partial(|| AssistantMessageEvent::ThinkingEnd {
+                                        content_index: content_index as u64,
+                                        content: final_text,
+                                        partial: self.output.clone(),
+                                    });
                             }
                         }
                     }
@@ -607,7 +618,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                     block.text.clone_from(&text);
                                     block.text_signature = Some(signature);
                                 }
-                                self.writer.push(AssistantMessageEvent::TextEnd {
+                                self.writer.push_partial(|| AssistantMessageEvent::TextEnd {
                                     content_index: content_index as u64,
                                     content: text,
                                     partial: self.output.clone(),
@@ -652,11 +663,12 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 {
                                     *block = tool_call.clone();
                                 }
-                                self.writer.push(AssistantMessageEvent::ToolcallEnd {
-                                    content_index: content_index as u64,
-                                    tool_call,
-                                    partial: self.output.clone(),
-                                });
+                                self.writer
+                                    .push_partial(|| AssistantMessageEvent::ToolcallEnd {
+                                        content_index: content_index as u64,
+                                        tool_call,
+                                        partial: self.output.clone(),
+                                    });
                             } else {
                                 // No live block: emit a synthesized tool call.
                                 let arguments_text = item
@@ -689,16 +701,22 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                         rest: Map::default(),
                                     }));
                                 let content_index = self.output.content.len() - 1;
-                                let tool_call = match self.output.content.last() {
-                                    Some(AssistantContent::ToolCall(tool_call)) => {
-                                        tool_call.clone()
+                                self.writer.push_partial(|| {
+                                    let tool_call = match self.output.content.last() {
+                                        Some(AssistantContent::ToolCall(tool_call)) => {
+                                            tool_call.clone()
+                                        }
+                                        Some(
+                                            AssistantContent::Text(_)
+                                            | AssistantContent::Thinking(_),
+                                        )
+                                        | None => unreachable!("just pushed a tool call"),
+                                    };
+                                    AssistantMessageEvent::ToolcallEnd {
+                                        content_index: content_index as u64,
+                                        tool_call,
+                                        partial: self.output.clone(),
                                     }
-                                    _ => unreachable!("just pushed a tool call"),
-                                };
-                                self.writer.push(AssistantMessageEvent::ToolcallEnd {
-                                    content_index: content_index as u64,
-                                    tool_call,
-                                    partial: self.output.clone(),
                                 });
                             }
                         }
@@ -771,6 +789,25 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 if self.output.stop_reason == StopReason::Error {
                     if let Some(status) = status {
                         self.output.stop_reason_raw = Some(status.to_string());
+                    }
+                    if response.get("error").is_some_and(Value::is_object) {
+                        let error = ProviderErrorObject::parse(&response);
+                        let kind = error.kind(None);
+                        let code = error.code.or(error.error_type);
+                        let msg = format!(
+                            "{}: {}",
+                            code.as_deref().unwrap_or("unknown"),
+                            error.message.as_deref().unwrap_or("no message")
+                        );
+                        return Err(ProviderError::StreamFailure(StreamFailureError {
+                            message: msg,
+                            info: StreamFailureInfo {
+                                kind,
+                                provider_error_type: code,
+                                status: error.status,
+                                ..StreamFailureInfo::unknown()
+                            },
+                        }));
                     }
                 }
             }
@@ -933,14 +970,16 @@ impl<'a> ResponsesStreamProcessor<'a> {
 
     /// Check invariants after the stream ended (port of the trailing checks).
     pub fn finish(&self) -> Result<(), ProviderError> {
-        if self.model.provider == "xai" && !self.saw_terminal_response {
-            return Err(ProviderError::StreamFailure(StreamFailureError {
-                message: "xAI Responses stream ended before a terminal response event".to_string(),
-                info: StreamFailureInfo {
-                    kind: StreamFailureKind::Unknown,
-                    ..StreamFailureInfo::unknown()
-                },
-            }));
+        if !self.saw_terminal_response {
+            let open_block = match self.output.content.last() {
+                Some(AssistantContent::Thinking(_)) => OpenStreamBlock::Thinking,
+                Some(AssistantContent::Text(_)) => OpenStreamBlock::Text,
+                Some(AssistantContent::ToolCall(_)) => OpenStreamBlock::ToolCall,
+                None => OpenStreamBlock::None,
+            };
+            return Err(ProviderError::StreamFailure(stream_drop_failure(
+                open_block,
+            )));
         }
         Ok(())
     }
@@ -1128,6 +1167,7 @@ mod tests {
         convert_responses_messages, ConvertResponsesMessagesOptions, OPENAI_TOOL_CALL_PROVIDERS,
     };
     use crate::types::{Context, Message};
+    use crate::utils_inner::stream_failure::StreamFailureKind;
 
     fn error_event_stream_failure(event: &Value) -> StreamFailureError {
         let model: Model = serde_json::from_value(json!({
@@ -1730,5 +1770,87 @@ mod tests {
             );
             assert_eq!(output.usage, Usage::default(), "no usage must be invented");
         }
+    }
+
+    #[test]
+    fn finish_rejects_missing_terminal_response_and_accepts_incomplete() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": true, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        // Empty EOF without terminal response event -> stream_drop.
+        let mut empty_output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut empty_output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            let Err(ProviderError::StreamFailure(failure)) = processor.finish() else {
+                panic!("expected stream_drop on empty EOF");
+            };
+            assert_eq!(failure.info.kind, StreamFailureKind::StreamDrop);
+        }
+
+        // Mid-text EOF without terminal response event -> stream_drop retaining partial text.
+        let mut mid_output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut mid_output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            for event in [
+                json!({"type": "response.output_item.added", "output_index": 0,
+                    "item": {"id": "msg_1", "type": "message", "content": []}}),
+                json!({"type": "response.content_part.added", "output_index": 0,
+                    "part": {"type": "output_text", "text": ""}}),
+                json!({"type": "response.output_text.delta", "output_index": 0,
+                    "delta": "partial text"}),
+            ] {
+                processor.handle_event(&event).unwrap();
+            }
+            let Err(ProviderError::StreamFailure(failure)) = processor.finish() else {
+                panic!("expected stream_drop on mid-text EOF");
+            };
+            assert_eq!(failure.info.kind, StreamFailureKind::StreamDrop);
+        }
+        assert_eq!(
+            mid_output.content,
+            vec![AssistantContent::Text(TextContent {
+                text: "partial text".into(),
+                text_signature: None,
+                rest: Map::default(),
+            })]
+        );
+
+        // `response.incomplete` is a valid terminal completion signal (StopReason::Length).
+        let mut incomplete_output =
+            initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut incomplete_output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.incomplete",
+                    "response": {"id": "resp_inc", "status": "incomplete"}
+                }))
+                .unwrap();
+            processor.finish().expect("incomplete is a valid terminal");
+        }
+        assert_eq!(incomplete_output.stop_reason, StopReason::Length);
     }
 }

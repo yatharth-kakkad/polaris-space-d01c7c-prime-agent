@@ -250,6 +250,118 @@ pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> Harn
     state
 }
 
+/// Load harness state strictly for read-modify-write mutations: only an absent
+/// file (`NotFound`) yields an empty state; any I/O error, malformed JSON,
+/// unknown kind, or invalid entry/event record returns an error so callers
+/// never overwrite an existing store with an empty or partial snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the existing harness state file cannot be read or
+/// losslessly parsed.
+///
+/// # Panics
+///
+/// The `get_mut(kind).unwrap()` cannot panic: `empty_harness_state()` pre-populates every kind map.
+pub fn load_harness_state_strict(
+    harness_state_dir: &Path,
+    scope: HarnessScope,
+) -> anyhow::Result<HarnessState> {
+    use anyhow::Context as _;
+
+    let state_path = resolved_state_file(&get_harness_state_path(harness_state_dir));
+    let raw = match std::fs::read_to_string(&state_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(empty_harness_state());
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read harness state at {}", state_path.display()));
+        }
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("parse harness state JSON at {}", state_path.display()))?;
+    let parsed_obj = parsed.as_object().ok_or_else(|| {
+        anyhow::anyhow!(
+            "harness state at {} must be a JSON object",
+            state_path.display()
+        )
+    })?;
+    let mut state = empty_harness_state();
+    state.schema = match parsed_obj.get("schema") {
+        None | Some(serde_json::Value::Null) => 1,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            anyhow::anyhow!(
+                "harness state at {} has a non-integer schema",
+                state_path.display()
+            )
+        })?,
+    };
+    if let Some(entries_val) = parsed_obj.get("entries").filter(|val| !val.is_null()) {
+        let entries_obj = entries_val.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "harness state at {} has non-object entries",
+                state_path.display()
+            )
+        })?;
+        for (kind_name, records_val) in entries_obj {
+            if !REFINEMENT_KINDS.contains(&kind_name.as_str()) {
+                anyhow::bail!(
+                    "harness state at {} contains unsupported entry kind {kind_name:?}",
+                    state_path.display()
+                );
+            }
+            if records_val.is_null() {
+                continue;
+            }
+            let records = records_val.as_object().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "harness state at {} kind {kind_name:?} must be a JSON object",
+                    state_path.display()
+                )
+            })?;
+            let kind_key = kind_from_name(kind_name);
+            for (id, raw_entry) in records {
+                let mut entry: HarnessEntry = serde_json::from_value(raw_entry.clone())
+                    .with_context(|| {
+                        format!(
+                            "invalid harness {kind_name} entry {id:?} in {}",
+                            state_path.display()
+                        )
+                    })?;
+                entry.scope = Some(entry.scope.unwrap_or(scope));
+                state
+                    .entries
+                    .get_mut(&kind_key)
+                    .unwrap()
+                    .insert(id.clone(), entry);
+            }
+        }
+    }
+    if let Some(ref_val) = parsed_obj.get("refinements").filter(|val| !val.is_null()) {
+        let refinements = ref_val.as_array().ok_or_else(|| {
+            anyhow::anyhow!(
+                "harness state at {} has non-array refinements",
+                state_path.display()
+            )
+        })?;
+        let mut parsed_events = Vec::with_capacity(refinements.len());
+        for (idx, event) in refinements.iter().enumerate() {
+            let parsed_event: HarnessRefinementEvent = serde_json::from_value(event.clone())
+                .with_context(|| {
+                    format!(
+                        "invalid harness refinement event #{idx} in {}",
+                        state_path.display()
+                    )
+                })?;
+            parsed_events.push(parsed_event);
+        }
+        state.refinements = parsed_events;
+    }
+    Ok(state)
+}
+
 /// Merge global + local states: local ids conflict-prefixed with their scope.
 ///
 /// # Panics
@@ -352,7 +464,7 @@ pub(crate) fn try_update_harness_state<R>(
         50,
         std::time::Duration::from_millis(20),
     )?;
-    let mut state = load_harness_state(harness_state_dir, scope);
+    let mut state = load_harness_state_strict(harness_state_dir, scope)?;
     let result = update(&mut state)?;
     lock.ensure_owned()?;
     let written = save_harness_state(harness_state_dir, &state)?;
@@ -721,6 +833,37 @@ mod tests {
             load_harness_state(&dir, HarnessScope::Global).entries[&RefinementKind::Memory]
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn update_harness_state_preserves_corrupt_or_partial_store_instead_of_clobbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = get_global_harness_state_dir(tmp.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_path = get_harness_state_path(&dir);
+
+        let corrupt = "{ not valid json";
+        std::fs::write(&state_path, corrupt).unwrap();
+        let err = update_harness_state(&dir, HarnessScope::Global, |state| {
+            state
+                .entries
+                .get_mut(&RefinementKind::Memory)
+                .unwrap()
+                .insert(
+                    "m2".to_string(),
+                    entry("m2", RefinementKind::Memory, HarnessScope::Global, "new"),
+                );
+        })
+        .expect_err("corrupt harness store must fail closed");
+        assert!(err.to_string().contains("parse harness state JSON"));
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), corrupt);
+
+        let partial = r#"{"schema":1,"entries":{"memory":{"bad":{"id":"bad"}}},"refinements":[]}"#;
+        std::fs::write(&state_path, partial).unwrap();
+        let err = update_harness_state(&dir, HarnessScope::Global, |_state| {})
+            .expect_err("invalid record in existing store must not be dropped silently");
+        assert!(err.to_string().contains("invalid harness memory entry"));
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), partial);
     }
 
     #[test]

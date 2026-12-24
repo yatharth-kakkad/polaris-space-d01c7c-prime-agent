@@ -208,6 +208,48 @@ class BashStallWatchdogTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.exit_code, 0)
                 self.assertFalse(handle.stalled)
 
+    @unittest.skipUnless(os.name == "posix", "persistent shells are POSIX-only")
+    async def test_resolved_persistent_stall_resumes_detecting_subsequent_output(self) -> None:
+        calls: list[dict] = []
+
+        async def host_request(payload: dict) -> dict:
+            calls.append(payload)
+            return {"status": "ok"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gate1 = os.path.join(tmpdir, "gate1")
+            gate2 = os.path.join(tmpdir, "gate2")
+            cmd = (
+                f"echo phase1; "
+                f"while [ ! -f '{gate1}' ]; do sleep 0.02; done; "
+                f"echo phase2; "
+                f"while [ ! -f '{gate2}' ]; do sleep 0.02; done; "
+                f"echo done"
+            )
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PRIME_AGENT_CODING_AGENT_DIR": tmpdir, "RLM_SESSION_ID": "wd-persistent"},
+                ),
+                mock.patch.object(repl, "is_active", return_value=True),
+                mock.patch.object(repl, "host_request", side_effect=host_request),
+            ):
+                handle = self._track(bash(cmd, persistent=True, stall_timeout_s=0.12))
+                await _wait_until(lambda: len(calls) == 1)
+                rlm.bash_watchdog.resolve(handle.pid, note="waiting on gate1")
+                self.assertTrue(handle.stall_resolved)
+
+                # Release gate1 without calling status(); watchdog must self-poll,
+                # detect phase2 output, clear stall_resolved, and fire alert #2 on gate2.
+                open(gate1, "w").close()
+                await _wait_until(lambda: len(calls) == 2, timeout=4.0)
+                self.assertFalse(handle.stall_resolved)
+                self.assertTrue(handle.stalled)
+
+                open(gate2, "w").close()
+                result = await asyncio.wait_for(handle._wait(), timeout=5.0)
+                self.assertEqual(result.exit_code, 0)
+
     async def test_env_threshold_and_disable_and_validation(self) -> None:
         # Env override works when per-call stall_timeout_s is omitted.
         with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_STALL_TIMEOUT_S": "0.12"}):

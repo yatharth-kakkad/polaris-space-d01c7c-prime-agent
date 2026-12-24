@@ -25,8 +25,8 @@ import os
 import re
 import threading
 import time
-from contextlib import AsyncExitStack
-from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, TypeVar
 
 from . import host_request
@@ -433,9 +433,28 @@ class _Registry:
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._generations: dict[str, _Generation] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._lock_refs: dict[str, int] = {}
         self._operations: set[asyncio.Task[Any]] = set()
         self._state = "open"
         self._shutdown_task: asyncio.Task[None] | None = None
+
+    @asynccontextmanager
+    async def _name_lock(self, name: str) -> AsyncIterator[None]:
+        lock = self._locks.get(name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[name] = lock
+        self._lock_refs[name] = self._lock_refs.get(name, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._lock_refs.get(name, 1) - 1
+            if remaining <= 0:
+                self._lock_refs.pop(name, None)
+                self._locks.pop(name, None)
+            else:
+                self._lock_refs[name] = remaining
 
     def bind_owner(self) -> asyncio.AbstractEventLoop:
         loop = asyncio.get_running_loop()
@@ -471,8 +490,7 @@ class _Registry:
     async def _get(self, server: str) -> _Generation:
         self._accepting_work()
         _validate_name(server, "server")
-        lock = self._locks.setdefault(server, asyncio.Lock())
-        async with lock:
+        async with self._name_lock(server):
             return await self._get_locked(server)
 
     async def _discard_locked(self, server: str, generation: _Generation) -> None:
@@ -531,8 +549,7 @@ class _Registry:
         async def operation() -> Any:
             self._accepting_work()
             _validate_name(server, "server")
-            lock = self._locks.setdefault(server, asyncio.Lock())
-            async with lock:
+            async with self._name_lock(server):
                 generation = await self._get_locked(server)
                 try:
                     return await generation.call(tool, arguments)
@@ -562,8 +579,9 @@ class _Registry:
 
     async def _close_name(self, name: str) -> None:
         self._assert_owner()
-        lock = self._locks.setdefault(name, asyncio.Lock())
-        async with lock:
+        if name not in self._generations and name not in self._locks:
+            return
+        async with self._name_lock(name):
             generation = self._generations.get(name)
             if generation:
                 await generation.close()

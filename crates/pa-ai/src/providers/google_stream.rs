@@ -12,12 +12,16 @@ use crate::types::{
     AssistantContent, AssistantMessage, Model, StopReason, TextContent, ThinkingContent, ToolCall,
     Usage, UsageCost,
 };
+use crate::utils_inner::stream_failure::{
+    stream_drop_failure, OpenStreamBlock, StreamFailureError,
+};
 
 /// Streaming state shared by the Gemini and Vertex providers.
 pub struct GoogleStreamState {
     /// Currently open block kind ("text" or "thinking").
     current_kind: Option<&'static str>,
     tool_call_counter: u64,
+    saw_finish_reason: bool,
 }
 
 impl GoogleStreamState {
@@ -25,6 +29,7 @@ impl GoogleStreamState {
         Self {
             current_kind: None,
             tool_call_counter: 0,
+            saw_finish_reason: false,
         }
     }
 
@@ -40,22 +45,28 @@ impl GoogleStreamState {
             return;
         };
         match kind {
-            "text" => writer.push(AssistantMessageEvent::TextEnd {
-                content_index: index as u64,
-                content: match &output.content[index] {
-                    AssistantContent::Text(text) => text.text.clone(),
-                    _ => String::new(),
-                },
-                partial: output.clone(),
-            }),
-            _ => writer.push(AssistantMessageEvent::ThinkingEnd {
-                content_index: index as u64,
-                content: match &output.content[index] {
-                    AssistantContent::Thinking(thinking) => thinking.thinking.clone(),
-                    _ => String::new(),
-                },
-                partial: output.clone(),
-            }),
+            "text" => {
+                writer.push_partial(|| AssistantMessageEvent::TextEnd {
+                    content_index: index as u64,
+                    content: match &output.content[index] {
+                        AssistantContent::Text(text) => text.text.clone(),
+                        AssistantContent::Thinking(_) | AssistantContent::ToolCall(_) => {
+                            String::new()
+                        }
+                    },
+                    partial: output.clone(),
+                });
+            }
+            _ => {
+                writer.push_partial(|| AssistantMessageEvent::ThinkingEnd {
+                    content_index: index as u64,
+                    content: match &output.content[index] {
+                        AssistantContent::Thinking(thinking) => thinking.thinking.clone(),
+                        AssistantContent::Text(_) | AssistantContent::ToolCall(_) => String::new(),
+                    },
+                    partial: output.clone(),
+                });
+            }
         }
     }
 
@@ -121,8 +132,9 @@ impl GoogleStreamState {
                                         rest: Map::default(),
                                     }));
                                 self.current_kind = Some("thinking");
-                                writer.push(AssistantMessageEvent::ThinkingStart {
-                                    content_index: (output.content.len() - 1) as u64,
+                                let start_index = (output.content.len() - 1) as u64;
+                                writer.push_partial(|| AssistantMessageEvent::ThinkingStart {
+                                    content_index: start_index,
                                     partial: output.clone(),
                                 });
                             } else {
@@ -132,8 +144,9 @@ impl GoogleStreamState {
                                     rest: Map::default(),
                                 }));
                                 self.current_kind = Some("text");
-                                writer.push(AssistantMessageEvent::TextStart {
-                                    content_index: (output.content.len() - 1) as u64,
+                                let start_index = (output.content.len() - 1) as u64;
+                                writer.push_partial(|| AssistantMessageEvent::TextStart {
+                                    content_index: start_index,
                                     partial: output.clone(),
                                 });
                             }
@@ -146,7 +159,7 @@ impl GoogleStreamState {
                                 thinking.thinking.push_str(text);
                                 thinking.thinking_signature = signature.map(str::to_string);
                             }
-                            writer.push(AssistantMessageEvent::ThinkingDelta {
+                            writer.push_partial(|| AssistantMessageEvent::ThinkingDelta {
                                 content_index: index as u64,
                                 delta: text.to_string(),
                                 partial: output.clone(),
@@ -158,7 +171,7 @@ impl GoogleStreamState {
                                 text_block.text.push_str(text);
                                 text_block.text_signature = signature.map(str::to_string);
                             }
-                            writer.push(AssistantMessageEvent::TextDelta {
+                            writer.push_partial(|| AssistantMessageEvent::TextDelta {
                                 content_index: index as u64,
                                 delta: text.to_string(),
                                 partial: output.clone(),
@@ -211,21 +224,20 @@ impl GoogleStreamState {
                             rest: Map::default(),
                         };
 
-                        let arguments_json = Value::Object(tool_call.arguments.clone()).to_string();
                         output
                             .content
                             .push(AssistantContent::ToolCall(tool_call.clone()));
                         let index = (output.content.len() - 1) as u64;
-                        writer.push(AssistantMessageEvent::ToolcallStart {
+                        writer.push_partial(|| AssistantMessageEvent::ToolcallStart {
                             content_index: index,
                             partial: output.clone(),
                         });
-                        writer.push(AssistantMessageEvent::ToolcallDelta {
+                        writer.push_partial(|| AssistantMessageEvent::ToolcallDelta {
                             content_index: index,
-                            delta: arguments_json,
+                            delta: Value::Object(tool_call.arguments.clone()).to_string(),
                             partial: output.clone(),
                         });
-                        writer.push(AssistantMessageEvent::ToolcallEnd {
+                        writer.push_partial(|| AssistantMessageEvent::ToolcallEnd {
                             content_index: index,
                             tool_call,
                             partial: output.clone(),
@@ -238,12 +250,13 @@ impl GoogleStreamState {
                 .get("finishReason")
                 .and_then(|value| value.as_str())
             {
+                self.saw_finish_reason = true;
                 output.stop_reason = map_google_stop_reason(finish_reason)?;
                 let has_tool_call = output
                     .content
                     .iter()
                     .any(|block| matches!(block, AssistantContent::ToolCall(_)));
-                if has_tool_call {
+                if has_tool_call && output.stop_reason == StopReason::Stop {
                     output.stop_reason = StopReason::ToolUse;
                 }
                 if output.stop_reason == StopReason::Error {
@@ -306,6 +319,23 @@ impl GoogleStreamState {
     /// Close any remaining open block at end of stream.
     pub fn finish(&mut self, output: &AssistantMessage, writer: &AssistantMessageEventWriter) {
         self.close_current_block(output, writer);
+    }
+
+    /// Verify that the SSE stream carried a candidate `finishReason` before EOF.
+    pub(crate) fn verify_completed(
+        &self,
+        output: &AssistantMessage,
+    ) -> Result<(), StreamFailureError> {
+        if self.saw_finish_reason {
+            return Ok(());
+        }
+        let open_block = match output.content.last() {
+            Some(AssistantContent::Thinking(_)) => OpenStreamBlock::Thinking,
+            Some(AssistantContent::Text(_)) => OpenStreamBlock::Text,
+            Some(AssistantContent::ToolCall(_)) => OpenStreamBlock::ToolCall,
+            None => OpenStreamBlock::None,
+        };
+        Err(stream_drop_failure(open_block))
     }
 }
 
@@ -559,5 +589,58 @@ mod tests {
             )
             .unwrap();
         assert_eq!(output.content.len(), 1);
+    }
+
+    #[test]
+    fn tool_calls_promote_only_normal_stop_reason() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gemini-3-pro-preview", "name": "Gemini", "provider": "google",
+            "api": "google-generative-ai", "baseUrl": "https://unused.invalid",
+            "reasoning": false, "input": ["text"], "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        for (finish_reason, expected_stop, expected_raw) in [
+            ("STOP", StopReason::ToolUse, None),
+            ("MAX_TOKENS", StopReason::Length, None),
+            (
+                "MALFORMED_FUNCTION_CALL",
+                StopReason::Error,
+                Some("MALFORMED_FUNCTION_CALL"),
+            ),
+        ] {
+            let (writer, _stream) = create_assistant_message_event_stream();
+            let mut state = GoogleStreamState::new();
+            let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+            state
+                .handle_chunk(
+                    &json!({
+                        "candidates": [{
+                            "content": {
+                                "parts": [{ "functionCall": { "name": "bash", "args": { "cmd": "ls" } } }]
+                            },
+                            "finishReason": finish_reason
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 10,
+                            "candidatesTokenCount": 5,
+                            "totalTokenCount": 15
+                        }
+                    }),
+                    &model,
+                    &mut output,
+                    &writer,
+                )
+                .unwrap();
+            state.verify_completed(&output).expect("saw finishReason");
+            assert_eq!(output.stop_reason, expected_stop, "{finish_reason}");
+            assert_eq!(
+                output.stop_reason_raw.as_deref(),
+                expected_raw,
+                "{finish_reason}"
+            );
+            assert_eq!(output.usage.total_tokens, 15, "{finish_reason}");
+        }
     }
 }

@@ -3,7 +3,9 @@
 //! the helpers below are an extension trait.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 
@@ -100,9 +102,27 @@ impl AssistantMessageEventExt for AssistantMessageEvent {
     }
 }
 
+fn into_terminal_message(event: AssistantMessageEvent) -> Option<AssistantMessage> {
+    match event {
+        AssistantMessageEvent::Done { message, .. } => Some(message),
+        AssistantMessageEvent::Error { error, .. } => Some(error),
+        AssistantMessageEvent::Start { .. }
+        | AssistantMessageEvent::TextStart { .. }
+        | AssistantMessageEvent::TextDelta { .. }
+        | AssistantMessageEvent::TextEnd { .. }
+        | AssistantMessageEvent::ThinkingStart { .. }
+        | AssistantMessageEvent::ThinkingDelta { .. }
+        | AssistantMessageEvent::ThinkingEnd { .. }
+        | AssistantMessageEvent::ToolcallStart { .. }
+        | AssistantMessageEvent::ToolcallDelta { .. }
+        | AssistantMessageEvent::ToolcallEnd { .. } => None,
+    }
+}
+
 #[derive(Default)]
 struct SharedState {
     done: bool,
+    events_discarded: bool,
     queue: VecDeque<AssistantMessageEvent>,
     waker: Option<Waker>,
     resolved: Option<AssistantMessage>,
@@ -125,13 +145,24 @@ impl SharedState {
 }
 
 struct Shared {
+    wants_events: AtomicBool,
     state: Mutex<SharedState>,
 }
 
 impl Shared {
     fn push(&self, event: AssistantMessageEvent) {
+        if !self.wants_events.load(Ordering::Acquire) && !event.is_terminal() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if state.done {
+            return;
+        }
+        if state.events_discarded {
+            if let Some(message) = into_terminal_message(event) {
+                state.done = true;
+                state.resolve(message);
+            }
             return;
         }
         if event.is_terminal() {
@@ -156,6 +187,19 @@ impl Shared {
             waker.wake();
         }
     }
+
+    fn discard_events(&self) {
+        self.wants_events.store(false, Ordering::Release);
+        if let Ok(mut state) = self.state.lock() {
+            state.events_discarded = true;
+            state.queue = VecDeque::new();
+            state.waker = None;
+        }
+    }
+
+    fn try_result(&self) -> Option<AssistantMessage> {
+        self.state.lock().unwrap().resolved.clone()
+    }
 }
 
 #[derive(Clone)]
@@ -168,6 +212,14 @@ impl AssistantMessageEventWriter {
     /// dropped.
     pub fn push(&self, event: AssistantMessageEvent) {
         self.shared.push(event);
+    }
+
+    /// Queue a non-terminal event only while an event reader remains active,
+    /// avoiding partial `AssistantMessage` snapshot clones in result-only mode.
+    pub(crate) fn push_partial(&self, build: impl FnOnce() -> AssistantMessageEvent) {
+        if self.shared.wants_events.load(Ordering::Acquire) {
+            self.shared.push(build());
+        }
     }
 
     pub fn end(&self, result: Option<AssistantMessage>) {
@@ -185,16 +237,23 @@ pub struct AssistantMessageEventStream {
     shared: Arc<Shared>,
 }
 
+impl Drop for AssistantMessageEventStream {
+    fn drop(&mut self) {
+        self.shared.discard_events();
+    }
+}
+
 impl AssistantMessageEventStream {
     /// Create a linked writer/stream pair.
     #[must_use]
     pub fn new() -> (AssistantMessageEventWriter, Self) {
         let shared = Arc::new(Shared {
+            wants_events: AtomicBool::new(true),
             state: Mutex::new(SharedState::default()),
         });
         (
             AssistantMessageEventWriter {
-                shared: shared.clone(),
+                shared: Arc::clone(&shared),
             },
             Self { shared },
         )
@@ -241,30 +300,30 @@ impl AssistantMessageEventStream {
     ///
     /// A stream terminated without a resolved message (`end(None)`) never resolves: this future
     /// hangs.
-    pub async fn result(self) -> AssistantMessage {
-        if let Some(message) = self.try_result() {
-            return message;
-        }
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        {
-            let mut state = self.shared.state.lock().unwrap();
-            if let Some(message) = &state.resolved {
-                return message.clone();
+    pub fn result(self) -> impl Future<Output = AssistantMessage> + Send {
+        let shared = Arc::clone(&self.shared);
+        drop(self);
+        async move {
+            if let Some(message) = shared.try_result() {
+                return message;
             }
-            state.waiters.push(tx);
-        }
-        match rx.await {
-            Ok(message) => message,
-            Err(_) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            {
+                let mut state = shared.state.lock().unwrap();
+                if let Some(message) = &state.resolved {
+                    return message.clone();
+                }
+                state.waiters.push(tx);
+            }
+            if let Ok(message) = rx.await {
+                message
+            } else {
                 // Sender dropped without send: re-check the resolved slot.
-                self.try_result()
+                shared
+                    .try_result()
                     .expect("event stream resolved without a final message")
             }
         }
-    }
-
-    fn try_result(&self) -> Option<AssistantMessage> {
-        self.shared.state.lock().unwrap().resolved.clone()
     }
 }
 
@@ -384,5 +443,47 @@ mod tests {
         let first = stream.next_event().await.unwrap();
         assert_eq!(first.event_type(), "done");
         assert!(stream.next_event().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn result_discards_queued_partials_and_skips_new_snapshots() {
+        let (writer, stream) = AssistantMessageEventStream::new();
+        writer.push_partial(|| AssistantMessageEvent::Start {
+            partial: sample_message(""),
+        });
+        assert_eq!(writer.shared.state.lock().unwrap().queue.len(), 1);
+
+        let result_future = stream.result();
+        assert!(
+            writer.shared.state.lock().unwrap().queue.is_empty(),
+            "entering result-only mode clears already-queued partials"
+        );
+
+        let mut built_snapshots = 0usize;
+        for _ in 0..32 {
+            writer.push_partial(|| {
+                built_snapshots += 1;
+                AssistantMessageEvent::TextDelta {
+                    content_index: 0,
+                    delta: "chunk".into(),
+                    partial: sample_message("growing"),
+                }
+            });
+            writer.push(AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "direct".into(),
+                partial: sample_message("growing"),
+            });
+        }
+        assert_eq!(built_snapshots, 0);
+        assert!(writer.shared.state.lock().unwrap().queue.is_empty());
+
+        let expected = sample_message("final");
+        writer.push(AssistantMessageEvent::Done {
+            reason: DoneStopReason::Stop,
+            message: expected.clone(),
+        });
+        assert!(writer.shared.state.lock().unwrap().queue.is_empty());
+        assert_eq!(result_future.await, expected);
     }
 }

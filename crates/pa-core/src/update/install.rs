@@ -116,6 +116,9 @@ pub fn install_root_of(executable: &Path) -> Option<PathBuf> {
 /// link must point at `../releases/<version>-<platform>-<sha256>/prime-agent`,
 /// the payload must exist, and `.archive-sha256` must match the recorded digest.
 fn read_target(root: &Path, link: &str) -> Result<InstallTarget> {
+    if !matches!(link, CURRENT_LAUNCHER | PREVIOUS_LAUNCHER) {
+        anyhow::bail!("unsupported launcher link {link:?}");
+    }
     let launcher = root.join("bin").join(link);
     let target_text = std::fs::read_link(&launcher)
         .with_context(|| format!("read the {} launcher at {}", link, launcher.display()))?;
@@ -196,12 +199,18 @@ pub fn running_release(executable: &Path) -> Result<RunningRelease> {
     })
 }
 
-/// Whether an install source is one the release layout accepts
-/// (`http://`/`https://`, the `validate_release_dir` read-side contract).
+/// Whether an install source is one the release layout accepts (`https://` URL
+/// with no embedded whitespace or control characters).
 #[must_use]
 pub fn install_source_is_valid(source: &str) -> bool {
-    let protocol = source.trim().split("://").next().unwrap_or_default();
-    protocol == "https" || protocol == "http"
+    let trimmed = source.trim_matches(|c| matches!(c, ' ' | '\r' | '\n'));
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https" && parsed.host().is_some()
 }
 
 pub use crate::platform::fs::sync_directory;
@@ -222,6 +231,13 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
         return None;
     }
     let directory = &text["../releases/".len()..text.len() - "/prime-agent".len()];
+    if directory.contains('/')
+        || directory.contains('\\')
+        || directory.contains("..")
+        || directory.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
     let digest_start = directory.rfind('-')?;
     let mut sha256 = &directory[digest_start + 1..];
     if sha256.len() > 64 + 1 + 6 {
@@ -243,6 +259,17 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
             .is_some_and(|version| !version.is_empty())
     })?;
     let version = head.strip_suffix(&format!("-{platform}"))?;
+    if version.is_empty()
+        || version == "."
+        || version.contains('/')
+        || version.contains('\\')
+        || version.contains("..")
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
     Some(ReleaseLink {
         version: version.to_string(),
         platform: platform.to_string(),
@@ -280,6 +307,43 @@ pub(super) fn validate_release_dir(release_dir: &Path, archive_sha256: &str) -> 
     Ok(())
 }
 
+fn write_sidecar_if_missing(
+    path: &Path,
+    make_content: impl FnOnce() -> String,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink sidecar {}", path.display()),
+            ));
+        }
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let content = make_content();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(path) {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(content.as_bytes()) {
+                let _ = std::fs::remove_file(path);
+                return Err(err);
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Repair missing `.archive-sha256` / `.install-source` sidecars on an otherwise
 /// intact managed release pointed to by `bin/<link>`.
 ///
@@ -294,14 +358,42 @@ pub(super) fn validate_release_dir(release_dir: &Path, archive_sha256: &str) -> 
 ///
 /// Returns an error if the launcher target, assets, or fallback source fail validation or writing fails.
 pub fn repair_missing_sidecars(root: &Path, link: &str, fallback_source: &str) -> Result<bool> {
-    let source = fallback_source.trim();
-    if !install_source_is_valid(source) {
+    if !matches!(link, CURRENT_LAUNCHER | PREVIOUS_LAUNCHER) {
+        anyhow::bail!("unsupported launcher link {link:?}");
+    }
+    if !install_source_is_valid(fallback_source) {
         anyhow::bail!("invalid fallback install source {fallback_source:?}");
     }
-    if !root.join(".managed").is_file() {
+    let source = fallback_source.trim_matches(|c| matches!(c, ' ' | '\r' | '\n'));
+    let managed_path = root.join(".managed");
+    if !std::fs::symlink_metadata(&managed_path).is_ok_and(|meta| meta.file_type().is_file()) {
         anyhow::bail!(
             "{} is not a managed prime-agent install root",
             root.display()
+        );
+    }
+    let managed_marker = {
+        use std::io::Read as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts
+            .open(&managed_path)
+            .with_context(|| format!("read {}", managed_path.display()))?;
+        let mut buf = String::new();
+        file.take(4096)
+            .read_to_string(&mut buf)
+            .with_context(|| format!("read {}", managed_path.display()))?;
+        buf
+    };
+    if managed_marker.trim() != MANAGED_MARKER {
+        anyhow::bail!(
+            "{} does not carry the {MANAGED_MARKER} managed marker",
+            managed_path.display()
         );
     }
     let launcher = root.join("bin").join(link);
@@ -314,7 +406,20 @@ pub fn repair_missing_sidecars(root: &Path, link: &str, fallback_source: &str) -
             raw_target.display()
         )
     })?;
-    let release_dir = root.join("releases").join(release_directory_name(&parsed));
+    let releases_dir = root.join("releases");
+    if !std::fs::symlink_metadata(&releases_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        anyhow::bail!(
+            "refusing to repair release under non-directory {}",
+            releases_dir.display()
+        );
+    }
+    let release_dir = releases_dir.join(release_directory_name(&parsed));
+    if !std::fs::symlink_metadata(&release_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        anyhow::bail!(
+            "refusing to repair symlinked or missing release directory {}",
+            release_dir.display()
+        );
+    }
     for asset in RELEASE_ASSETS {
         if !release_dir.join(asset).exists() {
             anyhow::bail!(
@@ -325,21 +430,22 @@ pub fn repair_missing_sidecars(root: &Path, link: &str, fallback_source: &str) -
     }
     let mut repaired = false;
     let sha_path = release_dir.join(".archive-sha256");
-    if !sha_path.exists() {
-        std::fs::write(&sha_path, format!("{}\n", parsed.sha256))
-            .with_context(|| format!("write {}", sha_path.display()))?;
+    if write_sidecar_if_missing(&sha_path, || format!("{}\n", parsed.sha256))
+        .with_context(|| format!("write {}", sha_path.display()))?
+    {
         repaired = true;
     }
     let src_path = release_dir.join(".install-source");
-    if !src_path.exists() {
-        // Prefer inheriting the valid `.install-source` from `previous` if present; otherwise use caller fallback.
+    if write_sidecar_if_missing(&src_path, || {
         let inherited = read_installation(root, PREVIOUS_LAUNCHER)
             .ok()
             .map(|prev| prev.base_url)
             .filter(|prev| install_source_is_valid(prev));
         let chosen = inherited.as_deref().unwrap_or(source);
-        std::fs::write(&src_path, format!("{chosen}\n"))
-            .with_context(|| format!("write {}", src_path.display()))?;
+        format!("{chosen}\n")
+    })
+    .with_context(|| format!("write {}", src_path.display()))?
+    {
         repaired = true;
     }
     Ok(repaired)
@@ -588,19 +694,46 @@ mod tests {
     }
 
     #[test]
-    fn install_sources_must_be_http() {
+    fn install_sources_must_be_https_without_control_chars() {
         assert!(install_source_is_valid("https://example.com"));
-        assert!(install_source_is_valid(" http://example.com "));
+        assert!(install_source_is_valid(" https://example.com/releases\n"));
+        assert!(!install_source_is_valid(" http://example.com "));
+        assert!(!install_source_is_valid("http://127.0.0.1:8080"));
+        assert!(!install_source_is_valid(
+            "https://example.com\nhttps://evil.example"
+        ));
+        assert!(!install_source_is_valid("https://example.com/\x00"));
+        assert!(!install_source_is_valid(
+            "https://example.com/path\twith-tab"
+        ));
+        assert!(!install_source_is_valid("https://"));
         assert!(!install_source_is_valid("file:///tmp/payload"));
         assert!(!install_source_is_valid("example.com"));
     }
 
     #[test]
     fn parses_release_link_shapes_only() {
-        assert!(parse_release_link(Path::new(
-            "../releases/1.2.3-linux-x64-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/prime-agent"
-        ))
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(parse_release_link(Path::new(&format!(
+            "../releases/1.2.3-linux-x64-{sha}/prime-agent"
+        )))
         .is_some());
+        assert!(parse_release_link(Path::new(&format!(
+            "../releases/0.10.8-polaris.2-linux-x64-{sha}/prime-agent"
+        )))
+        .is_some());
+        for traversal in [
+            format!("../releases/../../outside-linux-x64-{sha}/prime-agent"),
+            format!("../releases/1.2.3/../../evil-linux-x64-{sha}/prime-agent"),
+            format!("../releases/1.2.3\\..\\evil-linux-x64-{sha}/prime-agent"),
+            format!("../releases/1..2-linux-x64-{sha}/prime-agent"),
+            format!("../releases/..-linux-x64-{sha}/prime-agent"),
+        ] {
+            assert!(
+                parse_release_link(Path::new(&traversal)).is_none(),
+                "must reject traversal link {traversal}"
+            );
+        }
         assert!(
             parse_release_link(Path::new("../releases/1.2.3-other-thing/prime-agent")).is_none()
         );
@@ -609,5 +742,67 @@ mod tests {
             parse_release_link(Path::new("../releases/1.2.3-linux-x64-short/prime-agent"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn repair_missing_sidecars_hardens_symlinks_marker_and_launcher_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sha = "a".repeat(64);
+        fixture(root, CURRENT_LAUNCHER, "0.2.0", &sha);
+        let release_dir = root.join("releases").join(format!("0.2.0-linux-x64-{sha}"));
+        std::fs::remove_file(release_dir.join(".archive-sha256")).unwrap();
+        std::fs::remove_file(release_dir.join(".install-source")).unwrap();
+
+        // Unsupported launcher name is rejected even if a symlink exists there.
+        std::os::unix::fs::symlink(
+            format!("../releases/0.2.0-linux-x64-{sha}/prime-agent"),
+            root.join("bin").join("../evil"),
+        )
+        .ok();
+        assert!(repair_missing_sidecars(root, "../other", "https://example.com").is_err());
+        assert!(read_installation(root, "other").is_err());
+
+        // Wrong `.managed` marker content is rejected.
+        std::fs::write(root.join(".managed"), "wrong-marker").unwrap();
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://example.com").is_err());
+
+        // Symlinked `.managed` file is rejected even when its target carries MANAGED_MARKER.
+        let fake_marker = dir.path().join("fake-managed");
+        std::fs::write(&fake_marker, MANAGED_MARKER).unwrap();
+        std::fs::remove_file(root.join(".managed")).unwrap();
+        std::os::unix::fs::symlink(&fake_marker, root.join(".managed")).unwrap();
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://example.com").is_err());
+        std::fs::remove_file(root.join(".managed")).unwrap();
+        std::fs::write(root.join(".managed"), MANAGED_MARKER).unwrap();
+
+        // Dangling symlink at `.archive-sha256` or `.install-source` must fail closed without creating target.
+        let victim = dir.path().join("outside-victim");
+        std::os::unix::fs::symlink(&victim, release_dir.join(".install-source")).unwrap();
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://example.com").is_err());
+        assert!(
+            !victim.exists(),
+            "dangling symlink target must never be written"
+        );
+        std::fs::remove_file(release_dir.join(".install-source")).unwrap();
+
+        // Symlinked release directory is rejected.
+        let moved_release = dir.path().join("moved-release");
+        std::fs::rename(&release_dir, &moved_release).unwrap();
+        std::os::unix::fs::symlink(&moved_release, &release_dir).unwrap();
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://example.com").is_err());
+        std::fs::remove_file(&release_dir).unwrap();
+        std::fs::rename(&moved_release, &release_dir).unwrap();
+
+        // Valid repair writes 0o600 sidecars.
+        assert!(repair_missing_sidecars(root, CURRENT_LAUNCHER, "https://example.com").unwrap());
+        let mode = std::fs::symlink_metadata(release_dir.join(".install-source"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

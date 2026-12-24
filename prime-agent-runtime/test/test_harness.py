@@ -691,6 +691,59 @@ class HarnessStateTest(unittest.TestCase):
             self.assertFalse(lock_dir.exists())
             self.assertEqual(len(HarnessState(state_path).list("memory")), 2)
 
+    def test_windows_owner_liveness_probe_never_calls_os_kill(self) -> None:
+        import ctypes
+        from unittest import mock
+
+        class FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        last_err = 0
+
+        class FakeK32:
+            def __init__(self, open_impl, wait_impl):
+                self.closed: list[int] = []
+                self.OpenProcess = FakeFn(open_impl)
+                self.WaitForSingleObject = FakeFn(wait_impl)
+                self.GetExitCodeProcess = FakeFn(lambda h, out: 0)
+                self.CloseHandle = FakeFn(lambda h: (self.closed.append(h), 1)[1])
+
+        def check_case(open_impl, wait_impl) -> tuple[bool, list[int]]:
+            k32 = FakeK32(open_impl, wait_impl)
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(os, "kill", side_effect=AssertionError("os.kill must not run on Windows")),
+                mock.patch.object(ctypes, "WinDLL", return_value=k32, create=True),
+                mock.patch.object(ctypes, "get_last_error", side_effect=lambda: last_err, create=True),
+            ):
+                return HarnessState._owner_dead("4242 token"), k32.closed
+
+        # WAIT_TIMEOUT (0x102) => live owner, retain lock (False).
+        dead, closed = check_case(lambda access, inh, pid: 77, lambda h, ms: 0x00000102)
+        self.assertFalse(dead)
+        self.assertEqual(closed, [77])
+
+        # WAIT_OBJECT_0 (0) => exited owner, reclaim lock (True).
+        dead, closed = check_case(lambda access, inh, pid: 88, lambda h, ms: 0)
+        self.assertTrue(dead)
+        self.assertEqual(closed, [88])
+
+        # OpenProcess failure with ERROR_INVALID_PARAMETER (87) => non-existent PID (True).
+        last_err = 87
+        dead, _ = check_case(lambda access, inh, pid: 0, lambda h, ms: 0)
+        self.assertTrue(dead)
+
+        # OpenProcess failure with ERROR_ACCESS_DENIED (5) on both probes => unknown/live, retain lock (False).
+        last_err = 5
+        dead, _ = check_case(lambda access, inh, pid: 0, lambda h, ms: 0)
+        self.assertFalse(dead)
+
     def test_save_refuses_lost_lock(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             state_path = Path(temp_dir) / "harness_state.json"

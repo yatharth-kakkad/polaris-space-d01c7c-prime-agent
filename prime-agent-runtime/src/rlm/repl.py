@@ -22,6 +22,7 @@ import os
 import pickle
 import platform
 import select
+import shutil
 import signal
 import sys
 import tempfile
@@ -30,6 +31,7 @@ import time
 import traceback
 import types
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -122,6 +124,14 @@ class _CellExecution:
                 "".join(self.stderr_chunks),
             )
 
+    def clear_captured_output(self) -> None:
+        with self._out_lock:
+            self._capture_output = False
+            self.stdout_chunks.clear()
+            self.stdout_buffered = 0
+            self.stderr_chunks.clear()
+            self.stderr_buffered = 0
+
 
 # Asyncio tasks copy cell context at creation, so detached tasks retain their
 # output attribution and completion barrier. Threads start with a fresh context.
@@ -166,6 +176,12 @@ _cell_tasks: "set[asyncio.Task[None]]" = set()
 # The request behind each running cell's `<cell-N>` code file: names the cell
 # that holds the kernel in a KernelBusy refusal.
 _cell_files: dict[str, str] = {}
+# Bounded history of finished `<cell-N>` linecache entries so cross-cell
+# tracebacks remain readable without unbounded kernel lifetime growth.
+_CELL_SOURCE_MAX_ENTRIES = 256
+_CELL_SOURCE_MAX_BYTES = 4 * 1024 * 1024
+_cell_source_sizes: OrderedDict[str, int] = OrderedDict()
+_cell_source_bytes = 0
 # How long a new cell waits for a running cell's synchronous code to reach
 # an await point before the kernel refuses it.
 _SYNC_CELL_ADMISSION_WAIT_S = 5.0
@@ -830,9 +846,32 @@ def _interrupt_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
     return {"event": "error", "id": cell_id, "ename": "KeyboardInterrupt", "evalue": "", "traceback": lines}
 
 
+def _prune_cell_source_cache_locked() -> None:
+    global _cell_source_bytes
+    if len(_cell_source_sizes) <= _CELL_SOURCE_MAX_ENTRIES and _cell_source_bytes <= _CELL_SOURCE_MAX_BYTES:
+        return
+    for cached_name in list(_cell_source_sizes.keys()):
+        if len(_cell_source_sizes) <= _CELL_SOURCE_MAX_ENTRIES and _cell_source_bytes <= _CELL_SOURCE_MAX_BYTES:
+            break
+        if cached_name in _cell_files:
+            continue
+        _cell_source_bytes -= _cell_source_sizes.pop(cached_name)
+        linecache.cache.pop(cached_name, None)
+
+
+def _record_cell_source(filename: str, code: str) -> None:
+    global _cell_source_bytes
+    linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+    with _interrupt_lock:
+        old = _cell_source_sizes.pop(filename, 0)
+        _cell_source_bytes += len(code) - old
+        _cell_source_sizes[filename] = len(code)
+        _prune_cell_source_cache_locked()
+
+
 def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]:
     """Compile a cell; a trailing expression compiles separately in eval mode."""
-    linecache.cache[filename] = (len(code), None, code.splitlines(keepends=True), filename)
+    _record_cell_source(code=code, filename=filename)
     tree = ast.parse(code, filename)
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -846,12 +885,22 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     return codes, trailing is not None
 
 
+class _CellSystemExit:
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: SystemExit) -> None:
+        self.exc = exc
+
+
 async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any]) -> Any:
     value: Any = None
-    for code_obj in codes:
-        value = eval(code_obj, ns)  # noqa: S307 - executing the model's cell is the runtime's job
-        if code_obj.co_flags & inspect.CO_COROUTINE:
-            value = await value
+    try:
+        for code_obj in codes:
+            value = eval(code_obj, ns)  # noqa: S307 - executing the model's cell is the runtime's job
+            if code_obj.co_flags & inspect.CO_COROUTINE:
+                value = await value
+    except SystemExit as exc:
+        return _CellSystemExit(exc)
     return value
 
 
@@ -866,6 +915,8 @@ async def _run_guarded(task: asyncio.Task[Any], rid: str) -> tuple[str, Any, dic
             task.cancel()
     try:
         value = await task
+        if isinstance(value, _CellSystemExit):
+            return "error", None, _error_event(rid, value.exc)
         return "ok", value, None
     except asyncio.CancelledError as exc:
         if rid in _interrupted:
@@ -922,6 +973,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
         task = _loop.create_task(_run_codes(codes, ns))
         execution.owner = task
         status, value, error = await _run_guarded(task, cell_id)
+        task = None
         result_text: str | None = None
         try:
             if _consume_handoff_interrupt(cell_id) and status == "ok":
@@ -934,6 +986,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                     result_text = repr(value)
                 except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
                     status, error = "error", _error_event(cell_id, exc)
+            value = None
             if result_text is not None:
                 result_text = _cap_text(result_text)
             _drain_output()
@@ -957,10 +1010,12 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     finally:
         if suppress_token is not None:
             file_guard.exit_suppress(suppress_token)
+        execution.clear_captured_output()
         execution.owner = None
         execution.finished.set()
         with _interrupt_lock:
             del _cell_files[filename]
+            _prune_cell_source_cache_locked()
         _current_cell_execution.reset(execution_token)
         _current_cell.reset(cell_token)
 
@@ -1057,7 +1112,7 @@ def _snapshot_state(
 
     saved: list[str] = []
     skipped: list[dict[str, str]] = []
-    oversized: list[str] = []
+    oversized: dict[str, Any] = {}
     missing = object()
 
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -1131,7 +1186,8 @@ def _snapshot_state(
                             skipped.append({"name": name, "reason": "exceeds aggregate snapshot size cap"})
                         else:
                             skipped.append({"name": name, "reason": "exceeds per-variable snapshot size cap"})
-                            oversized.append(name)
+                            if prune_oversized:
+                                oversized[name] = value
                         continue
                     except Exception as err:  # noqa: BLE001 - one unpicklable name must not abort the snapshot
                         skipped.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
@@ -1147,12 +1203,16 @@ def _snapshot_state(
                     total += 12 + len(encoded) + len(blob)
                     saved.append(name)
                 saved.sort()
-                pruned = sorted(name for name in oversized if name in ns) if prune_oversized else []
+                candidate_pruned = (
+                    sorted(name for name, measured in oversized.items() if ns.get(name, missing) is measured)
+                    if prune_oversized
+                    else []
+                )
                 manifest = {
                     "version": 1,
                     "savedNames": saved,
                     "skipped": skipped,
-                    "pruned": pruned,
+                    "pruned": candidate_pruned,
                     "bytes": total,
                     "pythonVersion": sys.version.split()[0],
                     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1171,6 +1231,22 @@ def _snapshot_state(
         # committed snapshot: park SIGINT until the end; it is consumed, see below.
         previous = signal.signal(signal.SIGINT, lambda signum, frame: parked.append(signum))
         handler_installed = True
+        backup_tmp = f"{tmp}.prev"
+        temps.append(backup_tmp)
+        had_prior_payload = False
+        try:
+            os.link(path, backup_tmp)
+            had_prior_payload = True
+        except FileNotFoundError:
+            pass
+        except OSError:
+            try:
+                shutil.copy2(path, backup_tmp)
+                had_prior_payload = True
+            except FileNotFoundError:
+                pass
+            except OSError as err:
+                return {"error": f"write failed: {err}"}
         try:
             os.replace(tmp, path)
         except OSError as err:
@@ -1178,15 +1254,40 @@ def _snapshot_state(
         try:
             os.replace(manifest_tmp, manifest_path)
         except OSError as err:
-            # Fail before the prune deletions so a bad manifest path never destroys state.
+            # Roll back the payload replace and fail before prune deletions so the
+            # previous payload+manifest recovery pair and live namespace stay intact.
+            if had_prior_payload:
+                try:
+                    os.replace(backup_tmp, path)
+                except OSError:
+                    pass
+            else:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
             return {"error": f"manifest write failed: {err}"}
-        for name in pruned:
-            ns.pop(name, None)
+        pruned: list[str] = []
+        for name in candidate_pruned:
+            if ns.get(name, missing) is oversized[name]:
+                ns.pop(name, None)
+                pruned.append(name)
+        oversized.clear()
+        if pruned != candidate_pruned:
+            manifest["pruned"] = pruned
+            try:
+                fh, refresh_tmp = stage_temp(manifest_path, "w")
+                with fh:
+                    json.dump(manifest, fh)
+                os.replace(refresh_tmp, manifest_path)
+            except OSError:
+                pass
         result = {"saved": saved, "skipped": skipped, "pruned": pruned, "bytes": total}
         # Publish while still parked: a later KeyboardInterrupt into this task finds the committed result (see _handle_state).
         if committed is not None:
             committed.append(result)
     finally:
+        oversized.clear()
         # The one guaranteed cleanup point (unique owned names: after a successful
         # commit the renamed temps no longer exist, so this is a no-op). It runs with
         # SIGINT still parked; the nested finally makes the restore the guaranteed
@@ -2090,7 +2191,7 @@ def main() -> None:
     while not _serve_task.done():
         try:
             _loop.run_until_complete(_serve_task)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit):
             continue
     _loop.close()
 

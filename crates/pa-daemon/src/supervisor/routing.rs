@@ -3,9 +3,9 @@
 use super::{
     anyhow, attach_client_capabilities, bail, client_command_payload, command_active_session_id,
     json, mpsc, oneshot, response_failure, response_line, response_success, streamed_attach_lines,
-    wants_chunked, Arc, DaemonCommand, DaemonResponse, Duration, Outbound, ResidentWorker, Result,
-    RosterFamilySeedOwner, RouteAdmission, SnapshotPurpose, Supervisor, Value, WorkerReply,
-    WorkerRequest,
+    subscribers, wants_chunked, Arc, DaemonCommand, DaemonResponse, Duration, Outbound,
+    ResidentWorker, Result, RosterFamilySeedOwner, RouteAdmission, SnapshotPurpose, Supervisor,
+    Value, WorkerReply, WorkerRequest,
 };
 use anyhow::Context as _;
 
@@ -101,7 +101,106 @@ pub(crate) fn client_route_timeout(command: &DaemonCommand) -> u64 {
     }
 }
 
+/// Per-connection gate serializing routed `attach` registration against socket
+/// disconnect cleanup so a late attach reply never leaks an eviction-blocking
+/// hold or detaches a reconnected client sharing the same logical `clientId`.
+pub(super) struct ClientAttachGate {
+    connection_token: String,
+    closed: std::sync::Mutex<bool>,
+}
+
+impl ClientAttachGate {
+    pub(super) fn new(connection_token: String) -> Self {
+        Self {
+            connection_token,
+            closed: std::sync::Mutex::new(false),
+        }
+    }
+
+    pub(super) fn connection_token(&self) -> &str {
+        &self.connection_token
+    }
+
+    pub(super) fn close_and_detach_all(
+        &self,
+        attached: &subscribers::ClientSubscriptions,
+        registry: &subscribers::SessionSubscribers,
+    ) -> Vec<String> {
+        let mut closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *closed = true;
+        attached.detach_all(registry);
+        attached.session_ids()
+    }
+
+    pub(super) fn try_register_attach(
+        &self,
+        attached: &subscribers::ClientSubscriptions,
+        registry: &subscribers::SessionSubscribers,
+        active_session_id: &str,
+    ) -> bool {
+        let closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *closed {
+            return false;
+        }
+        attached.attach(registry, active_session_id);
+        true
+    }
+}
+
 impl Supervisor {
+    /// Send an internal supervisor command while the caller already holds the
+    /// resident's full `inflight` eviction fence (acquiring no additional permit).
+    pub(super) async fn route_command_fenced(
+        &self,
+        resident: &Arc<ResidentWorker>,
+        command_type: &str,
+        payload: Value,
+        timeout_ms: u64,
+    ) -> Result<crate::protocol::DaemonResponse> {
+        let Some(cmd_tx) = resident.cmd_tx.lock().await.clone() else {
+            return Err(anyhow!(WORKER_NOT_CONNECTED));
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        resident
+            .pending
+            .lock()
+            .await
+            .insert(request_id.clone(), reply_tx);
+        let request = WorkerRequest {
+            request_id: request_id.clone(),
+            command_type: command_type.to_string(),
+            payload,
+            committed: None,
+        };
+        match tokio::time::timeout_at(deadline, cmd_tx.send(request)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                resident.pending.lock().await.remove(&request_id);
+                return Err(anyhow!(WORKER_NOT_CONNECTED));
+            }
+            Err(_) => {
+                resident.pending.lock().await.remove(&request_id);
+                return Err(anyhow!(WORKER_READ_TIMED_OUT));
+            }
+        }
+        match tokio::time::timeout_at(deadline, reply_rx).await {
+            Ok(Ok(reply)) => reply.typed(),
+            Ok(Err(_)) => Err(anyhow!(WORKER_SOCKET_CLOSED)),
+            Err(_) => {
+                resident.pending.lock().await.remove(&request_id);
+                Err(anyhow!(WORKER_READ_TIMED_OUT))
+            }
+        }
+    }
+
     async fn route_command_ordered(
         &self,
         resident: &Arc<ResidentWorker>,
@@ -502,6 +601,31 @@ impl Supervisor {
         raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
         enqueue_done: Option<oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
+        self.route_client_command_ordered_with_gate(
+            command,
+            client_id,
+            attached,
+            None,
+            command_id,
+            type_name,
+            raw_out,
+            enqueue_done,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn route_client_command_ordered_with_gate(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        client_id: &str,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        attach_gate: Option<&Arc<ClientAttachGate>>,
+        command_id: String,
+        type_name: String,
+        raw_out: Option<&tokio::sync::mpsc::Sender<(Vec<Outbound>, bool)>>,
+        enqueue_done: Option<oneshot::Sender<()>>,
+    ) -> (Vec<Value>, bool) {
         // Routing gate: the generic forward requires the `activeSessionId` field
         // (present-but-empty is an unknown session).
         let Some(selector) = command_active_session_id(command) else {
@@ -771,7 +895,17 @@ impl Supervisor {
                     (descriptor.pid, descriptor.process_start_id.clone())
                 };
                 if super::worker_lifecycle::worker_process_gone(pid, start_id).await {
-                    let _ = self.finish_plain_kill_stop(&resident, rest).await;
+                    if !self.finish_plain_kill_stop(&resident, rest).await {
+                        return (
+                            vec![response_line(&response_failure(
+                                Some(&command_id),
+                                &type_name,
+                                "Failed to finalize RLM subagent deletion",
+                                None,
+                            ))],
+                            false,
+                        );
+                    }
                     return (
                         vec![response_line(&response_success(
                             Some(&command_id),
@@ -856,6 +990,21 @@ impl Supervisor {
             }
             if worker_command == "reattach" {
                 worker_command = "attach";
+            }
+        }
+        if let Some(gate) = attach_gate {
+            if matches!(
+                command,
+                DaemonCommand::Attach { .. }
+                    | DaemonCommand::Reattach { .. }
+                    | DaemonCommand::Detach { .. }
+            ) {
+                if let Some(object) = payload.as_object_mut() {
+                    object.insert(
+                        "connectionToken".to_string(),
+                        json!(gate.connection_token()),
+                    );
+                }
             }
         }
         // `Kill` is the one client command with a durable pre-route side effect (its stop
@@ -1000,7 +1149,8 @@ impl Supervisor {
                     session_id.as_deref(),
                     session_file.as_deref(),
                 );
-                attached.attach(&self.session_subscribers, &active_id);
+                self.complete_routed_attach(&resident, client_id, attached, attach_gate, &active_id)
+                    .await;
             }
             let line = spliced_client_line(&command_id, payload);
             if let Some(raw_out) = raw_out {
@@ -1058,7 +1208,14 @@ impl Supervisor {
                                 session_id.as_deref(),
                                 session_file.as_deref(),
                             );
-                            attached.attach(&self.session_subscribers, &active_id);
+                            self.complete_routed_attach(
+                                &resident,
+                                client_id,
+                                attached,
+                                attach_gate,
+                                &active_id,
+                            )
+                            .await;
                             // The client's own capability set, not the supervisor's, is echoed in
                             // the attach result.
                             let client_capabilities =
@@ -1092,7 +1249,18 @@ impl Supervisor {
                     // TS's root-kill `finally`: the stop completes on a rejected or timed-out
                     // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
-                        let _ = self.finish_plain_kill_stop(&resident, rest).await;
+                        let settled = self.finish_plain_kill_stop(&resident, rest).await;
+                        if !settled
+                            && rest.get("rlmLedgerDelete").is_some()
+                            && response.success
+                        {
+                            response = response_failure(
+                                Some(&command_id),
+                                &type_name,
+                                "Failed to finalize RLM subagent deletion",
+                                None,
+                            );
+                        }
                     } else if response.success {
                         // A cascade-stop failure is observable (logged) instead of silently
                         // skipping the retire/registry/passivation tail.
@@ -1466,29 +1634,68 @@ impl Supervisor {
         // Live coverage captured AFTER the tombstone append: a wake that registered a resident
         // between the two must be visible here (the archive/sweep skips its tree).
         let live = self.live_session_files().await;
-        if self
+        let descendant_live = ledger
+            .family_edges([std::path::PathBuf::from(&session_file)])
+            .unwrap_or_default()
+            .iter()
+            .any(|edge| {
+                let canon = crate::lease::canonical_session_path(std::path::Path::new(&edge.child))
+                    .to_string_lossy()
+                    .to_string();
+                live.contains(&canon)
+            });
+        if descendant_live
+            || self
             .registry
             .find_by_session_file(&session_file)
             .await
             .is_some()
         {
-            // A revival raced the delete: the tombstone stands as the durable boundary, but the
-            // revived session stays live — no archive, no artifact sweep.
-            return Ok(());
+            anyhow::bail!(
+                "RLM subagent \"{selector}\" has a live resident covering its session tree; retry after stopping the live worker"
+            );
         }
-        crate::stop_cleanup::finalize_archived_stop(
+        let (_cancelled, finalize_error) = crate::stop_cleanup::finalize_archived_stop(
             &ledger,
             std::path::Path::new(&session_file),
             &live,
         );
+        if let Some(error) = finalize_error {
+            return Err(error.context("finalize archived stop for deleted RLM subagent"));
+        }
         // The sweep unlinks the descendants' transcripts: their spend must be
         // in the usage ledger first.
-        let moved = self
-            .reconcile_usage(std::path::Path::new(&session_file))
-            .await;
-        crate::saved_session_commands::remove_session_artifacts(std::path::Path::new(
-            &session_file,
-        ));
+        let moved = {
+            let usage_ledger = Arc::clone(&self.usage_ledger);
+            let reconcile_path = std::path::PathBuf::from(&session_file);
+            tokio::task::spawn_blocking(move || usage_ledger.reconcile_family(&reconcile_path))
+                .await
+                .context("join usage ledger reconciliation task")?
+                .context("reconcile usage ledger before sweeping deleted RLM subagent")?
+        };
+        if let Some(stem) = std::path::Path::new(&session_file)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+        {
+            if let Some(artifacts) = crate::scheduled_jobs::session_artifact_dir(
+                std::path::Path::new(&session_file),
+                stem,
+            ) {
+                match std::fs::remove_dir_all(&artifacts) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!(
+                                "remove session artifacts for deleted RLM subagent at {}",
+                                artifacts.display()
+                            )
+                        });
+                    }
+                }
+            }
+        }
         // The resident delete's end state, continued: no stop ran for this
         // child (its worker was already passivated), so its lingering row goes.
         let canonical = crate::lease::canonical_session_path(std::path::Path::new(&session_file))
@@ -1507,6 +1714,40 @@ impl Supervisor {
         };
         self.push_roster_update(changed, removed);
         Ok(())
+    }
+
+    async fn complete_routed_attach(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        client_id: &str,
+        attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        attach_gate: Option<&Arc<ClientAttachGate>>,
+        active_id: &str,
+    ) {
+        if let Some(gate) = attach_gate {
+            if gate.try_register_attach(attached, &self.session_subscribers, active_id) {
+                self.track_client_subscription(attached);
+            } else {
+                let detach_payload = json!({
+                    "type": "detach",
+                    "clientId": client_id,
+                    "connectionToken": gate.connection_token(),
+                    "finalRelease": true,
+                });
+                let _ = self
+                    .route_command_typed(
+                        resident,
+                        "detach",
+                        detach_payload,
+                        ROUTE_TIMEOUT_MS,
+                        RouteAdmission::SupervisorInternal,
+                    )
+                    .await;
+            }
+        } else {
+            self.track_client_subscription(attached);
+            attached.attach(&self.session_subscribers, active_id);
+        }
     }
 }
 
@@ -1567,6 +1808,8 @@ pub(crate) fn spliced_client_line(command_id: &str, worker_payload: &[u8]) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::WorkerTransition;
+    use pa_types::daemon::DaemonWorkerDescriptor;
 
     /// The saved-session wake replays the row's delegation effort: a
     /// revived child keeps its prompt layer instead of falling back to
@@ -1595,5 +1838,152 @@ mod tests {
         let config =
             saved_session_wake_config("/c", 0, false, None, false, "/agent/sessions/parent.jsonl");
         assert!(config.get("parentSessionPath").is_none());
+    }
+
+    #[tokio::test]
+    async fn late_routed_attach_after_disconnect_issues_compensating_detach() {
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(crate::supervisor::SupervisorOptions {
+                socket_path: dir.path().join("sup.sock"),
+                agent_dir: dir.path().join("agent"),
+            })
+            .unwrap(),
+        );
+        let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-attach",
+            "pid": std::process::id(),
+            "socketPath": "/tmp/w-attach.sock",
+            "recoveryJournalPath": "/tmp/w-attach.recovery.jsonl",
+            "supervisorSocketPath": supervisor.options.socket_path.to_string_lossy(),
+            "authenticationToken": "tok-attach",
+            "rootActiveSessionId": "w-attach",
+            "createdAt": "t",
+            "updatedAt": "t",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .unwrap();
+        let resident =
+            ResidentWorker::new("w-attach".to_string(), descriptor, dir.path().join("w.json"));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerRequest>(4);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        resident.transition(WorkerTransition::SessionReady);
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+
+        let (sub_tx, _sub_rx) = mpsc::channel(8);
+        let attached = subscribers::ClientSubscriptions::new("conn-1".to_string(), sub_tx);
+        let gate = Arc::new(ClientAttachGate::new("sup-conn:conn-1".to_string()));
+
+        let sup_clone = Arc::clone(&supervisor);
+        let attached_clone = Arc::clone(&attached);
+        let gate_clone = Arc::clone(&gate);
+        let attach_cmd: DaemonCommand = serde_json::from_value(json!({
+            "type": "attach",
+            "activeSessionId": "w-attach",
+        }))
+        .unwrap();
+        let routed = tokio::spawn(async move {
+            sup_clone
+                .route_client_command_ordered_with_gate(
+                    &attach_cmd,
+                    "shared-client",
+                    &attached_clone,
+                    Some(&gate_clone),
+                    "req-1".to_string(),
+                    "attach".to_string(),
+                    None,
+                    None,
+                )
+                .await
+        });
+
+        let attach_req = cmd_rx.recv().await.expect("attach forwarded");
+        assert_eq!(attach_req.command_type, "attach");
+        assert_eq!(
+            attach_req.payload["connectionToken"],
+            json!("sup-conn:conn-1")
+        );
+
+        // Client disconnects while the worker attach request is still in flight.
+        let snapshot = gate.close_and_detach_all(&attached, &supervisor.session_subscribers);
+        assert!(snapshot.is_empty());
+
+        if let Some(reply) = resident.pending.lock().await.remove(&attach_req.request_id) {
+            let _ = reply.send(WorkerReply::Typed(response_success(
+                None,
+                "attach",
+                Some(json!({ "activeSessionId": "w-attach" })),
+            )));
+        }
+
+        let detach_req = cmd_rx.recv().await.expect("compensating detach sent");
+        assert_eq!(detach_req.command_type, "detach");
+        assert_eq!(
+            detach_req.payload["connectionToken"],
+            json!("sup-conn:conn-1")
+        );
+        assert_eq!(detach_req.payload["finalRelease"], json!(true));
+        if let Some(reply) = resident.pending.lock().await.remove(&detach_req.request_id) {
+            let _ = reply.send(WorkerReply::Typed(response_success(None, "detach", None)));
+        }
+        let _ = routed.await.unwrap();
+        assert!(!attached.contains("w-attach"));
+    }
+
+    #[tokio::test]
+    async fn passivated_child_delete_propagates_archive_finalization_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path().join("agent");
+        let sessions_dir = agent_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(crate::supervisor::SupervisorOptions {
+                socket_path: dir.path().join("sup.sock"),
+                agent_dir: agent_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let parent_file = sessions_dir.join("parent.jsonl");
+        std::fs::write(&parent_file, "{\"type\":\"session\",\"id\":\"p\"}\n").unwrap();
+        let child_file = sessions_dir.join("corrupt-child.jsonl");
+        // Non-JSON corrupt session file forces `SessionFile::open` / `ensure_archived_state` to fail.
+        std::fs::write(&child_file, "not-valid-jsonl\n").unwrap();
+        let artifacts = crate::scheduled_jobs::session_artifact_dir(&child_file, "corrupt-child")
+            .expect("artifact dir");
+        std::fs::create_dir_all(&artifacts).unwrap();
+        std::fs::write(artifacts.join("keep.txt"), "must survive failed finalize").unwrap();
+
+        let ledger = supervisor.rlm_spawn_ledger_for(None).await.unwrap();
+        ledger
+            .append_spawn(&crate::rlm_ledger::RlmSpawnInput {
+                child_id: "sub-corrupt".to_string(),
+                parent: parent_file.to_string_lossy().into_owned(),
+                child: child_file.to_string_lossy().into_owned(),
+                depth: 1,
+                name: "corrupt-worker".to_string(),
+                factory: None,
+                decision_child: false,
+                refine_child: false,
+                subagent_effort: None,
+            })
+            .unwrap();
+
+        let err = supervisor
+            .tombstone_saved_rlm_child(
+                "corrupt-child",
+                Some("sub-corrupt"),
+                crate::rlm_ledger::RlmLedgerDeleteReason::User,
+            )
+            .await;
+        assert!(err.is_err(), "archive failure must propagate as error: {err:?}");
+        assert!(
+            artifacts.join("keep.txt").exists(),
+            "failed finalization must not sweep artifacts prematurely"
+        );
     }
 }

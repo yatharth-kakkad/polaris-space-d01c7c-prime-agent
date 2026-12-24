@@ -18,6 +18,72 @@ use super::{
 use crate::lease::is_process_alive;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use pa_types::platform::process::RecordedProcess;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex as StdMutex, OnceLock, Weak};
+
+type LiveSubscriptionMap =
+    HashMap<PathBuf, Vec<Weak<super::subscribers::ClientSubscriptions>>>;
+
+fn live_client_subscriptions() -> &'static StdMutex<LiveSubscriptionMap> {
+    static MAP: OnceLock<StdMutex<LiveSubscriptionMap>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Whether a worker recovery journal carries either interrupted in-flight work
+/// (`busy == true`) or parked queued lanes / an unacknowledged recovery review
+/// that must survive clean daemon shutdown and reconnect on the next open.
+pub(super) fn journal_has_retained_work(path: &Path) -> bool {
+    if crate::journal::WorkerRecoveryJournal::read_interrupted(path) {
+        return true;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut snapshots: HashMap<String, bool> = HashMap::new();
+    for line in content.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("queue_snapshot") {
+            continue;
+        }
+        let Some(active_id) = record.get("active_session_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let has_steering = record
+            .get("steering")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        let has_follow_up = record
+            .get("follow_up")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+        let review_required = record
+            .get("recovery_review_required")
+            .and_then(Value::as_bool)
+            == Some(true);
+        snapshots.insert(
+            active_id.to_string(),
+            has_steering || has_follow_up || review_required,
+        );
+    }
+    snapshots.into_values().any(std::convert::identity)
+}
+
+fn canonical_or_absolute(base_cwd: &Path, raw_path: &str) -> Option<PathBuf> {
+    let expanded = crate::paths::expand_tilde(raw_path).ok()?;
+    let joined = if expanded.is_absolute() {
+        expanded
+    } else {
+        base_cwd.join(expanded)
+    };
+    Some(
+        std::fs::canonicalize(&joined)
+            .or_else(|_| std::path::absolute(&joined))
+            .unwrap_or(joined),
+    )
+}
 
 /// Which admission path publishes a fresh worker's passive family.
 pub(crate) enum RosterFamilySeedOwner {
@@ -26,6 +92,155 @@ pub(crate) enum RosterFamilySeedOwner {
 }
 
 impl Supervisor {
+    pub(super) fn track_client_subscription(
+        &self,
+        attached: &Arc<super::subscribers::ClientSubscriptions>,
+    ) {
+        let mut map = live_client_subscriptions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = map.entry(self.options.socket_path.clone()).or_default();
+        list.retain(|weak| weak.strong_count() > 0);
+        if !list
+            .iter()
+            .any(|weak| weak.as_ptr() == Arc::as_ptr(attached))
+        {
+            list.push(Arc::downgrade(attached));
+        }
+    }
+
+    pub(super) fn untrack_client_subscription(
+        &self,
+        attached: &Arc<super::subscribers::ClientSubscriptions>,
+    ) {
+        let mut map = live_client_subscriptions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(list) = map.get_mut(&self.options.socket_path) {
+            list.retain(|weak| weak.strong_count() > 0 && weak.as_ptr() != Arc::as_ptr(attached));
+            if list.is_empty() {
+                map.remove(&self.options.socket_path);
+            }
+        }
+    }
+
+    fn live_tracked_subscriptions(&self) -> Vec<Arc<super::subscribers::ClientSubscriptions>> {
+        let mut map = live_client_subscriptions()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(list) = map.get_mut(&self.options.socket_path) else {
+            return Vec::new();
+        };
+        let mut live = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            if let Some(strong) = weak.upgrade() {
+                live.push(strong);
+                true
+            } else {
+                false
+            }
+        });
+        if list.is_empty() {
+            map.remove(&self.options.socket_path);
+        }
+        live
+    }
+
+    /// Record a durable session binding while waking and migrating any passive
+    /// viewers whose subscriber bucket was pruned on idle passivation.
+    pub(super) fn record_session_binding_preserving_passivated_subscribers(
+        &self,
+        active_session_id: &str,
+        session_id: Option<&str>,
+        session_file: Option<&str>,
+    ) {
+        let Some((previous_ids, binding)) =
+            self.session_bindings
+                .record(active_session_id, session_id, session_file)
+        else {
+            return;
+        };
+        let tracked = self.live_tracked_subscriptions();
+        for previous in previous_ids {
+            self.log_line(&format!(
+                "session binding superseded: {previous} -> {} (file {:?})",
+                binding.active_session_id, binding.session_file
+            ));
+            for sub in &tracked {
+                if sub.contains(&previous) {
+                    sub.attach(&self.session_subscribers, &previous);
+                }
+            }
+            let event = json!({
+                "type": "session_binding",
+                "previousActiveSessionId": previous,
+                "activeSessionId": binding.active_session_id,
+                "sessionId": binding.session_id,
+                "sessionFile": binding.session_file,
+            });
+            self.publish_session_event(&previous, &Arc::new(event));
+            for sub in &tracked {
+                if sub.contains(&previous) {
+                    sub.rebind(
+                        &self.session_subscribers,
+                        &previous,
+                        &binding.active_session_id,
+                    );
+                }
+            }
+        }
+    }
+
+    async fn find_dormant_retained_descriptor(
+        &self,
+        cwd_value: &str,
+        session_path: &str,
+    ) -> Option<DaemonWorkerDescriptor> {
+        let target = canonical_or_absolute(Path::new(cwd_value), session_path)?;
+        let mut matched: Option<DaemonWorkerDescriptor> = None;
+        for (_, desc) in
+            crate::descriptor::load_descriptors(&self.descriptor_dir, &self.options.socket_path)
+        {
+            if desc.stop_requested_at.is_some()
+                || self.registry.get(&desc.worker_id).await.is_some()
+            {
+                continue;
+            }
+            let desc_cwd = desc
+                .create_command
+                .rest
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or(cwd_value);
+            let desc_file = desc
+                .session_file
+                .as_deref()
+                .or(desc.create_command.session_path.as_deref());
+            let same_file = desc_file
+                .and_then(|raw| canonical_or_absolute(Path::new(desc_cwd), raw))
+                .is_some_and(|candidate| candidate == target);
+            if !same_file {
+                continue;
+            }
+            if !journal_has_retained_work(Path::new(&desc.recovery_journal_path)) {
+                continue;
+            }
+            if desc.pid > 0
+                && RecordedProcess::probe(desc.pid as u32, desc.process_start_id.as_deref())
+                    == RecordedProcess::Live
+            {
+                continue;
+            }
+            if matched
+                .as_ref()
+                .is_none_or(|prev| desc.updated_at >= prev.updated_at)
+            {
+                matched = Some(desc);
+            }
+        }
+        matched
+    }
+
     /// Complete a tombstoned stop for a worker encountered at adoption: adoption
     /// finishes the stop, never adopts the worker as healthy. The `archive_on_stop`
     /// variant rides it: the kill stop is irreversible; the per-session stop keeps
@@ -244,7 +459,21 @@ impl Supervisor {
                 "continueRecent is not supported: pass sessionPath to reopen a session, or open one through the agents view"
             ));
         }
-        let worker_id = util::new_display_id();
+        let dormant_descriptor = if *no_session == Some(true) {
+            None
+        } else if let Some(target_session_path) = session_path.as_deref() {
+            self.find_dormant_retained_descriptor(&cwd_value, target_session_path)
+                .await
+        } else {
+            None
+        };
+        let worker_id = dormant_descriptor
+            .as_ref()
+            .map_or_else(util::new_display_id, |desc| desc.worker_id.clone());
+        let root_active_session_id = dormant_descriptor.as_ref().map_or_else(
+            || worker_id.clone(),
+            |desc| desc.root_active_session_id.clone(),
+        );
         let worker_socket = socket::worker_socket_path(&self.options.socket_path, &worker_id);
         let now = util::now_iso();
         let mut durable_rest = serde_json::Map::new();
@@ -338,10 +567,15 @@ impl Supervisor {
         if effective_telemetry_disabled == Some(true) {
             durable_rest.insert("telemetryDisabled".to_string(), json!(true));
         }
-        let recovery_journal_path = self.descriptor_dir.join(format!(
-            "{worker_id}{}",
-            crate::journal::RECOVERY_JOURNAL_SUFFIX
-        ));
+        let recovery_journal_path = dormant_descriptor.as_ref().map_or_else(
+            || {
+                self.descriptor_dir.join(format!(
+                    "{worker_id}{}",
+                    crate::journal::RECOVERY_JOURNAL_SUFFIX
+                ))
+            },
+            |desc| PathBuf::from(&desc.recovery_journal_path),
+        );
         let descriptor = DaemonWorkerDescriptor {
             version: 2,
             worker_id: worker_id.clone(),
@@ -357,7 +591,7 @@ impl Supervisor {
             supervisor_socket_path: self.options.socket_path.to_string_lossy().to_string(),
             authentication_token: uuid::Uuid::new_v4().to_string(),
             worker_instance_id: Some(uuid::Uuid::new_v4().to_string()),
-            root_active_session_id: worker_id.clone(),
+            root_active_session_id,
             owner_client_id,
             root_session_id: None,
             session_file: session_path.clone(),
@@ -410,10 +644,7 @@ impl Supervisor {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove_worker(&worker_id);
-                // The half-launched worker's descriptor dies with the launch: a restart must
-                // not adopt it and replay its durable create after the client was told
-                // the create failed.
-                let _ = std::fs::remove_file(&descriptor_path);
+                restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
                 return Err(error);
             }
         };
@@ -425,7 +656,7 @@ impl Supervisor {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove_worker(&worker_id);
-            let _ = std::fs::remove_file(&descriptor_path);
+            restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
             return Err(anyhow!("Supervisor is shutting down"));
         }
         if let Err(error) = self.connect_worker(&resident, deadline).await {
@@ -436,7 +667,7 @@ impl Supervisor {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove_worker(&worker_id);
-            let _ = std::fs::remove_file(&descriptor_path);
+            restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
             return Err(error);
         }
         let create_payload = {
@@ -466,13 +697,13 @@ impl Supervisor {
                     .remove_worker(&worker_id);
                 // A failed kill is not proof of death; preserve the journal
                 // even though the existing create-failure path retires metadata.
-                let _ = std::fs::remove_file(&descriptor_path);
+                restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
                 return Err(error);
             }
         };
         if !response.success {
             let _ = child.kill().await;
-            let _ = std::fs::remove_file(&descriptor_path);
+            restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
             self.registry.remove(&worker_id).await;
             self.file_shifts
                 .lock()
@@ -528,7 +759,7 @@ impl Supervisor {
                 // own it is not spawned yet).
                 let _ = self.stop_worker(&resident).await;
                 let _ = child.kill().await;
-                let _ = std::fs::remove_file(&descriptor_path);
+                restore_or_remove_descriptor(&descriptor_path, dormant_descriptor.as_ref());
                 return Err(anyhow!("session worker create returned no session file"));
             }
         }
@@ -561,7 +792,7 @@ impl Supervisor {
             // The binding table learns the durable identity here: a create over a session
             // file another worker owned supersedes the old id, and the notification tells
             // attached clients to rebind.
-            self.record_session_binding(
+            self.record_session_binding_preserving_passivated_subscribers(
                 &worker_id,
                 descriptor.root_session_id.as_deref(),
                 descriptor.session_file.as_deref(),
@@ -710,6 +941,24 @@ impl Supervisor {
         worker_token: &str,
         idle_minutes: Option<u64>,
     ) -> DaemonResponse {
+        self.handle_worker_idle_passivation_with_meta(
+            command_id,
+            type_name,
+            worker_token,
+            idle_minutes,
+            &Map::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn handle_worker_idle_passivation_with_meta(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+        worker_token: &str,
+        idle_minutes: Option<u64>,
+        meta: &Map<String, Value>,
+    ) -> DaemonResponse {
         let Some(resident) = self.registry.find_by_token(worker_token).await else {
             return response_failure(
                 Some(command_id),
@@ -769,6 +1018,29 @@ impl Supervisor {
         ) else {
             return response_success(Some(command_id), type_name, None);
         };
+        if resident.cmd_tx.lock().await.is_some() {
+            let mut prepare_payload = json!({});
+            if let Some(obj) = prepare_payload.as_object_mut() {
+                if let Some(seq) = meta.get("expectedEventSequence") {
+                    obj.insert("expectedEventSequence".to_string(), seq.clone());
+                }
+                if let Some(ts) = meta.get("expectedLastActivityMs") {
+                    obj.insert("expectedLastActivityMs".to_string(), ts.clone());
+                }
+            }
+            let confirmed = self
+                .route_command_fenced(
+                    &resident,
+                    "prepare_idle_passivation",
+                    prepare_payload,
+                    WORKER_REQUEST_TIMEOUT_MS,
+                )
+                .await;
+            if !matches!(confirmed, Ok(ref resp) if resp.success) {
+                drop(fence);
+                return response_success(Some(command_id), type_name, None);
+            }
+        }
         match self.stop_worker_releasing(&resident, Some(fence)).await {
             Ok(()) => {
                 self.log_line(&format!(
@@ -803,7 +1075,19 @@ impl Supervisor {
         // The stop's durable intent persists BEFORE the worker is told (TS
         // `persistWorkerStopTombstone`): a supervisor that dies mid-stop, or a worker that
         // survives the escalation, must never be adopted as healthy by a later boot.
-        self.persist_stop_tombstone_stop(resident).await?;
+        if let Err(error) = self.persist_stop_tombstone_stop(resident).await {
+            if fence.is_some() && resident.cmd_tx.lock().await.is_some() {
+                let _ = self
+                    .route_command_fenced(
+                        resident,
+                        "cancel_idle_passivation",
+                        json!({}),
+                        ROUTE_TIMEOUT_MS,
+                    )
+                    .await;
+            }
+            return Err(error);
+        }
         // The stop is intentional and final: routes waiting out a replacement
         // must fail fast instead of parking on this worker.
         resident.transition(WorkerTransition::RetireStopped);
@@ -842,10 +1126,11 @@ impl Supervisor {
         self.retire_worker_after_stop(resident, false).await;
         // A client-owned (ephemeral) worker's scheduled jobs die with the
         // registration (TS `cancelEphemeralWorkerScheduledJobs`).
-        let (ephemeral, root_active_session_id) = {
+        let (ephemeral, permanent_kill, root_active_session_id) = {
             let descriptor = resident.descriptor.lock().await;
             (
                 descriptor.owner_client_id.is_some(),
+                descriptor.archive_on_stop == Some(true),
                 descriptor.root_active_session_id.clone(),
             )
         };
@@ -862,6 +1147,14 @@ impl Supervisor {
         if root_active_session_id != resident.worker_id {
             self.session_subscribers
                 .remove_session(&root_active_session_id);
+        }
+        if ephemeral || permanent_kill {
+            for sub in self.live_tracked_subscriptions() {
+                sub.detach(&self.session_subscribers, &resident.worker_id);
+                if root_active_session_id != resident.worker_id {
+                    sub.detach(&self.session_subscribers, &root_active_session_id);
+                }
+            }
         }
         // The residency change lands in the scheduled-jobs invalidation (TS
         // `broadcastHeartbeatsChanged`): the stopped session's durable jobs are passive
@@ -944,9 +1237,7 @@ impl Supervisor {
                 self.reap_dead_worker_orphans(resident).await;
                 if keep_interrupted_work
                     && !no_session
-                    && crate::journal::WorkerRecoveryJournal::read_interrupted(Path::new(
-                        &recovery_journal_path,
-                    ))
+                    && journal_has_retained_work(Path::new(&recovery_journal_path))
                 {
                     // A shutdown-continued worker keeps descriptor and journal so
                     // the next boot can adopt the interrupted work. An in-memory
@@ -1021,6 +1312,17 @@ impl Supervisor {
             );
         })
         .await;
+    }
+}
+
+fn restore_or_remove_descriptor(
+    descriptor_path: &Path,
+    prior_descriptor: Option<&DaemonWorkerDescriptor>,
+) {
+    if let Some(prior) = prior_descriptor {
+        let _ = persist_worker(descriptor_path, prior);
+    } else {
+        let _ = std::fs::remove_file(descriptor_path);
     }
 }
 
@@ -1325,5 +1627,214 @@ mod tests {
         );
         supervisor.reap_dead_worker_orphans(&resident).await;
         assert_eq!(std::fs::read(orphan_path).unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_preserves_parked_review_journal_and_descriptor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let supervisor = supervisor_in(dir.path());
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start_id = crate::lease::get_process_start_id(pid);
+        child.wait().unwrap();
+
+        let journal_path = supervisor.descriptor_dir.join("w-parked.recovery.jsonl");
+        {
+            let mut journal =
+                crate::journal::WorkerRecoveryJournal::open(&journal_path).expect("open journal");
+            let item = crate::journal::WorkerQueueItemRecord {
+                message: "parked follow-up".to_string(),
+                priority: None,
+                preview: None,
+                custom_message: None,
+                queue_key: None,
+                queue_visible: true,
+                policy: "queued".to_string(),
+                forced_batch: false,
+                images: Vec::new(),
+            };
+            journal
+                .record_queue_checkpoint_review(
+                    "w-parked",
+                    "sess-parked",
+                    Some("/tmp/sess-parked.jsonl"),
+                    /*busy*/ false,
+                    "shutdown",
+                    &[],
+                    &[item],
+                    /*suspended*/ true,
+                    /*recovery_review_required*/ true,
+                )
+                .expect("checkpoint parked review");
+        }
+        let session_file = dir.path().join("sess-parked.jsonl");
+        std::fs::write(
+            &session_file,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"sess-parked\",\"timestamp\":\"t\",\"cwd\":\"/tmp\"}\n",
+        )
+        .unwrap();
+        let descriptor_path = supervisor.descriptor_dir.join("w-parked.json");
+        let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-parked",
+            "pid": pid,
+            "processStartId": start_id,
+            "socketPath": supervisor.descriptor_dir.join("w-parked.sock").to_string_lossy(),
+            "recoveryJournalPath": journal_path.to_string_lossy(),
+            "supervisorSocketPath": supervisor.options.socket_path.to_string_lossy(),
+            "authenticationToken": "tok-parked",
+            "rootActiveSessionId": "w-parked",
+            "sessionFile": session_file.to_string_lossy(),
+            "createdAt": "2026-10-07T00:00:00Z",
+            "updatedAt": "2026-10-07T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": { "sessionPath": session_file.to_string_lossy(), "cwd": "/tmp" },
+            "consecutiveFailures": 0,
+            "stopRequestedAt": "2026-10-07T00:01:00Z",
+            "archiveOnStop": false,
+        }))
+        .expect("descriptor");
+        persist_worker(&descriptor_path, &descriptor).expect("persist descriptor");
+        let resident = ResidentWorker::new("w-parked".to_string(), descriptor, descriptor_path.clone());
+
+        assert!(
+            !crate::journal::WorkerRecoveryJournal::read_interrupted(&journal_path),
+            "parked work is not marked busy for automatic boot execution"
+        );
+        assert!(journal_has_retained_work(&journal_path));
+        assert!(
+            !supervisor
+                .retire_worker_after_stop(&resident, /*keep_interrupted_work*/ true)
+                .await
+        );
+        assert!(journal_path.exists(), "parked journal must survive clean shutdown");
+        assert!(descriptor_path.exists(), "descriptor must survive for next-open reconnect");
+        let found = supervisor
+            .find_dormant_retained_descriptor("/tmp", &session_file.to_string_lossy())
+            .await
+            .expect("next open finds dormant retained descriptor");
+        assert_eq!(found.worker_id, "w-parked");
+    }
+
+    #[tokio::test]
+    async fn idle_passivation_cancels_under_fence_when_worker_reports_new_queued_work() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            r#"{"idleEvictionMinutes": 1}"#,
+        )
+        .unwrap();
+        let supervisor = Arc::new(
+            Supervisor::new(crate::supervisor::SupervisorOptions {
+                socket_path: dir.path().join("sup.sock"),
+                agent_dir,
+            })
+            .expect("supervisor"),
+        );
+        let descriptor_path = supervisor.descriptor_dir.join("w-raced.json");
+        let descriptor: DaemonWorkerDescriptor = serde_json::from_value(json!({
+            "version": 2,
+            "workerId": "w-raced",
+            "pid": std::process::id(),
+            "socketPath": "/tmp/w-raced.sock",
+            "recoveryJournalPath": "/tmp/w-raced.recovery.jsonl",
+            "supervisorSocketPath": supervisor.options.socket_path.to_string_lossy(),
+            "authenticationToken": "raced-token",
+            "rootActiveSessionId": "w-raced",
+            "createdAt": "2026-10-07T00:00:00Z",
+            "updatedAt": "2026-10-07T00:00:00Z",
+            "lifecycle": "ready",
+            "createCommand": {},
+            "consecutiveFailures": 0,
+        }))
+        .expect("descriptor");
+        let resident = ResidentWorker::new("w-raced".to_string(), descriptor, descriptor_path);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<crate::registry::WorkerRequest>(4);
+        resident
+            .install_command_channel(resident.begin_connection(), cmd_tx)
+            .await;
+        resident.transition(WorkerTransition::SessionReady);
+        supervisor.registry.insert(Arc::clone(&resident)).await;
+
+        let pump_resident = Arc::clone(&resident);
+        tokio::spawn(async move {
+            if let Some(req) = cmd_rx.recv().await {
+                assert_eq!(req.command_type, "prepare_idle_passivation");
+                if let Some(reply) = pump_resident.pending.lock().await.remove(&req.request_id) {
+                    let _ = reply.send(crate::registry::WorkerReply::Typed(response_failure(
+                        None,
+                        "prepare_idle_passivation",
+                        "Worker is no longer idle",
+                        None,
+                    )));
+                }
+            }
+        });
+
+        let mut meta = Map::new();
+        meta.insert("expectedEventSequence".to_string(), json!(4));
+        let resp = supervisor
+            .handle_worker_idle_passivation_with_meta(
+                "p-1",
+                "worker_idle_passivation",
+                "raced-token",
+                Some(1),
+                &meta,
+            )
+            .await;
+        assert!(resp.success);
+        assert!(
+            supervisor.registry.get("w-raced").await.is_some(),
+            "worker with newly admitted steer/follow-up must remain resident"
+        );
+        assert!(
+            resident.descriptor.lock().await.stop_requested_at.is_none(),
+            "cancelled passivation must not write a stop tombstone"
+        );
+    }
+
+    #[tokio::test]
+    async fn passivated_viewer_receives_wake_binding_notification_on_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let supervisor = supervisor_in(dir.path());
+        let session_file = dir.path().join("wake.jsonl");
+        std::fs::write(&session_file, "{}\n").unwrap();
+        let session_file_str = session_file.to_string_lossy().to_string();
+
+        supervisor.record_session_binding_preserving_passivated_subscribers(
+            "w-old",
+            Some("durable-1"),
+            Some(&session_file_str),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let viewer =
+            crate::supervisor::subscribers::ClientSubscriptions::new("conn-viewer".to_string(), tx);
+        supervisor.track_client_subscription(&viewer);
+        viewer.attach(&supervisor.session_subscribers, "w-old");
+
+        // Passivation prunes the active event bucket for `w-old`.
+        supervisor.session_subscribers.remove_session("w-old");
+        assert_eq!(
+            supervisor
+                .session_subscribers
+                .publish("w-old", &Arc::new(json!({ "type": "while-passivated" })))
+                .delivered,
+            0
+        );
+
+        // Waking the same durable session on `w-new` notifies and migrates the passive viewer.
+        supervisor.record_session_binding_preserving_passivated_subscribers(
+            "w-new",
+            Some("durable-1"),
+            Some(&session_file_str),
+        );
+        let wake = rx.try_recv().expect("viewer receives session_binding wake");
+        assert_eq!(wake["type"], json!("session_binding"));
+        assert_eq!(wake["previousActiveSessionId"], json!("w-old"));
+        assert_eq!(wake["activeSessionId"], json!("w-new"));
+        assert!(viewer.contains("w-new"));
+        assert!(!viewer.contains("w-old"));
     }
 }

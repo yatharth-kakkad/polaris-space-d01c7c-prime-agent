@@ -317,7 +317,7 @@ async fn run_stream(
         return Err(error);
     }
 
-    writer.push(AssistantMessageEvent::Start {
+    writer.push_partial(|| AssistantMessageEvent::Start {
         partial: output.clone(),
     });
 
@@ -371,6 +371,9 @@ async fn run_stream(
             stream_failure_from_stop_reason(output.stop_reason_raw.as_deref(), None),
         ));
     }
+    state
+        .verify_completed(output)
+        .map_err(ProviderError::StreamFailure)?;
 
     Ok(())
 }
@@ -818,5 +821,84 @@ mod tests {
             crate::env_api_keys::get_api_key_env_vars("google"),
             Some(vec!["GEMINI_API_KEY", "GEMINI_ACCESS_TOKEN"])
         );
+    }
+
+    #[tokio::test]
+    async fn premature_eof_without_finish_reason_surfaces_stream_drop() {
+        async fn serve_sse(body: String) -> Model {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+            serde_json::from_value(json!({
+                "id": "gemini-2.5-flash", "name": "Gemini",
+                "api": "google-generative-ai", "provider": "google",
+                "baseUrl": format!("http://{addr}"),
+                "reasoning": false, "input": ["text"],
+                "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+                "contextWindow": 128_000, "maxTokens": 256
+            }))
+            .unwrap()
+        }
+
+        let opts = SimpleStreamOptions {
+            base: StreamOptions {
+                api_key: Some("synthetic-key".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // 1. Empty 200 SSE body -> stream_drop.
+        let empty_model = serve_sse(String::new()).await;
+        let empty_res = stream_simple_google(&empty_model, &Context::default(), Some(&opts))
+            .result()
+            .await;
+        assert_eq!(empty_res.stop_reason, StopReason::Error);
+        let empty_kind = empty_res
+            .diagnostics
+            .as_ref()
+            .and_then(|diags| diags.iter().find(|d| d.type_ == "provider_stream_failure"))
+            .and_then(|d| d.details.as_ref())
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str);
+        assert_eq!(empty_kind, Some("stream_drop"));
+
+        // 2. Partial text chunk followed by EOF with no finishReason -> stream_drop keeping content.
+        let partial_body =
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half answer\"}]}}]}\n\n"
+                .to_string();
+        let mid_model = serve_sse(partial_body).await;
+        let mid_res = stream_simple_google(&mid_model, &Context::default(), Some(&opts))
+            .result()
+            .await;
+        assert_eq!(mid_res.stop_reason, StopReason::Error);
+        assert_eq!(
+            mid_res.content,
+            vec![crate::types::AssistantContent::Text(
+                crate::types::TextContent {
+                    text: "half answer".into(),
+                    text_signature: None,
+                    rest: Map::default(),
+                }
+            )]
+        );
+
+        // 3. Normal completion carrying finishReason -> Stop.
+        let ok_body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"complete\"}]},\"finishReason\":\"STOP\"}]}\n\n".to_string();
+        let ok_model = serve_sse(ok_body).await;
+        let ok_res = stream_simple_google(&ok_model, &Context::default(), Some(&opts))
+            .result()
+            .await;
+        assert_eq!(ok_res.stop_reason, StopReason::Stop);
     }
 }

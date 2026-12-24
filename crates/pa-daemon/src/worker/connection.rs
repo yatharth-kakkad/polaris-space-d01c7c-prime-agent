@@ -1123,16 +1123,26 @@ impl Worker {
             .and_then(Value::as_str)
             .unwrap_or("anonymous")
             .to_string();
+        if let Some(token) = payload.get("connectionToken").and_then(Value::as_str) {
+            let final_release =
+                payload.get("finalRelease").and_then(Value::as_bool) == Some(true);
+            self.release_session_attachments(token, final_release);
+            let held_elsewhere = self
+                .session_attachments
+                .lock()
+                .unwrap()
+                .values()
+                .any(|other| other.iter().any(|entry| entry == &client_id));
+            if !held_elsewhere {
+                self.side_questions.abort_for_client(&client_id);
+                self.release_input_pauses_for_detach(&client_id);
+            }
+            return response_success(None, "detach", None);
+        }
         self.side_questions.abort_for_client(&client_id);
         // The detaching client's input-pause leases go with the detach
         // (TS worker `detach` arm releases the client's pauses).
         self.release_input_pauses_for_detach(&client_id);
-        // The connection-scoped release first (the shared-id reconnect keeps
-        // its own hold); the direct core retain below stays as the detach's
-        // own belt.
-        if let Some(token) = payload.get("connectionToken").and_then(Value::as_str) {
-            self.release_session_attachments(token, false);
-        }
         let mut core = self.core.lock().unwrap();
         // The detach removes the id only when no other live connection
         // still retains it.

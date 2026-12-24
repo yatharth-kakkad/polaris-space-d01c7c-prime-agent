@@ -140,18 +140,25 @@ impl McpConnectionStore {
     pub(crate) fn upsert(&mut self, record: &McpConnectionRecord) -> Result<(), anyhow::Error> {
         self.with_disk_state(|records| {
             records.insert(record.connection_id.clone(), record.clone());
+            true
         })
     }
 
     /// Remove one record entirely (disconnect keeps nothing behind).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store lock, strict on-disk read, or atomic write fails.
     pub fn remove(&mut self, connection_id: &str) -> Result<(), anyhow::Error> {
-        self.with_disk_state(|records| {
-            records.remove(connection_id);
-        })
+        self.with_disk_state(|records| records.remove(connection_id).is_some())
     }
 
     /// Apply one verification outcome under the shared guard: a stale probe never marks a newer
     /// grant or a logged-out connection verified — the result is discarded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store lock, strict on-disk read, or atomic write fails.
     pub fn apply_verify_result(
         &mut self,
         record: &McpConnectionRecord,
@@ -172,15 +179,16 @@ impl McpConnectionStore {
                 }
                 _ => {}
             }
+            committed
         })?;
         Ok(committed)
     }
 
-    /// Locked read-modify-write: reload the disk state, apply the change,
-    /// write back atomically. In-memory stores just mutate.
+    /// Locked read-modify-write: reload the disk state strictly, apply the
+    /// change, and write back atomically when mutated. In-memory stores just mutate.
     fn with_disk_state(
         &mut self,
-        change: impl FnOnce(&mut HashMap<String, McpConnectionRecord>),
+        change: impl FnOnce(&mut HashMap<String, McpConnectionRecord>) -> bool,
     ) -> Result<(), anyhow::Error> {
         if self.path.as_os_str().is_empty() {
             change(&mut self.records);
@@ -191,16 +199,51 @@ impl McpConnectionStore {
             std::time::Duration::from_secs(10),
         )
         .map_err(|error| anyhow::anyhow!("connection store lock: {error}"))?;
-        let mut records = read_records(&self.path);
-        change(&mut records);
-        write_records(&self.path, &records)?;
+        let mut records = read_records_strict(&self.path)?;
+        if change(&mut records) {
+            write_records(&self.path, &records)?;
+        }
         drop(lock);
         self.records = records;
         Ok(())
     }
 }
 
-/// Read and sanitize the file's records (missing file = empty).
+/// Strictly read the file's records for read-modify-write mutations: only
+/// `NotFound` yields an empty map; other I/O, JSON, version, or record errors
+/// propagate so mutations never erase unrelated connections.
+fn read_records_strict(path: &Path) -> Result<HashMap<String, McpConnectionRecord>, anyhow::Error> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HashMap::new());
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("read MCP connection store at {}", path.display())));
+        }
+    };
+    let file: ConnectionsFile = serde_json::from_str(&content).map_err(|error| {
+        anyhow::anyhow!("parse MCP connection store at {}: {error}", path.display())
+    })?;
+    if file.version != FILE_VERSION {
+        anyhow::bail!(
+            "unsupported MCP connection store version {} at {} (expected {FILE_VERSION})",
+            file.version,
+            path.display()
+        );
+    }
+    let mut records = HashMap::with_capacity(file.connections.len());
+    for (id, record) in file.connections {
+        if id != record.connection_id || !record_valid(&record) {
+            anyhow::bail!("invalid MCP connection record {id:?} in {}", path.display());
+        }
+        records.insert(id, record);
+    }
+    Ok(records)
+}
+
+/// Read and sanitize the file's records for read-only views (missing/corrupt file = empty).
 fn read_records(path: &Path) -> HashMap<String, McpConnectionRecord> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return HashMap::new();
@@ -300,5 +343,24 @@ mod tests {
             "the registry write must flush the temp file before the rename"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn mutations_propagate_read_parse_and_version_errors_without_erasing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-connections.json");
+
+        let invalid_json = "{ broken json";
+        std::fs::write(&path, invalid_json).unwrap();
+        let mut store = McpConnectionStore::open(&path);
+        assert!(store.records().is_empty());
+        assert!(store.remove("c1").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid_json);
+
+        let future_version = r#"{"version":99,"connections":{}}"#;
+        std::fs::write(&path, future_version).unwrap();
+        let mut store = McpConnectionStore::open(&path);
+        assert!(store.remove("c1").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future_version);
     }
 }

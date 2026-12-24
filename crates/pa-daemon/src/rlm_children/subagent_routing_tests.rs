@@ -237,10 +237,10 @@ async fn enabled_routing_empty_pool_falls_back_to_parent_model() {
     )
     .unwrap();
 
-    // Even when a subagent_override is configured, router failure/empty pool
+    // Without an explicit session subagent_model override, router failure/empty pool
     // falls back cleanly to inheriting the parent model.
     let (sessions, mut seen_rx) =
-        setup_sessions(&agent_dir, &cwd, None, Some("testroute/sub-default")).await;
+        setup_sessions(&agent_dir, &cwd, None, None).await;
     sessions
         .spawn(spawn_req("worker-fallback", None))
         .await

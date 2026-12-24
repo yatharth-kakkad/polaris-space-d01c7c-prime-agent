@@ -20,7 +20,12 @@ impl Properties {
     /// no structured payload can ever reach a sink.
     pub fn set(&mut self, key: &str, value: Value) {
         if !is_primitive(&value) {
-            tracing::warn!(key, value = %value, "rejected non-primitive telemetry property");
+            let kind = match &value {
+                Value::Array(_) => "array",
+                Value::Object(_) => "object",
+                Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => "primitive",
+            };
+            tracing::warn!(key, kind, "rejected non-primitive telemetry property");
             return;
         }
         self.0.insert(key.to_string(), value);
@@ -90,20 +95,84 @@ pub(crate) fn is_primitive(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn rejects_structured_values() {
-        let mut p = Properties::new();
-        let structured = [
-            Value::Array(vec![Value::from(1)]),
-            Value::Object(Map::new()),
-        ];
-        for value in structured {
-            p.set("bad", value.clone());
+    struct FieldCapture(Arc<Mutex<Vec<(String, String)>>>);
+
+    impl tracing::field::Visit for FieldCapture {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((field.name().to_string(), value.to_string()));
         }
-        assert_eq!(p.get("bad"), None);
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((field.name().to_string(), format!("{value:?}")));
+        }
+    }
+
+    struct RecordingSubscriber {
+        fields: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    impl tracing::Subscriber for RecordingSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = FieldCapture(Arc::clone(&self.fields));
+            event.record(&mut visitor);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn rejects_structured_values_and_logs_only_key_and_kind() {
+        let fields = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = RecordingSubscriber {
+            fields: Arc::clone(&fields),
+        };
+        let mut p = Properties::new();
+        tracing::subscriber::with_default(subscriber, || {
+            p.set("bad_arr", json!(["sensitive-array-payload"]));
+            p.set("bad_obj", json!({ "secret": "sensitive-object-payload" }));
+        });
+        assert_eq!(p.get("bad_arr"), None);
+        assert_eq!(p.get("bad_obj"), None);
         assert!(p.is_empty());
+
+        let captured = fields.lock().unwrap().clone();
+        assert!(captured.contains(&("key".to_string(), "bad_arr".to_string())));
+        assert!(captured.contains(&("kind".to_string(), "array".to_string())));
+        assert!(captured.contains(&("key".to_string(), "bad_obj".to_string())));
+        assert!(captured.contains(&("kind".to_string(), "object".to_string())));
+        for (name, val) in &captured {
+            assert_ne!(name, "value", "raw value field must never be logged");
+            assert!(
+                !val.contains("sensitive-"),
+                "structured payload leaked into tracing field {name}: {val}"
+            );
+        }
     }
 
     #[test]

@@ -394,7 +394,7 @@ impl TurnRunner {
         // BEFORE its fresh-snapshot await, not after it. The bash that
         // started in the window keeps the worker resident exactly like
         // the pre-gate check.
-        {
+        let (idle_event_sequence, idle_last_activity_ms) = {
             let core = self.core.lock().unwrap();
             if core.compacting
                 || core.shutdown_requested
@@ -408,7 +408,8 @@ impl TurnRunner {
             {
                 return;
             }
-        }
+            (core.last_event_sequence, core.last_activity_ms)
+        };
         if self.input_pauses.paused() {
             return;
         }
@@ -422,6 +423,8 @@ impl TurnRunner {
             "type": "worker_idle_passivation",
             "workerToken": self.passivation.worker_token,
             "idleMinutes": minutes,
+            "expectedEventSequence": idle_event_sequence,
+            "expectedLastActivityMs": idle_last_activity_ms,
         });
         // The timeout only bounds the ask, not the stop: the supervisor's
         // stop path runs the routed shutdown back into this worker.

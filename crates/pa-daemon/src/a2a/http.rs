@@ -1,8 +1,9 @@
 //! Every route but the agent card needs a client's bearer token. `Origin` is
-//! refused (no browser client, no CORS), and a loopback bind refuses a
-//! foreign `Host` (DNS rebinding).
+//! refused (no browser client, no CORS), and `Host` is validated on every
+//! bind before routing or reflecting into the agent card.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use futures::StreamExt as _;
@@ -32,10 +33,14 @@ pub(crate) async fn serve(
     product_version: String,
     public_url: Option<String>,
 ) -> anyhow::Result<()> {
-    let loopback = listener.local_addr()?.ip().is_loopback();
+    let listen_addr = listener.local_addr()?;
+    let loopback = listen_addr.ip().is_loopback();
     let public_authority = public_url.as_deref().map(|url| {
         let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        rest.split('/').next().unwrap_or_default().to_string()
+        rest.split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_string()
     });
     let gate = Arc::new(Gate {
         clients,
@@ -55,11 +60,12 @@ pub(crate) async fn serve(
                 continue;
             }
         };
+        let local_addr = tcp.local_addr().unwrap_or(listen_addr);
         let server = Arc::clone(&server);
         let gate = Arc::clone(&gate);
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |request| {
-                handle(request, Arc::clone(&server), Arc::clone(&gate))
+                handle(request, Arc::clone(&server), Arc::clone(&gate), local_addr)
             });
             // The timer enables hyper's header-read timeout, so a peer that
             // never finishes its request head cannot hold the connection.
@@ -120,6 +126,7 @@ async fn handle(
     request: Request<Incoming>,
     server: Arc<Server>,
     gate: Arc<Gate>,
+    local_addr: SocketAddr,
 ) -> Result<Response<Body>, hyper::Error> {
     let headers = request.headers();
     let header = |name: hyper::header::HeaderName| {
@@ -129,13 +136,10 @@ async fn handle(
             .unwrap_or_default()
             .to_string()
     };
+    let host_count = headers.get_all(hyper::header::HOST).iter().count();
     let host = header(hyper::header::HOST);
-    let public_host = gate
-        .public_authority
-        .as_deref()
-        .is_some_and(|authority| authority.eq_ignore_ascii_case(&host));
     if headers.contains_key(hyper::header::ORIGIN)
-        || (gate.loopback && !public_host && !is_loopback_host(&host))
+        || !host_allowed(&gate, local_addr, host_count, &host)
     {
         return Ok(plain(StatusCode::FORBIDDEN, "forbidden"));
     }
@@ -270,25 +274,111 @@ fn to_json(frame: &StreamResponse) -> Value {
     serde_json::to_value(frame).expect("wire types serialize")
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+    }
+}
+
+fn is_valid_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// Parse a strict HTTP `Host` authority (`host` or `host:port`) rejecting
+/// userinfo, path/query/fragment delimiters, whitespace, and malformed ports.
+fn parse_host_authority(host: &str) -> Option<(&str, Option<u16>)> {
+    if host.is_empty()
+        || host.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@' | b'%')
+        })
+    {
+        return None;
+    }
+    let (name, port_str, bracketed) = if let Some(rest) = host.strip_prefix('[') {
+        let (name, tail) = rest.split_once(']')?;
+        let port_str = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?)
+        };
+        (name, port_str, true)
+    } else {
+        let (name, port_str) = match host.rsplit_once(':') {
+            Some((name, port)) => (name, Some(port)),
+            None => (host, None),
+        };
+        if name.contains(':') {
+            return None;
+        }
+        (name, port_str, false)
+    };
+    let port = match port_str {
+        None => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let parsed = raw.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+    };
+    if bracketed {
+        name.parse::<Ipv6Addr>().ok()?;
+    } else if name.parse::<Ipv4Addr>().is_err() && !is_valid_dns_name(name) {
+        return None;
+    }
+    Some((name, port))
+}
+
+fn host_allowed(gate: &Gate, local_addr: SocketAddr, host_count: usize, host: &str) -> bool {
+    if host_count != 1 {
+        return false;
+    }
+    let Some((authority_host, authority_port)) = parse_host_authority(host) else {
+        return false;
+    };
+    if let Some(public_authority) = gate
+        .public_authority
+        .as_deref()
+        .filter(|authority| !authority.is_empty())
+    {
+        return public_authority.eq_ignore_ascii_case(host)
+            || (gate.loopback && is_loopback_host(host));
+    }
+    if gate.loopback {
+        return is_loopback_host(host);
+    }
+    let Ok(host_ip) = authority_host.parse::<IpAddr>() else {
+        return false;
+    };
+    canonical_ip(host_ip) == canonical_ip(local_addr.ip())
+        && authority_port.unwrap_or(80) == local_addr.port()
+}
+
 /// Whether a `Host` header names this machine: a loopback name or address,
 /// optionally with a numeric port.
 fn is_loopback_host(host: &str) -> bool {
-    let (name, port) = match host.strip_prefix('[') {
-        Some(rest) => match rest.split_once(']') {
-            Some((name, "")) => (name, None),
-            Some((name, tail)) => (name, Some(tail.strip_prefix(':').unwrap_or(tail))),
-            None => return false,
-        },
-        None => match host.rsplit_once(':') {
-            Some((name, port)) => (name, Some(port)),
-            None => (host, None),
-        },
+    let Some((name, _port)) = parse_host_authority(host) else {
+        return false;
     };
-    port.is_none_or(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
-        && (name.eq_ignore_ascii_case("localhost")
-            || name
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()))
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn digest(value: &str) -> [u8; 32] {
@@ -418,5 +508,73 @@ mod tests {
         ] {
             assert!(!is_loopback_host(host), "{host}");
         }
+    }
+
+    #[test]
+    fn non_loopback_host_gate_rejects_unvalidated_authorities() {
+        let clients =
+            Clients::new(&BTreeMap::from([("c".to_string(), "tok".to_string())])).unwrap();
+        let gate = Gate {
+            clients,
+            loopback: false,
+            product_version: "1.0.0".to_string(),
+            public_url: None,
+            public_authority: None,
+        };
+        let bound_v4: SocketAddr = "192.168.1.4:7800".parse().unwrap();
+        assert!(host_allowed(&gate, bound_v4, 1, "192.168.1.4:7800"));
+        for rejected in [
+            "",
+            "evil.example:7800",
+            "192.168.1.4",
+            "192.168.1.4:9999",
+            "192.168.1.9:7800",
+            "192.168.1.4:7800/evil",
+            "192.168.1.4:7800?x=1",
+            "192.168.1.4:7800#frag",
+            "user@192.168.1.4:7800",
+            "192.168.1.4:7800 evil",
+        ] {
+            assert!(
+                !host_allowed(&gate, bound_v4, 1, rejected),
+                "must reject {rejected:?}"
+            );
+        }
+        // Duplicate or missing Host header counts are rejected even with matching text.
+        assert!(!host_allowed(&gate, bound_v4, 0, "192.168.1.4:7800"));
+        assert!(!host_allowed(&gate, bound_v4, 2, "192.168.1.4:7800"));
+
+        let bound_v6: SocketAddr = "[fd00::1]:7800".parse().unwrap();
+        assert!(host_allowed(&gate, bound_v6, 1, "[fd00::1]:7800"));
+        assert!(!host_allowed(&gate, bound_v6, 1, "[fd00::2]:7800"));
+
+        // With `--a2a-public-url` on a non-loopback bind, only the configured public authority passes.
+        let public_clients =
+            Clients::new(&BTreeMap::from([("c".to_string(), "tok".to_string())])).unwrap();
+        let public_gate = Gate {
+            clients: public_clients,
+            loopback: false,
+            product_version: "1.0.0".to_string(),
+            public_url: Some("https://agent.example.com:8443/a2a".to_string()),
+            public_authority: Some("agent.example.com:8443".to_string()),
+        };
+        assert!(host_allowed(
+            &public_gate,
+            bound_v4,
+            1,
+            "AGENT.EXAMPLE.COM:8443"
+        ));
+        assert!(!host_allowed(
+            &public_gate,
+            bound_v4,
+            1,
+            "192.168.1.4:7800"
+        ));
+        assert!(!host_allowed(
+            &public_gate,
+            bound_v4,
+            1,
+            "evil.example:8443"
+        ));
     }
 }

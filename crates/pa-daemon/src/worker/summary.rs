@@ -297,25 +297,22 @@ pub(crate) fn persist_and_emit_goal_update(
 
 /// Persist one durable `session_plan_state` custom row to the session JSONL and
 /// broadcast `plan_changed` daemon-wide.
-pub(crate) fn persist_and_broadcast_plan_changed(
+pub(super) fn try_persist_and_broadcast_plan_changed(
     core: &Arc<Mutex<SessionCore>>,
     events: &Arc<EventPump>,
     persisted: &pa_types::plan::PersistedPlanState,
-) {
+) -> anyhow::Result<()> {
     let payload = {
         let mut core = core.lock().unwrap();
         if let Some(store) = core.store.as_mut() {
-            if let Ok(data) = serde_json::to_value(persisted) {
-                if let Err(error) = store.persist_entry(
-                    "custom",
-                    json!({
-                        "customType": pa_types::plan::PLAN_STATE_CUSTOM_TYPE,
-                        "data": data,
-                    }),
-                ) {
-                    eprintln!("pa-daemon: failed to persist session plan state: {error:#}");
-                }
-            }
+            let data = serde_json::to_value(persisted)?;
+            store.persist_entry(
+                "custom",
+                json!({
+                    "customType": pa_types::plan::PLAN_STATE_CUSTOM_TYPE,
+                    "data": data,
+                }),
+            )?;
         }
         let session_id = core
             .store
@@ -330,10 +327,23 @@ pub(crate) fn persist_and_broadcast_plan_changed(
             updated_at: persisted.updated_at,
             rest: Map::default(),
         };
-        serde_json::to_vec(&outbound).unwrap_or_default()
+        serde_json::to_vec(&outbound)?
     };
     if !payload.is_empty() {
         events.send(OutboundFrame::plan_changed(payload));
+    }
+    Ok(())
+}
+
+/// Persist one durable `session_plan_state` custom row to the session JSONL and
+/// broadcast `plan_changed` daemon-wide when persistence succeeds.
+pub(crate) fn persist_and_broadcast_plan_changed(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    persisted: &pa_types::plan::PersistedPlanState,
+) {
+    if let Err(error) = try_persist_and_broadcast_plan_changed(core, events, persisted) {
+        eprintln!("pa-daemon: failed to persist session plan state: {error:#}");
     }
 }
 

@@ -1,6 +1,6 @@
 //! The telemetry client: non-blocking `track`, background queue + batch flush.
 //! `track()` never blocks, never panics, and never fails the agent: events
-//! flow over an unbounded FIFO channel to a single background task that
+//! flow over a permit-bounded FIFO channel to a single background task that
 //! flushes when a batch fills, on the interval, or on `flush()`/`shutdown()`.
 //! Every event is normalized through [`crate::catalog::sanitize`] before any sink sees it.
 
@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::catalog::sanitize;
 use crate::event::TelemetryEvent;
@@ -19,6 +19,7 @@ use crate::sink::{SinkOutcome, TelemetrySink};
 pub const DEFAULT_BATCH_SIZE: usize = 20;
 pub const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+const MAX_INGRESS_CAPACITY: usize = 4_096;
 /// The batch byte cap (wire-body estimate).
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 30_000;
 /// Retention: older entries expire on the next flush.
@@ -118,7 +119,11 @@ impl std::fmt::Debug for TelemetryClientConfig {
 #[derive(Clone)]
 pub struct TelemetryClient {
     tx: mpsc::UnboundedSender<Cmd>,
-    /// Events dropped (queue overflow, worker gone, entry expired).
+    /// Non-blocking admission cap for `Track` commands waiting in the FIFO
+    /// channel while the worker awaits a sink, leaving `Flush`/`Shutdown`
+    /// control commands unobstructed.
+    track_permits: Arc<Semaphore>,
+    /// Events dropped (ingress full, queue overflow, worker gone, entry expired).
     dropped: Arc<AtomicU64>,
     /// Copy of the config base properties so `track` merges lock-free.
     base_properties: Properties,
@@ -126,7 +131,7 @@ pub struct TelemetryClient {
 }
 
 enum Cmd {
-    Track(TelemetryEvent),
+    Track(TelemetryEvent, OwnedSemaphorePermit),
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
 }
@@ -139,8 +144,11 @@ impl TelemetryClient {
     pub fn inert() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         drop(rx);
+        let track_permits = Arc::new(Semaphore::new(0));
+        track_permits.close();
         Self {
             tx,
+            track_permits,
             dropped: Arc::new(AtomicU64::new(0)),
             base_properties: Properties::new(),
             install_id: "inert".to_string(),
@@ -154,6 +162,10 @@ impl TelemetryClient {
     /// Returns an error only when there is no tokio runtime on the current thread.
     pub fn spawn(mut config: TelemetryClientConfig) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
+        let ingress_capacity = config
+            .queue_capacity
+            .clamp(DEFAULT_QUEUE_CAPACITY, MAX_INGRESS_CAPACITY);
+        let track_permits = Arc::new(Semaphore::new(ingress_capacity));
         let dropped = Arc::new(AtomicU64::new(0));
         let base_properties = config.base_properties.clone();
         let install_id = config.install_id.clone();
@@ -171,6 +183,7 @@ impl TelemetryClient {
                     })
                     .collect(),
                 config,
+                track_permits: Arc::clone(&track_permits),
                 queue_dropped: Arc::clone(&dropped),
                 rx,
             }
@@ -178,6 +191,7 @@ impl TelemetryClient {
         );
         Ok(Self {
             tx,
+            track_permits,
             dropped,
             base_properties,
             install_id,
@@ -185,15 +199,19 @@ impl TelemetryClient {
     }
 
     /// Enqueue an event. The config base properties are merged under the
-    /// event properties. Never blocks; if the worker is gone the event is
-    /// dropped and counted.
+    /// event properties. Never blocks; if the ingress cap is full or the
+    /// worker is gone the event is dropped and counted.
     // Workspace API consumed across crates (pa-cli, pa-core); the by-value signature is fleet-wide.
     #[allow(clippy::needless_pass_by_value)]
     pub fn track(&self, name: impl Into<String>, properties: Properties) {
+        let Ok(permit) = Arc::clone(&self.track_permits).try_acquire_owned() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let mut merged = self.base_properties.clone();
         merged.merge(&properties);
         let event = TelemetryEvent::new(name, merged);
-        if self.tx.send(Cmd::Track(event)).is_err() {
+        if self.tx.send(Cmd::Track(event, permit)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -246,6 +264,7 @@ impl TelemetryClient {
 struct Worker {
     channels: Vec<Channel>,
     config: TelemetryClientConfig,
+    track_permits: Arc<Semaphore>,
     queue_dropped: Arc<AtomicU64>,
     rx: mpsc::UnboundedReceiver<Cmd>,
 }
@@ -263,7 +282,8 @@ impl Worker {
                         break;
                     };
                     match cmd {
-                        Cmd::Track(event) => {
+                        Cmd::Track(event, permit) => {
+                            drop(permit);
                             // An event recorded while the switch is off is
                             // dropped now, so turning telemetry back on
                             // never sends what happened while it was off.
@@ -286,9 +306,20 @@ impl Worker {
                             next_deadline = self.next_deadline();
                         }
                         Cmd::Shutdown(tx) => {
+                            self.track_permits.close();
                             // The final drain never waits on a backoff and
                             // never retries: bounded shutdown, best effort.
                             self.flush_final().await;
+                            while let Ok(queued) = self.rx.try_recv() {
+                                match queued {
+                                    Cmd::Track(_, _) => {
+                                        self.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Cmd::Flush(reply) | Cmd::Shutdown(reply) => {
+                                        let _ = reply.send(());
+                                    }
+                                }
+                            }
                             let _ = tx.send(());
                             break;
                         }
@@ -777,5 +808,78 @@ mod tests {
             "uncatalogued property dropped at the sink boundary"
         );
         client.shutdown().await.unwrap();
+    }
+
+    struct HangingSink {
+        entered: tokio::sync::Notify,
+        released: std::sync::atomic::AtomicBool,
+        release: tokio::sync::Notify,
+        delivered: Arc<MockSink>,
+    }
+
+    impl TelemetrySink for HangingSink {
+        fn send_batch<'a>(
+            &'a self,
+            install_id: &'a str,
+            events: Vec<TelemetryEvent>,
+        ) -> Pin<Box<dyn Future<Output = SinkOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                let wake = self.release.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                self.entered.notify_one();
+                if !self.released.load(Ordering::Acquire) {
+                    wake.await;
+                }
+                self.delivered.send_batch(install_id, events).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_cap_bounds_queued_events_while_sink_is_stalled() {
+        let delivered = Arc::new(MockSink::new());
+        let sink = Arc::new(HangingSink {
+            entered: tokio::sync::Notify::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
+            delivered: Arc::clone(&delivered),
+        });
+
+        let mut config = TelemetryClientConfig::new("install-1");
+        config.batch_size = 1;
+        config.queue_capacity = 8;
+        config.flush_interval = Duration::from_mins(1);
+        config.sinks = vec![Arc::clone(&sink) as Arc<dyn TelemetrySink>];
+        let client = TelemetryClient::spawn(config).unwrap();
+
+        // Park the worker inside `send_batch` on the hanging sink.
+        client.track("in-flight", Properties::new());
+        sink.entered.notified().await;
+
+        // Flood beyond the 256-permit ingress cap while the worker cannot dequeue `rx`.
+        let overflow = 64usize;
+        for i in 0..(DEFAULT_QUEUE_CAPACITY + overflow) {
+            client.track(format!("burst-{i}"), Properties::new());
+        }
+        assert_eq!(
+            client.dropped_count(),
+            overflow as u64,
+            "excess ingress events are rejected immediately without awaiting the sink"
+        );
+
+        // Release the stalled sink and verify control shutdown still completes cleanly.
+        sink.released.store(true, Ordering::Release);
+        sink.release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), client.shutdown())
+            .await
+            .expect("shutdown completes without deadlock")
+            .unwrap();
+
+        let total_sent = delivered.events().len() as u64;
+        assert_eq!(
+            total_sent + client.dropped_count(),
+            1 + (DEFAULT_QUEUE_CAPACITY + overflow) as u64
+        );
     }
 }

@@ -168,6 +168,7 @@ impl std::fmt::Display for WebSocketTransportError {
 pub enum CodexStreamError {
     Api(CodexApiError),
     Protocol(CodexProtocolError),
+    StreamFailure(crate::utils_inner::stream_failure::StreamFailureError),
     /// Transport-level failure with the TS runtime's error surface.
     Transport(WebSocketTransportError),
     /// Abort requested by the cancellation token.
@@ -178,7 +179,11 @@ impl From<ProviderError> for CodexStreamError {
     fn from(error: ProviderError) -> Self {
         match error {
             ProviderError::Aborted => CodexStreamError::Aborted,
-            other => CodexStreamError::Api(CodexApiError {
+            ProviderError::StreamFailure(failure) => CodexStreamError::StreamFailure(failure),
+            other @ (ProviderError::Http(_)
+            | ProviderError::Connection(_)
+            | ProviderError::Transport(_)
+            | ProviderError::Message(_)) => CodexStreamError::Api(CodexApiError {
                 message: other.to_string(),
                 code: None,
                 status: None,
@@ -194,6 +199,7 @@ impl CodexStreamError {
         match self {
             CodexStreamError::Api(error) => error.into_provider_error(),
             CodexStreamError::Protocol(error) => error.into_provider_error(),
+            CodexStreamError::StreamFailure(error) => ProviderError::StreamFailure(error),
             CodexStreamError::Transport(error) => ProviderError::Transport(
                 crate::utils_inner::stream_failure::ProviderWsTransportError {
                     message: error.message().to_string(),
@@ -207,7 +213,9 @@ impl CodexStreamError {
     pub fn is_non_transport_error(&self) -> bool {
         matches!(
             self,
-            CodexStreamError::Api(_) | CodexStreamError::Protocol(_)
+            CodexStreamError::Api(_)
+                | CodexStreamError::Protocol(_)
+                | CodexStreamError::StreamFailure(_)
         )
     }
 }
@@ -217,6 +225,7 @@ impl std::fmt::Display for CodexStreamError {
         match self {
             CodexStreamError::Api(error) => f.write_str(&error.message),
             CodexStreamError::Protocol(error) => f.write_str(&error.message),
+            CodexStreamError::StreamFailure(error) => f.write_str(&error.message),
             CodexStreamError::Transport(error) => f.write_str(error.message()),
             CodexStreamError::Aborted => f.write_str("Request was aborted"),
         }
@@ -231,7 +240,10 @@ pub fn is_stale_codex_continuation_error(error: &CodexStreamError) -> bool {
             .code
             .as_deref()
             .is_some_and(|code| code.to_lowercase() == STALE_CONTINUATION_ERROR_CODE),
-        _ => false,
+        CodexStreamError::Protocol(_)
+        | CodexStreamError::StreamFailure(_)
+        | CodexStreamError::Transport(_)
+        | CodexStreamError::Aborted => false,
     }
 }
 

@@ -479,6 +479,62 @@ class HarnessState:
             self.load()
 
     @staticmethod
+    def _owner_dead_windows(pid: int) -> bool:
+        if pid <= 0 or pid > 0xFFFFFFFF:
+            return True
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            WAIT_OBJECT_0 = 0
+            WAIT_TIMEOUT = 0x00000102
+            STILL_ACTIVE = 259
+            ERROR_ACCESS_DENIED = 5
+            ERROR_INVALID_PARAMETER = 87
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+
+            handle = k32.OpenProcess(SYNCHRONIZE, False, pid)
+            if handle:
+                try:
+                    wait_rc = k32.WaitForSingleObject(handle, 0)
+                finally:
+                    k32.CloseHandle(handle)
+                if wait_rc == WAIT_OBJECT_0:
+                    return True
+                if wait_rc == WAIT_TIMEOUT:
+                    return False
+                return False
+
+            err = ctypes.get_last_error()
+            if err == ERROR_INVALID_PARAMETER:
+                return True
+            if err == ERROR_ACCESS_DENIED:
+                query = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                if query:
+                    try:
+                        code = wintypes.DWORD()
+                        ok = bool(k32.GetExitCodeProcess(query, ctypes.byref(code)))
+                    finally:
+                        k32.CloseHandle(query)
+                    return ok and int(code.value) != STILL_ACTIVE
+                if ctypes.get_last_error() == ERROR_INVALID_PARAMETER:
+                    return True
+            return False
+        except (ImportError, OSError, AttributeError):
+            return False
+
+    @staticmethod
     def _owner_dead(recorded: str) -> bool:
         parts = recorded.strip().split(" ")
         if len(parts) != 2 or not parts[1]:
@@ -489,6 +545,8 @@ class HarnessState:
             return True
         if pid <= 0:
             return True
+        if os.name == "nt":
+            return HarnessState._owner_dead_windows(pid)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:

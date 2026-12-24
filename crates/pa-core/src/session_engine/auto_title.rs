@@ -27,11 +27,52 @@ const AUTO_TITLE_MAX_TOKENS: u64 = 64;
 const AUTO_TITLE_REASONING_MAX_TOKENS: u64 = 1_024;
 const AUTO_TITLE_REASONING_RETRY_MAX_TOKENS: u64 = 2_048;
 
+/// Strip validated Polaris `<prime-ui-context ...>` envelopes (encoded with
+/// JavaScript UTF-16 code-unit lengths) and leading `<skill ...>` expansion
+/// blocks so auto-titling inspects only the user-authored message text.
+#[must_use]
+pub fn extract_auto_title_user_text(message: &str) -> String {
+    let unwrapped = (|| -> Option<&str> {
+        let body = message.strip_prefix("<prime-ui-context user-length=\"")?;
+        let (header, body) = body.split_once("\">\n")?;
+        let (user_len, context_len) = header.split_once("\" context-length=\"")?;
+        let user_len = user_len.parse::<usize>().ok()?;
+        let context_len = context_len.parse::<usize>().ok()?;
+        let end = if context_len == 0 {
+            0
+        } else {
+            let mut units = 0usize;
+            body.char_indices().find_map(|(index, ch)| {
+                units += ch.len_utf16();
+                if units == context_len {
+                    Some(index + ch.len_utf8())
+                } else {
+                    None
+                }
+            })?
+        };
+        let user = body[end..].strip_prefix("\n</prime-ui-context>\n\n")?;
+        (user.encode_utf16().count() == user_len).then_some(user)
+    })()
+    .unwrap_or(message);
+
+    let mut current = unwrapped.to_string();
+    while let Some(block) = pa_types::skill_blocks::parse_skill_block(&current) {
+        match block.user_message {
+            Some(next) => current = next,
+            None => return String::new(),
+        }
+    }
+    current
+}
+
 /// Whether a user prompt is eligible for automatic session titling:
-/// non-empty after trimming and not a slash command (`/help`, `/compact`, …).
+/// non-empty after unwrapping hidden UI/skill prefixes and trimming, and not
+/// a slash command (`/help`, `/compact`, …).
 #[must_use]
 pub fn should_auto_title_prompt(message: &str) -> bool {
-    let trimmed = message.trim();
+    let user_text = extract_auto_title_user_text(message);
+    let trimmed = user_text.trim();
     !trimmed.is_empty() && !trimmed.starts_with('/')
 }
 
@@ -137,10 +178,12 @@ pub async fn generate_session_title(
     auxiliary: Option<&AuxiliaryModelContext>,
     session_id: Option<&str>,
 ) -> Option<String> {
-    if !should_auto_title_prompt(prompt) {
+    let user_text = extract_auto_title_user_text(prompt);
+    let trimmed_user = user_text.trim();
+    if trimmed_user.is_empty() || trimmed_user.starts_with('/') {
         return None;
     }
-    let truncated_prompt = truncate_chars(prompt.trim(), MAX_PROMPT_CHARS).to_string();
+    let truncated_prompt = truncate_chars(trimmed_user, MAX_PROMPT_CHARS).to_string();
 
     let resolved = match auxiliary {
         Some(context) => {
@@ -337,5 +380,51 @@ mod tests {
         assert!(should_auto_title_prompt(
             "  Explain crates/pa-daemon/src/worker.rs"
         ));
+    }
+
+    #[test]
+    fn extracts_user_prompt_past_polaris_context_and_skill_wrappers() {
+        let context = format!(
+            "<attached-file name=\"big.txt\">🚀{}</attached-file>",
+            "x".repeat(2_500)
+        );
+        let user = "Debug OAuth refresh loop 🚀";
+        let envelope = format!(
+            "<prime-ui-context user-length=\"{}\" context-length=\"{}\">\n{context}\n</prime-ui-context>\n\n{user}",
+            user.encode_utf16().count(),
+            context.encode_utf16().count(),
+        );
+        assert!(should_auto_title_prompt(&envelope));
+        assert_eq!(extract_auto_title_user_text(&envelope), user);
+
+        // Wrapped slash commands must still be skipped after unwrapping <prime-ui-context>.
+        let slash_user = "/compact keep notes";
+        let slash_envelope = format!(
+            "<prime-ui-context user-length=\"{}\" context-length=\"{}\">\n{context}\n</prime-ui-context>\n\n{slash_user}",
+            slash_user.encode_utf16().count(),
+            context.encode_utf16().count(),
+        );
+        assert!(!should_auto_title_prompt(&slash_envelope));
+
+        // Attachment-only prompts with empty user text must not auto-title from file contents.
+        let empty_user_envelope = format!(
+            "<prime-ui-context user-length=\"0\" context-length=\"{}\">\n{context}\n</prime-ui-context>\n\n",
+            context.encode_utf16().count(),
+        );
+        assert!(!should_auto_title_prompt(&empty_user_envelope));
+
+        // Leading <skill ...> blocks unwrap to trailing user text (or empty when none).
+        let skill_wrapped =
+            "<skill name=\"websearch\" location=\"/s/SKILL.md\">\nBody\n</skill>\n\nFix flaky test";
+        assert_eq!(
+            extract_auto_title_user_text(skill_wrapped),
+            "Fix flaky test"
+        );
+        let skill_only = "<skill name=\"websearch\" location=\"/s/SKILL.md\">\nBody\n</skill>";
+        assert!(!should_auto_title_prompt(skill_only));
+
+        // Malformed/literal tag typed by user stays intact.
+        let literal = "<prime-ui-context>Explain why this tag failed</prime-ui-context>";
+        assert_eq!(extract_auto_title_user_text(literal), literal);
     }
 }

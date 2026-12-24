@@ -355,6 +355,10 @@ impl Supervisor {
         // Connection state shared with the per-command dispatch tasks (the registry
         // insertion is the delivery boundary).
         let attached = subscribers::ClientSubscriptions::new(connection_id.clone(), targeted_tx);
+        self.track_client_subscription(&attached);
+        let attach_gate = Arc::new(super::routing::ClientAttachGate::new(format!(
+            "sup-conn:{connection_id}"
+        )));
         // Roster subscription flag shared with the per-command dispatch
         // tasks (`roster_subscribe` flips it; the event arm filters pushes).
         let roster_subscribed: Arc<std::sync::atomic::AtomicBool> =
@@ -545,6 +549,7 @@ impl Supervisor {
                     }
                     let supervisor = Arc::clone(&self);
                     let attached = Arc::clone(&attached);
+                    let attach_gate = Arc::clone(&attach_gate);
                     let roster_subscribed = Arc::clone(&roster_subscribed);
                     let connection = Arc::clone(&connection);
                     let dispatch_tx = dispatch_tx.clone();
@@ -563,6 +568,7 @@ impl Supervisor {
                                 parsed,
                                 request_client_id,
                                 &attached,
+                                Some(&attach_gate),
                                 &roster_subscribed,
                                 &connection,
                                 &connection_id,
@@ -666,11 +672,18 @@ impl Supervisor {
         // Detach from every attached session on disconnect (a TUI exit does not
         // stop the session). The registry entries go first — no session event may
         // be enqueued for a connection whose loop has exited.
-        attached.detach_all(&self.session_subscribers);
-        let attached_sessions = attached.session_ids();
+        let attached_sessions =
+            attach_gate.close_and_detach_all(&attached, &self.session_subscribers);
+        self.untrack_client_subscription(&attached);
+        let disconnect_client_id = effective_client_id.lock().unwrap().clone();
         for active_session_id in &attached_sessions {
             if let Ok(resident) = self.registry.resolve(active_session_id).await {
-                let payload = json!({ "type": "detach", "clientId": effective_client_id.lock().unwrap().clone() });
+                let payload = json!({
+                    "type": "detach",
+                    "clientId": disconnect_client_id,
+                    "connectionToken": attach_gate.connection_token(),
+                    "finalRelease": true,
+                });
                 let _ = self
                     .route_command_typed(
                         &resident,
@@ -863,6 +876,7 @@ impl Supervisor {
             envelope,
             request_client_id,
             attached,
+            None,
             roster_subscribed,
             connection,
             connection_id,
@@ -878,6 +892,7 @@ impl Supervisor {
         envelope: crate::protocol::DaemonCommandEnvelope,
         request_client_id: String,
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        attach_gate: Option<&Arc<super::routing::ClientAttachGate>>,
         roster_subscribed: &Arc<std::sync::atomic::AtomicBool>,
         connection: &Arc<crate::input_pause_lease::ClientConnectionState>,
         connection_id: &str,
@@ -938,6 +953,7 @@ impl Supervisor {
                 &envelope.command,
                 &request_client_id,
                 attached,
+                attach_gate,
                 roster_subscribed,
                 connection,
                 connection_id,
@@ -967,6 +983,7 @@ impl Supervisor {
         command: &DaemonCommand,
         request_client_id: &str,
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
+        attach_gate: Option<&Arc<super::routing::ClientAttachGate>>,
         roster_subscribed: &Arc<std::sync::atomic::AtomicBool>,
         connection: &Arc<crate::input_pause_lease::ClientConnectionState>,
         connection_id: &str,
@@ -1041,14 +1058,16 @@ impl Supervisor {
             DaemonCommand::WorkerIdlePassivation {
                 worker_token,
                 idle_minutes,
+                rest,
                 ..
             } => {
                 let response = self
-                    .handle_worker_idle_passivation(
+                    .handle_worker_idle_passivation_with_meta(
                         &command_id,
                         &type_name,
                         worker_token,
                         *idle_minutes,
+                        rest,
                     )
                     .await;
                 (vec![response_line(&response)], false)
@@ -1369,10 +1388,11 @@ impl Supervisor {
                     &attached_ids,
                 );
                 let outcome = self
-                    .route_client_command_ordered(
+                    .route_client_command_ordered_with_gate(
                         command,
                         &client_id,
                         attached,
+                        attach_gate,
                         command_id.clone(),
                         type_name.clone(),
                         Some(stream),
@@ -1429,10 +1449,11 @@ impl Supervisor {
                 }
                 Self::clear_detaching_after_reattach(connection, &cleared);
                 let client_id = request_client_id.to_string();
-                self.route_client_command_ordered(
+                self.route_client_command_ordered_with_gate(
                     command,
                     &client_id,
                     attached,
+                    attach_gate,
                     command_id,
                     type_name,
                     Some(stream),
@@ -1613,10 +1634,11 @@ impl Supervisor {
             }
             command => {
                 let client_id = request_client_id.to_string();
-                self.route_client_command_ordered(
+                self.route_client_command_ordered_with_gate(
                     command,
                     &client_id,
                     attached,
+                    attach_gate,
                     command_id,
                     type_name,
                     Some(stream),

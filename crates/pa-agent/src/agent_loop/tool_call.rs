@@ -6,108 +6,126 @@ use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
 use crate::types::{
-    AfterToolCallContext, AgentContext, AgentEvent, AgentMessage, AgentTool, AgentToolResult,
-    AgentToolUpdateCallback, AssistantMessage, BeforeToolCallContext, ToolCall,
-    ToolProgressCadence, ToolResultMessage,
+    AfterToolCallContext, AgentContext, AgentEvent, AgentMessage, AgentToolResult,
+    AgentToolUpdateCallback, AssistantMessage, BeforeToolCallContext, Message, ToolCall,
+    ToolProgressCadence, ToolResultMessage, UserContent, UserMessage,
 };
 
 use super::abort::race_with_abort;
-use super::run::clone_context;
 use super::tools::{find_tool, FinalizedToolCallOutcome, Preparation, PreparedToolCall};
 use super::{AgentEventSink, AgentLoopConfig};
+
+/// Build a lightweight hook context carrying only zero-payload user-message
+/// timestamp markers and `Arc` tool handles so `before_tool_call` and
+/// `after_tool_call` hooks never deep-clone conversation text, tool outputs,
+/// base64 media, or the system prompt.
+pub(crate) fn lightweight_hook_context(current_context: &AgentContext) -> AgentContext {
+    let messages = current_context
+        .messages
+        .iter()
+        .filter_map(|msg| match msg {
+            AgentMessage::Standard(Message::User(user)) => {
+                Some(AgentMessage::Standard(Message::User(UserMessage {
+                    content: UserContent::Text(String::new()),
+                    timestamp: user.timestamp,
+                })))
+            }
+            AgentMessage::Standard(Message::Assistant(_) | Message::ToolResult(_))
+            | AgentMessage::Custom(_) => None,
+        })
+        .collect();
+    AgentContext {
+        system_prompt: String::new(),
+        messages,
+        tools: current_context.tools.clone(),
+    }
+}
 
 /// Tool lookup, `prepareArguments`, schema validation, and the
 /// `beforeToolCall` hook. Never fails; errors become immediate error tool
 /// results exactly like the TS catch-all.
 pub(crate) async fn prepare_tool_call(
     current_context: &AgentContext,
+    hook_context: Option<&AgentContext>,
     assistant_message: &AssistantMessage,
     tool_call: &ToolCall,
     config: &AgentLoopConfig,
     signal: Option<&AbortSignal>,
 ) -> Preparation {
+    if signal.is_some_and(AbortSignal::is_aborted) {
+        return Preparation::Blocked {
+            result: AgentToolResult::error("Tool execution aborted"),
+        };
+    }
     let Some(tool) = find_tool(&current_context.tools, &tool_call.name) else {
-        return Preparation::Immediate {
+        return Preparation::InvalidCall {
+            args: tool_call.arguments.clone(),
             result: AgentToolResult::error(format!("Tool {} not found", tool_call.name)),
-            is_error: true,
         };
     };
 
-    let result = prepare_tool_call_inner(
-        tool,
-        assistant_message,
-        tool_call,
-        current_context,
-        config,
-        signal,
-    )
-    .await;
-    match result {
-        Ok(preparation) => preparation,
-        Err(error) => Preparation::Immediate {
-            result: AgentToolResult::error(format!("{error:#}")),
-            is_error: true,
-        },
-    }
-}
-
-async fn prepare_tool_call_inner(
-    tool: &Arc<dyn AgentTool>,
-    assistant_message: &AssistantMessage,
-    tool_call: &ToolCall,
-    current_context: &AgentContext,
-    config: &AgentLoopConfig,
-    signal: Option<&AbortSignal>,
-) -> anyhow::Result<Preparation> {
-    let prepared_tool_call = match tool.prepare_arguments(&tool_call.arguments) {
-        Some(prepared) => ToolCall {
-            arguments: prepared,
-            ..tool_call.clone()
-        },
-        None => tool_call.clone(),
-    };
-    let validated_args = crate::validation::validate_tool_arguments(
+    let candidate_args = tool
+        .prepare_arguments(&tool_call.arguments)
+        .unwrap_or_else(|| tool_call.arguments.clone());
+    let validated_args = match crate::validation::validate_tool_arguments(
         tool_call.name.as_str(),
         tool.parameters(),
-        &prepared_tool_call.arguments,
-    )
-    .map_err(anyhow::Error::msg)?;
+        &candidate_args,
+    ) {
+        Ok(args) => args,
+        Err(message) => {
+            return Preparation::InvalidCall {
+                args: candidate_args,
+                result: AgentToolResult::error(message),
+            };
+        }
+    };
 
     if let Some(before_tool_call) = config.before_tool_call.as_ref() {
-        let before_result = race_with_abort(
+        let context = hook_context
+            .cloned()
+            .unwrap_or_else(|| lightweight_hook_context(current_context));
+        let before_result = match race_with_abort(
             before_tool_call(
                 BeforeToolCallContext {
                     assistant_message: assistant_message.clone(),
                     tool_call: tool_call.clone(),
                     args: validated_args.clone(),
-                    context: clone_context(current_context),
+                    context,
                 },
                 signal.cloned().unwrap_or_default(),
             ),
             signal,
         )
-        .await?;
+        .await
+        {
+            Ok(res) => res,
+            Err(error) => {
+                return Preparation::Blocked {
+                    result: AgentToolResult::error(format!("{error:#}")),
+                };
+            }
+        };
         if before_result.as_ref().is_some_and(|r| r.block) {
             let reason = before_result
                 .and_then(|r| r.reason)
                 .unwrap_or_else(|| "Tool execution was blocked".to_string());
-            return Ok(Preparation::Immediate {
+            return Preparation::Blocked {
                 result: AgentToolResult::error(reason),
-                is_error: true,
-            });
+            };
         }
     }
 
-    Ok(Preparation::Prepared(PreparedToolCall {
+    Preparation::Prepared(PreparedToolCall {
         tool_call: tool_call.clone(),
         tool: Arc::clone(tool),
         args: validated_args,
-    }))
+    })
 }
 
 pub(crate) struct ExecutedToolCallOutcome {
-    result: AgentToolResult,
-    is_error: bool,
+    pub(crate) result: AgentToolResult,
+    pub(crate) is_error: bool,
 }
 
 /// Race the tool against abort, stream `tool_execution_update` events
@@ -327,11 +345,12 @@ fn error_tool_result(
     result
 }
 
-/// Apply the `afterToolCall` overrides.
-pub(crate) async fn finalize_executed_tool_call(
-    current_context: &AgentContext,
+/// Apply the `afterToolCall` overrides to an executed or invalid-call outcome.
+pub(crate) async fn finalize_tool_call_outcome(
+    hook_context: Option<AgentContext>,
     assistant_message: &AssistantMessage,
-    prepared: &PreparedToolCall,
+    tool_call: &ToolCall,
+    args: serde_json::Value,
     executed: ExecutedToolCallOutcome,
     config: &AgentLoopConfig,
     signal: Option<&AbortSignal>,
@@ -344,11 +363,11 @@ pub(crate) async fn finalize_executed_tool_call(
             after_tool_call(
                 AfterToolCallContext {
                     assistant_message: assistant_message.clone(),
-                    tool_call: prepared.tool_call.clone(),
-                    args: prepared.args.clone(),
+                    tool_call: tool_call.clone(),
+                    args,
                     result: result.clone(),
                     is_error,
-                    context: clone_context(current_context),
+                    context: hook_context.unwrap_or_default(),
                 },
                 signal.cloned().unwrap_or_default(),
             ),
@@ -382,7 +401,7 @@ pub(crate) async fn finalize_executed_tool_call(
     }
 
     Ok(FinalizedToolCallOutcome {
-        tool_call: prepared.tool_call.clone(),
+        tool_call: tool_call.clone(),
         result,
         is_error,
     })
@@ -606,5 +625,63 @@ mod tests {
             cb(AgentToolResult::text("late chunk"));
         }
         assert_eq!(*updates.lock().unwrap(), vec!["live chunk".to_string()]);
+    }
+
+    #[test]
+    fn lightweight_hook_context_keeps_user_timestamps_without_cloning_payloads() {
+        let context = AgentContext {
+            system_prompt: "x".repeat(32_768),
+            messages: vec![
+                AgentMessage::Standard(Message::User(UserMessage {
+                    content: UserContent::Parts(vec![
+                        crate::types::UserPart::Text(crate::types::TextContent {
+                            text: "large prompt".repeat(1_000),
+                            text_signature: None,
+                        }),
+                        crate::types::UserPart::Image(crate::types::ImageContent {
+                            data: "A".repeat(65_536),
+                            mime_type: "image/png".to_string(),
+                        }),
+                    ]),
+                    timestamp: 101,
+                })),
+                AgentMessage::Standard(Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "c1".to_string(),
+                    tool_name: "never".to_string(),
+                    content: vec![crate::types::ToolResultContent::Text(
+                        crate::types::TextContent {
+                            text: "output".repeat(4_096),
+                            text_signature: None,
+                        },
+                    )],
+                    details: None,
+                    is_error: false,
+                    timestamp: 102,
+                })),
+                AgentMessage::Standard(Message::User(UserMessage {
+                    content: UserContent::Text("second turn".to_string()),
+                    timestamp: 205,
+                })),
+            ],
+            tools: vec![Arc::new(NeverTool)],
+        };
+
+        let slim = lightweight_hook_context(&context);
+        assert!(slim.system_prompt.is_empty());
+        assert_eq!(slim.tools.len(), 1);
+        assert_eq!(slim.messages.len(), 2);
+        let timestamps: Vec<i64> = slim
+            .messages
+            .iter()
+            .map(|msg| match msg {
+                AgentMessage::Standard(Message::User(u)) => {
+                    assert_eq!(u.content, UserContent::Text(String::new()));
+                    u.timestamp
+                }
+                AgentMessage::Standard(Message::Assistant(_) | Message::ToolResult(_))
+                | AgentMessage::Custom(_) => panic!("non-user message retained in hook context"),
+            })
+            .collect();
+        assert_eq!(timestamps, vec![101, 205]);
     }
 }

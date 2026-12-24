@@ -369,6 +369,13 @@ impl PackageManager {
     ///
     /// Error when the removal fails; settings are only updated when it succeeds.
     pub fn remove_and_persist(&mut self, source: &str, scope: UserOrProject) -> Result<bool> {
+        let configured = self
+            .removable_packages_for_scope(scope)
+            .iter()
+            .any(|existing| self.package_sources_match(existing, source, scope));
+        if !configured {
+            return Ok(false);
+        }
         self.remove(source, scope)?;
         Ok(self.remove_source_from_settings(source, scope))
     }
@@ -389,12 +396,16 @@ impl PackageManager {
         true
     }
 
-    /// Drop a source from settings; true when a matching entry was removed.
-    pub fn remove_source_from_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
-        let current: Vec<serde_json::Value> = match scope {
+    fn removable_packages_for_scope(&self, scope: UserOrProject) -> Vec<serde_json::Value> {
+        match scope {
             UserOrProject::User => self.packages_for_scope(scope).unwrap_or_default(),
             UserOrProject::Project => self.settings.project_packages_for_removal(),
-        };
+        }
+    }
+
+    /// Drop a source from settings; true when a matching entry was removed.
+    pub fn remove_source_from_settings(&mut self, source: &str, scope: UserOrProject) -> bool {
+        let current = self.removable_packages_for_scope(scope);
         let next: Vec<serde_json::Value> = current
             .iter()
             .filter(|existing| !self.package_sources_match(existing, source, scope))
@@ -978,5 +989,25 @@ mod tests {
         assert_eq!(events[0].1, ProgressAction::Install);
         assert_eq!(events[0].3.as_deref(), Some("Installing ./no-such-pkg..."));
         assert_eq!(events[1].0, ProgressEventKind::Error);
+    }
+
+    #[test]
+    fn remove_and_persist_skips_uninstall_when_package_is_not_configured() {
+        let (_dir, mut manager) = setup();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        manager.set_progress_callback(Box::new(move |event| {
+            sink.lock().unwrap().push(event.action);
+        }));
+        assert!(!manager
+            .remove_and_persist("npm:unconfigured-global-pkg", UserOrProject::User)
+            .unwrap());
+        assert!(!manager
+            .remove_and_persist("npm:unconfigured-project-pkg", UserOrProject::Project)
+            .unwrap());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "unconfigured package removal must never invoke uninstall"
+        );
     }
 }

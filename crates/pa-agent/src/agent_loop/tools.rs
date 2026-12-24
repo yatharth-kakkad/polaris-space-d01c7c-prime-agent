@@ -10,10 +10,10 @@ use crate::types::{
     ToolExecutionMode, ToolResultMessage,
 };
 
-use super::run::clone_context;
 use super::tool_call::{
     create_tool_result_message, emit_tool_execution_end, emit_tool_result_message,
-    execute_prepared_tool_call, finalize_executed_tool_call, prepare_tool_call,
+    execute_prepared_tool_call, finalize_tool_call_outcome, lightweight_hook_context,
+    prepare_tool_call, ExecutedToolCallOutcome,
 };
 use super::{AgentEventSink, AgentLoopConfig};
 
@@ -88,6 +88,8 @@ async fn execute_tool_calls_sequential(
 ) -> anyhow::Result<ExecutedToolCallBatch> {
     let mut finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
     let mut messages: Vec<ToolResultMessage> = Vec::new();
+    let hook_context = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
+        .then(|| lightweight_hook_context(current_context));
 
     for tool_call in tool_calls {
         if signal.is_some_and(AbortSignal::is_aborted) {
@@ -103,6 +105,7 @@ async fn execute_tool_calls_sequential(
 
         let preparation = prepare_tool_call(
             current_context,
+            hook_context.as_ref(),
             assistant_message,
             tool_call,
             config,
@@ -110,18 +113,34 @@ async fn execute_tool_calls_sequential(
         )
         .await;
         let finalized = match preparation {
-            Preparation::Immediate { result, is_error } => FinalizedToolCallOutcome {
+            Preparation::Blocked { result } => FinalizedToolCallOutcome {
                 tool_call: tool_call.clone(),
                 result,
-                is_error,
+                is_error: true,
             },
+            Preparation::InvalidCall { args, result } => {
+                finalize_tool_call_outcome(
+                    hook_context.clone(),
+                    assistant_message,
+                    tool_call,
+                    args,
+                    ExecutedToolCallOutcome {
+                        result,
+                        is_error: true,
+                    },
+                    config,
+                    signal,
+                )
+                .await?
+            }
             Preparation::Prepared(prepared) => {
                 let executed =
                     execute_prepared_tool_call(&prepared, config.tool_progress, signal, emit).await;
-                finalize_executed_tool_call(
-                    current_context,
+                finalize_tool_call_outcome(
+                    hook_context.clone(),
                     assistant_message,
-                    &prepared,
+                    &prepared.tool_call,
+                    prepared.args,
                     executed,
                     config,
                     signal,
@@ -167,6 +186,8 @@ async fn execute_tool_calls_parallel(
     }
 
     let mut entries: Vec<TaskOrOutcome> = Vec::new();
+    let hook_context = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
+        .then(|| lightweight_hook_context(current_context));
 
     for tool_call in tool_calls {
         emit(AgentEvent::ToolExecutionStart {
@@ -178,6 +199,7 @@ async fn execute_tool_calls_parallel(
 
         let preparation = prepare_tool_call(
             current_context,
+            hook_context.as_ref(),
             assistant_message,
             tool_call,
             config,
@@ -185,26 +207,42 @@ async fn execute_tool_calls_parallel(
         )
         .await;
         match preparation {
-            Preparation::Immediate { result, is_error } => {
+            Preparation::Blocked { result } => {
                 let finalized = FinalizedToolCallOutcome {
                     tool_call: tool_call.clone(),
                     result,
-                    is_error,
+                    is_error: true,
                 };
+                emit_tool_execution_end(&finalized, emit).await?;
+                entries.push(TaskOrOutcome::Outcome(Box::new(finalized)));
+            }
+            Preparation::InvalidCall { args, result } => {
+                let finalized = finalize_tool_call_outcome(
+                    hook_context.clone(),
+                    assistant_message,
+                    tool_call,
+                    args,
+                    ExecutedToolCallOutcome {
+                        result,
+                        is_error: true,
+                    },
+                    config,
+                    signal,
+                )
+                .await?;
                 emit_tool_execution_end(&finalized, emit).await?;
                 entries.push(TaskOrOutcome::Outcome(Box::new(finalized)));
             }
             Preparation::Prepared(prepared) => {
                 let sink = Arc::clone(emit);
                 let assistant_message = assistant_message.clone();
-                let context = clone_context(current_context);
+                let after_context = if config.after_tool_call.is_some() {
+                    hook_context.clone()
+                } else {
+                    None
+                };
                 let config = config.clone();
                 let signal = signal.cloned().unwrap_or_default();
-                let prepared = PreparedToolCall {
-                    tool_call: prepared.tool_call.clone(),
-                    tool: Arc::clone(&prepared.tool),
-                    args: prepared.args.clone(),
-                };
                 let handle = tokio::spawn(async move {
                     let executed = execute_prepared_tool_call(
                         &prepared,
@@ -213,10 +251,11 @@ async fn execute_tool_calls_parallel(
                         &sink,
                     )
                     .await;
-                    let finalized = finalize_executed_tool_call(
-                        &context,
+                    let finalized = finalize_tool_call_outcome(
+                        after_context,
                         &assistant_message,
-                        &prepared,
+                        &prepared.tool_call,
+                        prepared.args,
                         executed,
                         &config,
                         Some(&signal),
@@ -259,9 +298,12 @@ async fn execute_tool_calls_parallel(
 
 pub(crate) enum Preparation {
     Prepared(PreparedToolCall),
-    Immediate {
+    InvalidCall {
+        args: serde_json::Value,
         result: AgentToolResult,
-        is_error: bool,
+    },
+    Blocked {
+        result: AgentToolResult,
     },
 }
 
@@ -280,4 +322,176 @@ fn should_terminate_tool_batch(finalized_calls: &[FinalizedToolCallOutcome]) -> 
         && finalized_calls
             .iter()
             .any(|finalized| finalized.result.terminate == Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        AfterToolCallResult, AgentToolUpdateCallback, AssistantContent, BeforeToolCallResult,
+        Model, StopReason, Usage,
+    };
+    use std::sync::Mutex;
+
+    struct StrictSchemaTool;
+
+    impl AgentTool for StrictSchemaTool {
+        fn name(&self) -> &'static str {
+            "strict_tool"
+        }
+        fn description(&self) -> &'static str {
+            "requires a string field `cmd`"
+        }
+        fn parameters(&self) -> &serde_json::Value {
+            static PARAMS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+            PARAMS.get_or_init(|| {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "cmd": { "type": "string" } },
+                    "required": ["cmd"]
+                })
+            })
+        }
+        fn execute(
+            self: Arc<Self>,
+            _tool_call_id: String,
+            _params: serde_json::Value,
+            _signal: AbortSignal,
+            _on_update: AgentToolUpdateCallback,
+        ) -> crate::BoxFut<'static, anyhow::Result<AgentToolResult>> {
+            Box::pin(async { Ok(AgentToolResult::text("executed")) })
+        }
+    }
+
+    fn test_model() -> Model {
+        Model {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            reasoning: false,
+
+            cost: crate::types::UsageCost::default(),
+            context_window: 128_000,
+            max_tokens: 4_096,
+            max_tokens_explicit: false,
+        }
+    }
+
+    fn assistant_with_calls(calls: Vec<ToolCall>) -> AssistantMessage {
+        AssistantMessage {
+            content: calls.into_iter().map(AssistantContent::ToolCall).collect(),
+            api: "openai-completions".to_string(),
+            provider: "openai".to_string(),
+            model: "test".to_string(),
+            response_model: None,
+            response_id: None,
+            usage: Usage::zero(),
+            stop_reason: StopReason::ToolUse,
+            stop_reason_raw: None,
+            error_message: None,
+            diagnostics: None,
+            timestamp: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_tool_and_schema_errors_reach_after_tool_call_while_blocked_calls_do_not() {
+        for mode in [ToolExecutionMode::Sequential, ToolExecutionMode::Parallel] {
+            let observed: Arc<Mutex<Vec<(String, serde_json::Value, bool)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let observed_hook = Arc::clone(&observed);
+            let mut config =
+                AgentLoopConfig::new(test_model(), AgentLoopConfig::default_convert_to_llm());
+            config.tool_execution = mode;
+            config.before_tool_call = Some(Arc::new(|ctx, _signal| {
+                Box::pin(async move {
+                    if ctx.args.get("cmd").and_then(serde_json::Value::as_str) == Some("blocked") {
+                        return Ok(Some(BeforeToolCallResult {
+                            block: true,
+                            reason: Some("blocked by guard".to_string()),
+                        }));
+                    }
+                    Ok(None)
+                })
+            }));
+            config.after_tool_call = Some(Arc::new(move |ctx, _signal| {
+                let observed_hook = Arc::clone(&observed_hook);
+                Box::pin(async move {
+                    observed_hook.lock().unwrap().push((
+                        ctx.tool_call.name.clone(),
+                        ctx.args.clone(),
+                        ctx.is_error,
+                    ));
+                    Ok(Some(AfterToolCallResult::default()))
+                })
+            }));
+
+            let context = AgentContext {
+                system_prompt: String::new(),
+                messages: Vec::new(),
+                tools: vec![Arc::new(StrictSchemaTool)],
+            };
+            let assistant = assistant_with_calls(vec![
+                ToolCall {
+                    id: "c1".to_string(),
+                    name: "unknown_tool".to_string(),
+                    arguments: serde_json::json!({ "raw": 1 }),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "c2".to_string(),
+                    name: "strict_tool".to_string(),
+                    arguments: serde_json::json!({ "wrong": true }),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "c3".to_string(),
+                    name: "strict_tool".to_string(),
+                    arguments: serde_json::json!({ "cmd": "blocked" }),
+                    thought_signature: None,
+                },
+                ToolCall {
+                    id: "c4".to_string(),
+                    name: "strict_tool".to_string(),
+                    arguments: serde_json::json!({ "cmd": "ok" }),
+                    thought_signature: None,
+                },
+            ]);
+            let sink: AgentEventSink = Arc::new(|_event| Box::pin(async { Ok(()) }));
+
+            let batch = execute_tool_calls(&context, &assistant, &config, None, &sink)
+                .await
+                .unwrap();
+            assert_eq!(batch.messages.len(), 4);
+            assert!(batch.messages[0].is_error);
+            assert!(batch.messages[1].is_error);
+            assert!(batch.messages[2].is_error);
+            assert!(!batch.messages[3].is_error);
+
+            let recorded = observed.lock().unwrap().clone();
+            assert_eq!(
+                recorded,
+                vec![
+                    (
+                        "unknown_tool".to_string(),
+                        serde_json::json!({ "raw": 1 }),
+                        true
+                    ),
+                    (
+                        "strict_tool".to_string(),
+                        serde_json::json!({ "wrong": true }),
+                        true
+                    ),
+                    (
+                        "strict_tool".to_string(),
+                        serde_json::json!({ "cmd": "ok" }),
+                        false
+                    ),
+                ],
+                "mode {mode:?}: missing tool and schema errors must observe after_tool_call while blocked calls skip it"
+            );
+        }
+    }
 }

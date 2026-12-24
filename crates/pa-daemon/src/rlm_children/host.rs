@@ -2,6 +2,7 @@
 //! (`spawn`, `create_session`, `list_subagents`, `delete_subagent`,
 //! `collect`, `rename`) over the supervisor's child-sessions registry,
 //! with the spawn-admission helpers only this surface uses.
+use futures::StreamExt as _;
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
@@ -16,6 +17,9 @@ use super::{
     SupervisorChildSessions, SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS,
     RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
+
+const ZERO_COLLECT_CONCURRENCY: usize = 8;
+const ZERO_COLLECT_REFRESH_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 pub(super) enum PromptWait {
@@ -226,7 +230,19 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             .await?
                     }
                     RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
-                        if request.kind == RlmSpawnKind::Subagent && request.model.is_none() {
+                        let subagent_override = (request.kind == RlmSpawnKind::Subagent)
+                            .then(|| {
+                                this.subagent_model
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .clone()
+                            })
+                            .flatten();
+                        let explicit_ref = request
+                            .model
+                            .as_deref()
+                            .or(subagent_override.as_deref());
+                        if request.kind == RlmSpawnKind::Subagent && explicit_ref.is_none() {
                             let routing_cwd = cwd.clone();
                             let routing_agent_dir = this.agent_dir.clone();
                             let routing_cfg = tokio::task::spawn_blocking(move || {
@@ -280,35 +296,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                     .await?
                                 }
                             } else {
-                                let subagent_override = this
-                                    .subagent_model
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone();
-                                resolve_child_model_allowlisted(
-                                    &this,
-                                    subagent_override.as_deref(),
-                                    "spawn",
-                                    "subagent",
-                                )
-                                .await?
+                                resolve_child_model_allowlisted(&this, None, "spawn", "subagent")
+                                    .await?
                             }
                         } else {
-                            let subagent_override = (request.kind == RlmSpawnKind::Subagent)
-                                .then(|| {
-                                    this.subagent_model
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .clone()
-                                })
-                                .flatten();
-                            let requested_ref = request
-                                .model
-                                .as_deref()
-                                .or(subagent_override.as_deref());
                             resolve_child_model_allowlisted(
                                 &this,
-                                requested_ref,
+                                explicit_ref,
                                 "spawn",
                                 "subagent",
                             )
@@ -970,20 +964,44 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     results.push(result);
                 }
             } else {
-                for record in &records {
-                    let admission_ready = timeout_ms == 0
-                        || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline))
-                            .await;
-                    if admission_ready {
-                        this.refresh_record(record).await;
-                        let still_running = record.lock().await.run.is_running();
-                        if still_running {
-                            // Wait inside the shared budget, then re-read the child:
-                            // a timeout yields the current snapshot, never an error.
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            let active_session_id = record.lock().await.active_session_id.clone();
-                            this.wait_for_child(&active_session_id, remaining).await;
+                if timeout_ms == 0 {
+                    let this_ref = &this;
+                    futures::stream::iter(records.iter())
+                        .for_each_concurrent(ZERO_COLLECT_CONCURRENCY, |record| async move {
+                            let needs_refresh = {
+                                let record = record.lock().await;
+                                record.run.prompt_admitted()
+                                    && (record.run.is_running()
+                                        || !record.answer_captured
+                                        || record.factory)
+                            };
+                            if needs_refresh {
+                                let _ = tokio::time::timeout(
+                                    ZERO_COLLECT_REFRESH_BUDGET,
+                                    this_ref.refresh_record(record),
+                                )
+                                .await;
+                            }
+                        })
+                        .await;
+                } else {
+                    for record in &records {
+                        if wait_for_prompt_state(record, PromptWait::Admission, Some(deadline))
+                            .await
+                        {
                             this.refresh_record(record).await;
+                            let still_running = record.lock().await.run.is_running();
+                            if still_running {
+                                // Wait inside the shared budget, then re-read the child:
+                                // a timeout yields the current snapshot, never an error.
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if !remaining.is_zero() {
+                                    let active_session_id =
+                                        record.lock().await.active_session_id.clone();
+                                    this.wait_for_child(&active_session_id, remaining).await;
+                                    this.refresh_record(record).await;
+                                }
+                            }
                         }
                     }
                 }
@@ -1192,8 +1210,15 @@ async fn any_selected_settled(records: &[Arc<Mutex<ChildRecord>>], deleted: usiz
 
 #[cfg(test)]
 mod tests {
-    use super::create_session_launch_env;
+    use super::*;
+    use crate::protocol::{response_failure, response_success};
+    use crate::rlm_children::{ParentIdentity, RlmChildIdentity};
+    use pa_types::platform::transport::bind_transport;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
 
     #[test]
     fn create_session_carries_the_parents_telemetry_opt_out() {
@@ -1209,5 +1234,316 @@ mod tests {
             create_session_launch_env("custom/custom", |key| parent.get(key).cloned()),
             expected
         );
+    }
+
+    #[tokio::test]
+    async fn session_subagent_model_takes_precedence_over_enabled_tier_routing() {
+        let router_hits = Arc::new(AtomicUsize::new(0));
+        let router_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let hits_clone = Arc::clone(&router_hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = router_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let sse = concat!(
+                    r#"data: {"id":"1","object":"chat.completion.chunk","#,
+                    r#""choices":[{"index":0,"delta":{"role":"assistant","#,
+                    r#""content":"{\"tier\":\"low\",\"model\":\"testroute/routed-low\"}"},"#,
+                    r#""finish_reason":"stop"}]}"#,
+                    "\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let env = tempfile::tempdir().unwrap();
+        let agent_dir = env.path().join("agent");
+        let cwd = env.path().join("work");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let models_json = json!({
+            "providers": {
+                "testroute": {
+                    "baseUrl": format!("http://{router_addr}"),
+                    "apiKey": "test-route-key",
+                    "api": "openai-completions",
+                    "models": [
+                        { "id": "parent-model", "name": "Parent", "reasoning": true, "contextWindow": 200_000 },
+                        { "id": "sub-default", "name": "Sub Default", "reasoning": true, "contextWindow": 128_000 },
+                        { "id": "routed-low", "name": "Routed Low", "reasoning": false, "contextWindow": 128_000 },
+                        { "id": "router-model", "name": "Router", "reasoning": false, "contextWindow": 128_000 }
+                    ]
+                }
+            }
+        });
+        std::fs::write(agent_dir.join("models.json"), models_json.to_string()).unwrap();
+        std::fs::write(
+            agent_dir.join("settings.json"),
+            json!({
+                "subagentRouting": {
+                    "enabled": true,
+                    "routerModel": "testroute/router-model",
+                    "tiers": { "low": ["testroute/routed-low"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel();
+        let sock_dir = crate::test_support::restricted_temp_dir();
+        let socket = sock_dir.path().join("supervisor.sock");
+        let listener = bind_transport(&socket).await.unwrap();
+        tokio::spawn(async move {
+            let _sock_dir = sock_dir;
+            while let Ok(stream) = listener.accept().await {
+                let seen_tx = seen_tx.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut reader = BufReader::new(reader);
+                    writer
+                        .write_all(
+                            b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7}}\n",
+                        )
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            return;
+                        }
+                        let value: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = value["id"].as_str().unwrap_or_default().to_string();
+                        let command = value["command"].clone();
+                        let command_type = command["type"].as_str().unwrap_or_default();
+                        let response = match command_type {
+                            "create" => {
+                                let _ = seen_tx.send(command.clone());
+                                let session_name =
+                                    command["name"].as_str().unwrap_or_default();
+                                response_success(
+                                    Some(&id),
+                                    command_type,
+                                    Some(json!({
+                                        "activeSessionId": format!("child-live-{session_name}"),
+                                        "sessionId": format!("child-file-{session_name}"),
+                                        "sessionFile": format!("/tmp/{session_name}.jsonl"),
+                                        "sessionName": session_name,
+                                    })),
+                                )
+                            }
+                            "prompt" | "wait_for_idle" | "kill" => {
+                                response_success(Some(&id), command_type, None)
+                            }
+                            "get_state" => response_success(
+                                Some(&id),
+                                command_type,
+                                Some(json!({
+                                    "isStreaming": false,
+                                    "sessionActions": { "queuedCount": 0 },
+                                })),
+                            ),
+                            other => {
+                                response_failure(Some(&id), other, "unexpected command", None)
+                            }
+                        };
+                        let mut out = serde_json::to_string(&response).unwrap();
+                        out.push('\n');
+                        if writer.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket));
+        let sessions = SupervisorChildSessions::new(
+            link,
+            agent_dir.clone(),
+            "parent-live".to_string(),
+            Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+                agent_dir,
+                /*telemetry_disabled*/ true,
+            )),
+            String::new(),
+        );
+        sessions.set_identity(ParentIdentity {
+            model: Some("testroute/parent-model".to_string()),
+            cwd: Some(cwd.to_string_lossy().to_string()),
+            ..ParentIdentity::with_default_depth()
+        });
+        sessions.set_subagent_model(Some("testroute/sub-default".to_string()));
+
+        // Explicit session subagent_model takes precedence over enabled global tier routing.
+        sessions
+            .spawn(RlmSpawnRequest {
+                prompt: "inspect workspace".to_string(),
+                name: Some("worker-session-override".to_string()),
+                model: None,
+                thinking: None,
+                subagent_effort: None,
+                kind: RlmSpawnKind::Subagent,
+                cwd: None,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect("spawn with session subagent_model");
+        let created = seen_rx.recv().await.expect("create command");
+        assert_eq!(created["config"]["provider"], json!("testroute"));
+        assert_eq!(created["config"]["model"], json!("sub-default"));
+        assert_eq!(router_hits.load(Ordering::SeqCst), 0);
+
+        // Clearing session subagent_model allows enabled global tier routing to run.
+        sessions.set_subagent_model(None);
+        sessions
+            .spawn(RlmSpawnRequest {
+                prompt: "inspect workspace".to_string(),
+                name: Some("worker-tier-routed".to_string()),
+                model: None,
+                thinking: None,
+                subagent_effort: None,
+                kind: RlmSpawnKind::Subagent,
+                cwd: None,
+                spawned_by_request_id: None,
+                factory: None,
+            })
+            .await
+            .expect("spawn with global tier routing");
+        let routed_create = seen_rx.recv().await.expect("routed create command");
+        assert_eq!(routed_create["config"]["provider"], json!("testroute"));
+        assert_eq!(routed_create["config"]["model"], json!("routed-low"));
+        assert_eq!(router_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_collect_gathers_running_children_concurrently_once() {
+        let state_calls = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let sock_dir = crate::test_support::restricted_temp_dir();
+        let socket = sock_dir.path().join("supervisor.sock");
+        let listener = bind_transport(&socket).await.unwrap();
+        let calls_srv = Arc::clone(&state_calls);
+        let inflight_srv = Arc::clone(&in_flight);
+        let max_srv = Arc::clone(&max_in_flight);
+        let barrier_srv = Arc::clone(&barrier);
+        tokio::spawn(async move {
+            let _sock_dir = sock_dir;
+            while let Ok(stream) = listener.accept().await {
+                let calls = Arc::clone(&calls_srv);
+                let inflight = Arc::clone(&inflight_srv);
+                let max_seen = Arc::clone(&max_srv);
+                let barrier = Arc::clone(&barrier_srv);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.split();
+                    let mut reader = BufReader::new(reader);
+                    writer
+                        .write_all(
+                            b"{\"type\":\"daemon_hello\",\"protocol\":{\"name\":\"prime-agent.daemon\",\"version\":7}}\n",
+                        )
+                        .await
+                        .unwrap();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            return;
+                        }
+                        let value: Value = serde_json::from_str(line.trim()).unwrap();
+                        let id = value["id"].as_str().unwrap_or_default().to_string();
+                        let command = value["command"].clone();
+                        let command_type = command["type"].as_str().unwrap_or_default();
+                        let response = if command_type == "get_state" {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_seen.fetch_max(cur, Ordering::SeqCst);
+                            barrier.wait().await;
+                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            response_success(
+                                Some(&id),
+                                command_type,
+                                Some(json!({
+                                    "isStreaming": true,
+                                    "sessionActions": { "queuedCount": 0 },
+                                })),
+                            )
+                        } else {
+                            response_failure(Some(&id), command_type, "unexpected command", None)
+                        };
+                        let mut out = serde_json::to_string(&response).unwrap();
+                        out.push('\n');
+                        if writer.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let env = tempfile::tempdir().unwrap();
+        let link = Arc::new(crate::supervisor_link::SupervisorLink::new(socket));
+        let sessions = SupervisorChildSessions::new(
+            link,
+            env.path().to_path_buf(),
+            "parent-live".to_string(),
+            Arc::new(crate::model_allowlist::ModelRefusalTelemetry::new(
+                env.path().to_path_buf(),
+                /*telemetry_disabled*/ true,
+            )),
+            String::new(),
+        );
+        for idx in 0..2 {
+            sessions
+                .push_test_child(RlmChildIdentity {
+                    rlm_child_id: format!("sub-c{idx}"),
+                    active_session_id: format!("child-live-{idx}"),
+                    session_id: Some(format!("child-session-{idx}")),
+                    session_name: format!("worker-{idx}"),
+                })
+                .await;
+        }
+        // Also seed a third already-settled child with captured answer: zero-timeout collect
+        // must serve its cached snapshot without polling `get_state`.
+        sessions
+            .push_test_child(RlmChildIdentity {
+                rlm_child_id: "sub-settled".to_string(),
+                active_session_id: "child-live-settled".to_string(),
+                session_id: Some("child-session-settled".to_string()),
+                session_name: "worker-settled".to_string(),
+            })
+            .await;
+        {
+            let children = sessions.inner.children.lock().await;
+            let mut settled = children[2].lock().await;
+            settled
+                .run
+                .apply(RunEvent::IdleRead { final_turn_error: None });
+            settled.answer_preview = Some("cached answer".to_string());
+            settled.answer_text = Some("cached answer".to_string());
+            settled.answer_captured = true;
+        }
+
+        let results = tokio::time::timeout(
+            Duration::from_secs(3),
+            sessions.collect(Vec::new(), 0, /*wait_any*/ false),
+        )
+        .await
+        .expect("concurrent zero-timeout collect unblocks two-party barrier")
+        .expect("collect succeeds");
+        assert_eq!(results.len(), 3);
+        assert_eq!(state_calls.load(Ordering::SeqCst), 2);
+        assert!(max_in_flight.load(Ordering::SeqCst) >= 2);
+        assert_eq!(results[2].status, "done");
+        assert_eq!(results[2].answer_preview.as_deref(), Some("cached answer"));
     }
 }

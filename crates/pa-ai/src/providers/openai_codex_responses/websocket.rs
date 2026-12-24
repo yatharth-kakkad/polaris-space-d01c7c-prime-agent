@@ -4,6 +4,7 @@
 //! channel and receive events over a fresh channel per request.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures::stream::SplitStream;
 use futures::{SinkExt, StreamExt};
@@ -27,6 +28,9 @@ use crate::providers::openai_codex_responses::session::{session_state, CachedCon
 
 pub const OPENAI_BETA_RESPONSES_WEBSOCKETS: &str = "responses_websockets=2026-02-06";
 pub(crate) const SESSION_WEBSOCKET_CACHE_TTL_MS: u64 = 5 * 60 * 1000;
+const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS: u64 = 300_000;
+const WEBSOCKET_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[allow(unused_imports)] // re-exported for consumers of the transport module
 pub use crate::providers::openai_codex_responses::session::{
@@ -36,6 +40,46 @@ pub use crate::providers::openai_codex_responses::session::{
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+fn effective_idle_timeout_ms(request_timeout_ms: Option<u64>) -> u64 {
+    if let Some(ms) = request_timeout_ms {
+        return ms;
+    }
+    if let Ok(raw) = std::env::var("PRIME_STREAM_IDLE_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            if secs > 0 {
+                return secs.saturating_mul(1_000);
+            }
+        }
+    }
+    DEFAULT_WEBSOCKET_IDLE_TIMEOUT_MS
+}
+
+/// Connect and per-frame stream idle deadlines matching the shared HTTP policy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WebSocketDeadlines {
+    pub connect: Duration,
+    pub idle: Duration,
+}
+
+impl WebSocketDeadlines {
+    pub(crate) fn from_timeout_ms(request_timeout_ms: Option<u64>) -> Self {
+        let idle_ms = effective_idle_timeout_ms(request_timeout_ms);
+        let connect_ms = request_timeout_ms.map_or(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS, |ms| {
+            ms.min(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS)
+        });
+        Self {
+            connect: Duration::from_millis(connect_ms),
+            idle: Duration::from_millis(idle_ms),
+        }
+    }
+}
+
+impl Default for WebSocketDeadlines {
+    fn default() -> Self {
+        Self::from_timeout_ms(None)
+    }
+}
 
 /// Command sent to a connection's worker task.
 pub(crate) enum WorkerCommand {
@@ -47,6 +91,7 @@ pub(crate) enum WorkerCommand {
         /// it, so the worker races each read against the current request's token, never the
         /// opener's (which fires when that first request's stream is dropped).
         signal: Option<CancellationToken>,
+        idle_timeout: Duration,
     },
     Close,
 }
@@ -176,6 +221,7 @@ async fn spawn_connection_worker(
     url: &str,
     headers: &[(String, String)],
     signal: Option<CancellationToken>,
+    connect_timeout: Duration,
 ) -> Result<(mpsc::Sender<WorkerCommand>, u64), CodexStreamError> {
     let mut request = url.into_client_request().map_err(|error| {
         CodexStreamError::Transport(WebSocketTransportError::runtime(format!(
@@ -203,13 +249,16 @@ async fn spawn_connection_worker(
         return Err(CodexStreamError::Aborted);
     }
 
-    let connect = tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        None,
-        false,
-        Some(crate::utils_inner::tls::websocket_connector()),
+    let connect = tokio::time::timeout(
+        connect_timeout,
+        tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(crate::utils_inner::tls::websocket_connector()),
+        ),
     );
-    let (stream, _response) = match signal.as_ref() {
+    let timed = match signal.as_ref() {
         Some(signal) => {
             tokio::select! {
                 () = signal.cancelled() => return Err(CodexStreamError::Aborted),
@@ -217,13 +266,76 @@ async fn spawn_connection_worker(
             }
         }
         None => connect.await,
-    }
-    .map_err(|error| CodexStreamError::Transport(bun_connect_failure(url, &error)))?;
+    };
+    let Ok(connected) = timed else {
+        return Err(CodexStreamError::Transport(
+            WebSocketTransportError::runtime(format!(
+                "WebSocket connection to '{url}' failed: timed out after {}ms",
+                connect_timeout.as_millis()
+            )),
+        ));
+    };
+    let (stream, _response) =
+        connected.map_err(|error| CodexStreamError::Transport(bun_connect_failure(url, &error)))?;
 
     let connection_id = next_connection_id();
     let (command_tx, command_rx) = mpsc::channel::<WorkerCommand>(4);
     tokio::spawn(connection_worker(stream, command_rx));
     Ok((command_tx, connection_id))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestEnd {
+    Completed,
+    FailedFrame,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameAction {
+    Continue,
+    Completed,
+    Failed,
+}
+
+fn classify_json_event(event: &Value) -> FrameAction {
+    match event.get("type").and_then(Value::as_str) {
+        Some("error" | "response.failed") => FrameAction::Failed,
+        Some("response.completed" | "response.done" | "response.incomplete") => {
+            let status = event
+                .get("response")
+                .and_then(|response| response.get("status"))
+                .and_then(Value::as_str);
+            if matches!(status, Some("failed" | "cancelled")) {
+                FrameAction::Failed
+            } else {
+                FrameAction::Completed
+            }
+        }
+        _ => FrameAction::Continue,
+    }
+}
+
+async fn forward_json_frame(
+    text: String,
+    events: &mpsc::Sender<WorkerEvent>,
+) -> Result<FrameAction, CodexStreamError> {
+    match serde_json::from_str::<Value>(&text) {
+        Ok(event) => {
+            let action = classify_json_event(&event);
+            if events.send(WorkerEvent::Event(event)).await.is_err() {
+                return Err(CodexStreamError::Transport(
+                    WebSocketTransportError::runtime("WebSocket request cancelled"),
+                ));
+            }
+            Ok(action)
+        }
+        // Port of `parseWebSocket`'s JSON failure: a non-transport protocol error,
+        // thrown without SSE fallback.
+        Err(error) => Err(CodexStreamError::Protocol(CodexProtocolError {
+            message: format!("Invalid Codex WebSocket JSON: {error}"),
+            payload: Some(Value::String(text)),
+        })),
+    }
 }
 
 /// The worker parks between requests so a session can reuse one connection.
@@ -235,35 +347,92 @@ async fn connection_worker(stream: WsStream, mut commands: mpsc::Receiver<Worker
         };
         match command {
             WorkerCommand::Close => {
-                let _ = sink.close().await;
+                let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close()).await;
                 return;
             }
             WorkerCommand::Send {
                 body,
                 events,
                 signal,
+                idle_timeout,
             } => {
-                if sink.send(Message::Text(body.into())).await.is_err() {
-                    // A dead socket surfaces through its close event (the TS runtime's send on a
-                    // closed socket is a silent no-op; the close event carries the failure).
-                    let _ = events
-                        .send(WorkerEvent::Terminal(Err(CodexStreamError::Transport(
-                            WebSocketTransportError::close(
-                                WEBSOCKET_CLOSE_CODE_ABNORMAL,
-                                WEBSOCKET_CONNECTION_ENDED_REASON,
-                            ),
-                        ))))
-                        .await;
-                    let _ = sink.close().await;
-                    return;
+                let send_future =
+                    tokio::time::timeout(idle_timeout, sink.send(Message::Text(body.into())));
+                let send_result = match signal.as_ref() {
+                    Some(signal) => {
+                        tokio::select! {
+                            () = signal.cancelled() => {
+                                let _ = events
+                                    .send(WorkerEvent::Terminal(Err(CodexStreamError::Aborted)))
+                                    .await;
+                                let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close())
+                                    .await;
+                                return;
+                            }
+                            () = events.closed() => {
+                                let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close())
+                                    .await;
+                                return;
+                            }
+                            result = send_future => result,
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            () = events.closed() => {
+                                let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close())
+                                    .await;
+                                return;
+                            }
+                            result = send_future => result,
+                        }
+                    }
+                };
+                match send_result {
+                    Err(_elapsed) => {
+                        let _ = events
+                            .send(WorkerEvent::Terminal(Err(CodexStreamError::Transport(
+                                WebSocketTransportError::runtime(format!(
+                                    "WebSocket send timed out after {}ms",
+                                    idle_timeout.as_millis()
+                                )),
+                            ))))
+                            .await;
+                        let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close()).await;
+                        return;
+                    }
+                    Ok(Err(_)) => {
+                        // A dead socket surfaces through its close event (the TS runtime's send on
+                        // a closed socket is a silent no-op; the close event carries the failure).
+                        let _ = events
+                            .send(WorkerEvent::Terminal(Err(CodexStreamError::Transport(
+                                WebSocketTransportError::close(
+                                    WEBSOCKET_CLOSE_CODE_ABNORMAL,
+                                    WEBSOCKET_CONNECTION_ENDED_REASON,
+                                ),
+                            ))))
+                            .await;
+                        let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close()).await;
+                        return;
+                    }
+                    Ok(Ok(())) => {}
                 }
-                let terminal = read_request_events(&mut stream, &events, signal.as_ref()).await;
-                if terminal.is_err() {
-                    let _ = events.send(WorkerEvent::Terminal(terminal)).await;
-                    let _ = sink.close().await;
-                    return;
+                match read_request_events(&mut stream, &events, signal.as_ref(), idle_timeout).await
+                {
+                    Ok(RequestEnd::Completed) => {
+                        let _ = events.send(WorkerEvent::Terminal(Ok(()))).await;
+                    }
+                    Ok(RequestEnd::FailedFrame) => {
+                        let _ = events.send(WorkerEvent::Terminal(Ok(()))).await;
+                        let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close()).await;
+                        return;
+                    }
+                    Err(error) => {
+                        let _ = events.send(WorkerEvent::Terminal(Err(error))).await;
+                        let _ = tokio::time::timeout(WEBSOCKET_CLOSE_TIMEOUT, sink.close()).await;
+                        return;
+                    }
                 }
-                let _ = events.send(WorkerEvent::Terminal(terminal)).await;
             }
         }
     }
@@ -274,21 +443,43 @@ async fn read_request_events(
     stream: &mut SplitStream<WsStream>,
     events: &mpsc::Sender<WorkerEvent>,
     signal: Option<&CancellationToken>,
-) -> Result<(), CodexStreamError> {
-    let mut saw_completion = false;
+    idle_timeout: Duration,
+) -> Result<RequestEnd, CodexStreamError> {
     loop {
         if signal.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Err(CodexStreamError::Aborted);
         }
-        let next = stream.next();
-        let message = match signal {
+        let timed_next = tokio::time::timeout(idle_timeout, stream.next());
+        let timed = match signal {
             Some(signal) => {
                 tokio::select! {
                     () = signal.cancelled() => return Err(CodexStreamError::Aborted),
-                    message = next => message,
+                    () = events.closed() => {
+                        return Err(CodexStreamError::Transport(
+                            WebSocketTransportError::runtime("WebSocket request cancelled"),
+                        ));
+                    }
+                    result = timed_next => result,
                 }
             }
-            None => next.await,
+            None => {
+                tokio::select! {
+                    () = events.closed() => {
+                        return Err(CodexStreamError::Transport(
+                            WebSocketTransportError::runtime("WebSocket request cancelled"),
+                        ));
+                    }
+                    result = timed_next => result,
+                }
+            }
+        };
+        let Ok(message) = timed else {
+            return Err(CodexStreamError::Transport(
+                WebSocketTransportError::runtime(format!(
+                    "WebSocket stream stalled for {}ms without receiving data",
+                    idle_timeout.as_millis()
+                )),
+            ));
         };
         match message {
             // Peer EOF without a close frame: the runtime fires a close event with code 1006
@@ -300,60 +491,22 @@ async fn read_request_events(
                 )));
             }
             Some(Ok(Message::Text(text))) => {
-                let text = text.as_str().to_string();
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(event) => {
-                        let event_type = event.get("type").and_then(Value::as_str);
-                        if matches!(
-                            event_type,
-                            Some("response.completed" | "response.done" | "response.incomplete")
-                        ) {
-                            saw_completion = true;
-                        }
-                        if events.send(WorkerEvent::Event(event)).await.is_err() {
-                            // The request consumer is gone (its receiver was dropped); nobody
-                            // observes this text.
-                            return Err(CodexStreamError::Transport(
-                                WebSocketTransportError::runtime("WebSocket request cancelled"),
-                            ));
-                        }
-                        if saw_completion {
-                            return Ok(());
-                        }
-                    }
-                    // Port of `parseWebSocket`'s JSON failure: a non-transport protocol error,
-                    // thrown without SSE fallback.
-                    Err(error) => {
-                        return Err(CodexStreamError::Protocol(CodexProtocolError {
-                            message: format!("Invalid Codex WebSocket JSON: {error}"),
-                            payload: Some(Value::String(text)),
-                        }));
-                    }
+                match forward_json_frame(text.as_str().to_string(), events).await? {
+                    FrameAction::Continue => {}
+                    FrameAction::Completed => return Ok(RequestEnd::Completed),
+                    FrameAction::Failed => return Ok(RequestEnd::FailedFrame),
                 }
             }
             Some(Ok(Message::Binary(bytes))) => {
                 // Codex events are JSON text; binary frames decode as UTF-8.
-                let text = String::from_utf8_lossy(&bytes).to_string();
-                match serde_json::from_str::<Value>(&text) {
-                    Ok(event) => {
-                        if events.send(WorkerEvent::Event(event)).await.is_err() {
-                            return Err(CodexStreamError::Transport(
-                                WebSocketTransportError::runtime("WebSocket request cancelled"),
-                            ));
-                        }
-                    }
-                    Err(error) => {
-                        return Err(CodexStreamError::Protocol(CodexProtocolError {
-                            message: format!("Invalid Codex WebSocket JSON: {error}"),
-                            payload: Some(Value::String(text)),
-                        }));
-                    }
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                match forward_json_frame(text, events).await? {
+                    FrameAction::Continue => {}
+                    FrameAction::Completed => return Ok(RequestEnd::Completed),
+                    FrameAction::Failed => return Ok(RequestEnd::FailedFrame),
                 }
             }
             Some(Ok(Message::Close(close))) => {
-                if saw_completion {
-                    return Ok(());
-                }
                 // A close frame without a status code surfaces as the runtime's 1005 close event
                 // (probe-verified).
                 let error = match close {
@@ -384,10 +537,11 @@ pub struct AcquiredConnection {
 
 impl AcquiredConnection {
     /// Send the `response.create` request and return the event channel.
-    pub async fn send_request(
+    pub(crate) async fn send_request(
         &self,
         body: &Value,
         signal: Option<CancellationToken>,
+        deadlines: WebSocketDeadlines,
     ) -> Result<mpsc::Receiver<WorkerEvent>, CodexStreamError> {
         if signal
             .as_ref()
@@ -403,6 +557,7 @@ impl AcquiredConnection {
                 body: request.to_string(),
                 events: event_tx,
                 signal,
+                idle_timeout: deadlines.idle,
             })
             .await
             .map_err(|_| {
@@ -424,15 +579,17 @@ impl AcquiredConnection {
 
 /// Reuse the session's idle connection when possible, otherwise open a fresh connection (cached per
 /// session).
-pub async fn acquire_websocket(
+pub(crate) async fn acquire_websocket(
     url: &str,
     headers: &[(String, String)],
     session_id: Option<&str>,
     signal: Option<CancellationToken>,
+    deadlines: WebSocketDeadlines,
 ) -> Result<AcquiredConnection, CodexStreamError> {
     let Some(session_id) = session_id else {
         // No session: uncached one-shot connection, closed after the request.
-        let (worker, connection_id) = spawn_connection_worker(url, headers, signal).await?;
+        let (worker, connection_id) =
+            spawn_connection_worker(url, headers, signal, deadlines.connect).await?;
         return Ok(AcquiredConnection {
             worker,
             session_id: None,
@@ -473,7 +630,8 @@ pub async fn acquire_websocket(
             .get(session_id)
             .is_some_and(|entry| entry.busy)
     });
-    let (worker, connection_id) = spawn_connection_worker(url, headers, signal).await?;
+    let (worker, connection_id) =
+        spawn_connection_worker(url, headers, signal, deadlines.connect).await?;
 
     let cached = if entry_busy {
         false
@@ -521,7 +679,16 @@ pub async fn release_connection(
         return;
     };
     if !keep {
-        close_websocket_sessions(Some(&session_id));
+        if let Ok(mut state) = session_state().lock() {
+            if state
+                .connections
+                .get(&session_id)
+                .is_some_and(|entry| entry.connection_id == connection.connection_id)
+            {
+                state.connections.remove(&session_id);
+            }
+        }
+        connection.close().await;
         return;
     }
     let matched = match session_state().lock() {
@@ -811,11 +978,12 @@ mod ws_wire_tests {
     /// surfaces it after the scripted wire sequence).
     async fn request_terminal_error(action: MockAction) -> CodexStreamError {
         let url = spawn_ws_mock(action).await;
-        let connection = acquire_websocket(&url, &[], None, None)
+        let deadlines = WebSocketDeadlines::default();
+        let connection = acquire_websocket(&url, &[], None, None, deadlines)
             .await
             .expect("handshake succeeds");
         let mut events = connection
-            .send_request(&serde_json::json!({ "model": "gpt" }), None)
+            .send_request(&serde_json::json!({ "model": "gpt" }), None, deadlines)
             .await
             .expect("request sent");
         loop {
@@ -830,7 +998,7 @@ mod ws_wire_tests {
     /// connect-phase error.
     async fn acquire_connect_error(action: MockAction) -> WebSocketTransportError {
         let url = spawn_ws_mock(action).await;
-        match acquire_websocket(&url, &[], None, None).await {
+        match acquire_websocket(&url, &[], None, None, WebSocketDeadlines::default()).await {
             Ok(_) => panic!("expected the connect phase to fail"),
             Err(CodexStreamError::Transport(error)) => error,
             Err(other) => panic!("expected a transport error, got {other}"),
@@ -894,5 +1062,169 @@ mod ws_wire_tests {
                 .starts_with("Invalid Codex WebSocket JSON: "),
             "unexpected text {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn binary_completion_releases_worker_for_reuse_and_api_error_retires_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket)
+                .await
+                .expect("ws upgrade");
+
+            // Request 1 completes via a binary JSON terminal frame.
+            let first = ws.next().await.expect("req 1").expect("frame 1");
+            let first_json: Value =
+                serde_json::from_str(first.to_text().expect("text")).expect("json");
+            assert_eq!(first_json["model"], "turn-1");
+            let done_bytes = serde_json::to_vec(&json!({
+                "type": "response.completed",
+                "response": { "id": "resp_bin", "status": "completed" }
+            }))
+            .unwrap();
+            ws.send(Message::Binary(done_bytes.into()))
+                .await
+                .expect("send binary terminal");
+
+            // Request 2 reuses the same socket, then receives an API error without a server close.
+            let second = ws.next().await.expect("req 2").expect("frame 2");
+            let second_json: Value =
+                serde_json::from_str(second.to_text().expect("text")).expect("json");
+            assert_eq!(second_json["model"], "turn-2");
+            ws.send(Message::Text(
+                json!({
+                    "type": "error",
+                    "code": "server_error",
+                    "message": "boom"
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send error frame");
+
+            // The worker must retire and close the failed socket rather than staying in read loop.
+            while let Some(Ok(frame)) = ws.next().await {
+                if matches!(frame, Message::Close(_)) {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+
+        let url = format!("ws://127.0.0.1:{port}/codex/responses");
+        let session = format!("ws-binary-reuse-{}", std::process::id());
+        let deadlines = WebSocketDeadlines::from_timeout_ms(Some(2_000));
+
+        let conn1 = acquire_websocket(&url, &[], Some(&session), None, deadlines)
+            .await
+            .expect("acquire 1");
+        let first_id = conn1.connection_id;
+        let mut rx1 = conn1
+            .send_request(&json!({ "model": "turn-1" }), None, deadlines)
+            .await
+            .expect("send 1");
+        let mut saw_completed = false;
+        while let Some(ev) = rx1.recv().await {
+            match ev {
+                WorkerEvent::Event(v) => {
+                    if v["type"] == "response.completed" {
+                        saw_completed = true;
+                    }
+                }
+                WorkerEvent::Terminal(res) => {
+                    res.expect("binary completion succeeds");
+                    break;
+                }
+            }
+        }
+        assert!(saw_completed);
+        release_connection(conn1, /*keep*/ true, None).await;
+
+        let conn2 = acquire_websocket(&url, &[], Some(&session), None, deadlines)
+            .await
+            .expect("acquire 2");
+        assert!(conn2.reused, "worker returned to command loop for reuse");
+        assert_eq!(conn2.connection_id, first_id);
+        let mut rx2 = conn2
+            .send_request(&json!({ "model": "turn-2" }), None, deadlines)
+            .await
+            .expect("send 2");
+        let first_ev = rx2.recv().await.expect("error frame");
+        let WorkerEvent::Event(err_val) = first_ev else {
+            panic!("expected error event");
+        };
+        assert_eq!(err_val["type"], "error");
+        drop(rx2);
+        release_connection(conn2, /*keep*/ false, None).await;
+
+        tokio::time::timeout(Duration::from_secs(2), closed_rx)
+            .await
+            .expect("worker closed socket promptly after API error")
+            .expect("server observed close");
+        server.await.expect("server task");
+        close_websocket_sessions(Some(&session));
+    }
+
+    #[tokio::test]
+    async fn connect_and_stream_idle_deadlines_bound_stalled_sockets() {
+        let deadlines = WebSocketDeadlines::from_timeout_ms(Some(40));
+
+        // 1. Stalled WebSocket upgrade handshake hits the connect deadline.
+        let stalled_accept = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let stalled_port = stalled_accept.local_addr().unwrap().port();
+        let hold_accept = tokio::spawn(async move {
+            let (_socket, _) = stalled_accept.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        let stalled_url = format!("ws://127.0.0.1:{stalled_port}/codex/responses");
+        let connect_err = acquire_websocket(&stalled_url, &[], None, None, deadlines)
+            .await
+            .err()
+            .expect("stalled handshake must time out");
+        assert!(
+            matches!(connect_err, CodexStreamError::Transport(_)),
+            "expected transport error for fallback, got {connect_err}"
+        );
+        hold_accept.abort();
+
+        // 2. Upgraded WebSocket that stalls without sending frames hits the idle deadline.
+        let stalled_stream = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let stream_port = stalled_stream.local_addr().unwrap().port();
+        let hold_stream = tokio::spawn(async move {
+            let (socket, _) = stalled_stream.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(socket)
+                .await
+                .expect("upgrade");
+            let _ = ws.next().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        });
+        let stream_url = format!("ws://127.0.0.1:{stream_port}/codex/responses");
+        let conn = acquire_websocket(
+            &stream_url,
+            &[],
+            None,
+            None,
+            WebSocketDeadlines::from_timeout_ms(Some(1_000)),
+        )
+        .await
+        .expect("handshake succeeds");
+        let mut events = conn
+            .send_request(&json!({ "model": "gpt" }), None, deadlines)
+            .await
+            .expect("send succeeds");
+        let terminal = events.recv().await.expect("idle timeout terminal");
+        let WorkerEvent::Terminal(Err(CodexStreamError::Transport(transport_err))) = terminal
+        else {
+            panic!("expected transport timeout error");
+        };
+        assert!(
+            transport_err.message().contains("stalled"),
+            "unexpected message: {transport_err}"
+        );
+        hold_stream.abort();
     }
 }

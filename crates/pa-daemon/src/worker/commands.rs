@@ -40,6 +40,28 @@ impl Worker {
                 None,
             );
         }
+        if matches!(
+            command_type,
+            "prompt"
+                | "prompt_and_wait"
+                | "steer"
+                | "follow_up"
+                | "abort_and_send_queued"
+                | "worker_deliver_message"
+                | "start_side_question"
+                | "compact"
+                | "refine"
+                | "execute_bash"
+                | "execute_bash_and_wait"
+        ) && self.is_eviction_pending()
+        {
+            return response_failure(
+                None,
+                command_type,
+                "Session is passivating; retry command",
+                None,
+            );
+        }
         // Only operations that inspect or change historical branches need hydration.
         // Cancellation is deliberately excluded: it must reach the live turn immediately.
         let history_page = command_type == "get_messages"
@@ -131,6 +153,8 @@ impl Worker {
             "update_snapshot" => self.handle_update_snapshot(),
             "kill" => self.handle_kill(payload).await,
             "shutdown" => self.handle_shutdown(payload).await,
+            "prepare_idle_passivation" => self.handle_prepare_idle_passivation(payload).await,
+            "cancel_idle_passivation" => self.handle_cancel_idle_passivation(),
             "rename" => self.handle_rename("rename", payload),
             "set_session_name" => self.handle_rename("set_session_name", payload),
             "mark_anthropic_warning_shown" => self.handle_mark_anthropic_warning_shown(),
@@ -629,16 +653,27 @@ impl Worker {
             .and_then(Value::as_str)
             .and_then(pa_types::plan::PlanUpdatedBy::parse)
             .unwrap_or(pa_types::plan::PlanUpdatedBy::User);
-        let persisted = {
-            let mut driver = self.plan_driver.lock().await;
-            match driver.apply(payload, updated_by, None) {
-                Ok(persisted) => persisted,
-                Err(error) => {
-                    return response_failure(None, "plan_update", &error.to_string(), None);
-                }
+        let mut driver = self.plan_driver.lock().await;
+        let mut staged = stage_plan_driver(&driver);
+        let persisted = match staged.apply(payload, updated_by, None) {
+            Ok(persisted) => persisted,
+            Err(error) => {
+                return response_failure(None, "plan_update", &error.to_string(), None);
             }
         };
-        super::persist_and_broadcast_plan_changed(&self.core, &self.events, &persisted);
+        if let Err(error) = super::summary::try_persist_and_broadcast_plan_changed(
+            &self.core,
+            &self.events,
+            &persisted,
+        ) {
+            return response_failure(
+                None,
+                "plan_update",
+                &format!("Failed to persist session plan state: {error:#}"),
+                None,
+            );
+        }
+        *driver = staged;
         response_success(
             None,
             "plan_update",
@@ -658,16 +693,27 @@ impl Worker {
             .and_then(Value::as_str)
             .and_then(pa_types::plan::PlanUpdatedBy::parse)
             .unwrap_or(pa_types::plan::PlanUpdatedBy::User);
-        let persisted = {
-            let mut driver = self.plan_driver.lock().await;
-            match driver.clear(updated_by, None) {
-                Ok(persisted) => persisted,
-                Err(error) => {
-                    return response_failure(None, "plan_clear", &error.to_string(), None);
-                }
+        let mut driver = self.plan_driver.lock().await;
+        let mut staged = stage_plan_driver(&driver);
+        let persisted = match staged.clear(updated_by, None) {
+            Ok(persisted) => persisted,
+            Err(error) => {
+                return response_failure(None, "plan_clear", &error.to_string(), None);
             }
         };
-        super::persist_and_broadcast_plan_changed(&self.core, &self.events, &persisted);
+        if let Err(error) = super::summary::try_persist_and_broadcast_plan_changed(
+            &self.core,
+            &self.events,
+            &persisted,
+        ) {
+            return response_failure(
+                None,
+                "plan_clear",
+                &format!("Failed to persist session plan state: {error:#}"),
+                None,
+            );
+        }
+        *driver = staged;
         response_success(
             None,
             "plan_clear",
@@ -1434,10 +1480,30 @@ fn transcript_page(payload: &Value) -> Option<pa_types::daemon::TranscriptPage> 
     serde_json::from_value(payload.get("page")?.clone()).ok()
 }
 
+fn stage_plan_driver(driver: &pa_core::plan::PlanDriver) -> pa_core::plan::PlanDriver {
+    let current = driver.current();
+    let revision = driver.revision();
+    let prior = (revision > 0 || current.is_some()).then(|| {
+        let (updated_at, updated_by) = current.as_ref().map_or(
+            (0, pa_types::plan::PlanUpdatedBy::User),
+            |plan| (plan.updated_at, plan.updated_by),
+        );
+        pa_types::plan::PersistedPlanState {
+            plan: current,
+            revision,
+            updated_at,
+            updated_by,
+        }
+    });
+    pa_core::plan::PlanDriver::from_persisted(prior, driver.is_coordinator())
+}
+
 #[cfg(test)]
 mod bounce_text_tests {
     use super::cleared_agent_message_bounce_text;
+    use crate::worker::{Worker, WorkerConfig};
     use pa_core::session_engine::agent_messaging::DEFAULT_AGENT_MESSAGE_MAX_CHARS;
+    use serde_json::json;
 
     #[test]
     fn bounce_text_limits_receiver_and_body_without_losing_the_notice() {
@@ -1460,5 +1526,70 @@ mod bounce_text_tests {
             assert!(text.starts_with("Your agent message was cleared from "));
             assert!(text.contains("'s queue before delivery: "));
         }
+    }
+
+    #[tokio::test]
+    async fn plan_rpcs_fail_without_committing_or_broadcasting_when_store_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = WorkerConfig {
+            token: "plan-test-token".to_string(),
+            worker_instance_id: "inst-plan".to_string(),
+            active_session_id: "active-plan".to_string(),
+            supervisor_socket_path: dir.path().join("sup.sock"),
+            socket_path: dir.path().join("worker.sock"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            agent_dir: dir.path().join("agent"),
+            telemetry_disabled: Some(true),
+            script: None,
+        };
+        let worker = std::sync::Arc::new(Worker::new(config, None));
+        let created = worker
+            .dispatch("create", &json!({ "cwd": dir.path().to_string_lossy() }))
+            .await;
+        assert!(created.success, "create failed: {created:?}");
+
+        let ok_write = worker
+            .dispatch(
+                "plan_update",
+                &json!({ "items": [{ "content": "First step", "status": "in_progress" }] }),
+            )
+            .await;
+        assert!(ok_write.success, "initial plan_update failed: {ok_write:?}");
+        let initial_rev = worker.plan_driver.lock().await.revision();
+        assert_eq!(initial_rev, 1);
+
+        // Force session-log append failure by replacing the session JSONL path with a directory.
+        let session_path = worker
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .unwrap()
+            .path
+            .clone();
+        std::fs::remove_file(&session_path).unwrap();
+        std::fs::create_dir(&session_path).unwrap();
+
+        let mut event_rx = worker.events.subscribe();
+        let failed_update = worker
+            .dispatch(
+                "plan_update",
+                &json!({ "items": [{ "content": "Unpersisted step", "status": "pending" }] }),
+            )
+            .await;
+        assert!(!failed_update.success, "unpersisted plan_update must fail");
+        assert_eq!(worker.plan_driver.lock().await.revision(), initial_rev);
+        assert_eq!(
+            worker.plan_driver.lock().await.current().unwrap().items[0].content,
+            "First step"
+        );
+        assert!(event_rx.try_recv().is_err(), "must not broadcast plan_changed");
+
+        let failed_clear = worker.dispatch("plan_clear", &json!({})).await;
+        assert!(!failed_clear.success, "unpersisted plan_clear must fail");
+        assert_eq!(worker.plan_driver.lock().await.revision(), initial_rev);
+        assert!(worker.plan_driver.lock().await.current().is_some());
+        assert!(event_rx.try_recv().is_err(), "must not broadcast plan_changed");
     }
 }

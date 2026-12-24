@@ -2,8 +2,12 @@
 //! operations, JSONL persistence via `session_plan_state` custom entries, and
 //! kernel host-request handling (`plan_write`, `plan_get`, `plan_clear`).
 
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Result};
 use pa_types::plan::{
@@ -12,6 +16,7 @@ use pa_types::plan::{
     PLAN_MAX_STEPS, PLAN_SCHEMA_VERSION, PLAN_STATE_CUSTOM_TYPE,
 };
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::session::manager::SessionManager;
 
@@ -75,45 +80,121 @@ struct CustomRowMeta {
     custom_type: Option<String>,
 }
 
-fn read_latest_active_branch_custom<T>(
-    path: &Path,
+const PLAN_TAIL_CHUNK_BYTES: usize = 65_536;
+const PLAN_CACHE_CAPACITY: usize = 32;
+
+struct CachedPlanEntry {
+    path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    tail_sha256: [u8; 32],
+    plan: Option<SessionPlan>,
+}
+
+static PERSISTED_PLAN_CACHE: LazyLock<Mutex<VecDeque<CachedPlanEntry>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(PLAN_CACHE_CAPACITY)));
+
+fn read_latest_active_branch_custom_from_open_file<T>(
+    file: &mut std::fs::File,
+    tail_offset: u64,
+    initial_tail_chunk: Vec<u8>,
+    chunk_bytes: usize,
     custom_type: &str,
     parse: impl Fn(&Value) -> Option<T>,
 ) -> Option<T> {
-    let raw = std::fs::read_to_string(path).ok()?;
     let mut expected: Option<String> = None;
     let mut found_leaf = false;
-    for line in raw.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(meta) = serde_json::from_str::<CustomRowMeta>(trimmed) else {
-            continue;
+    let mut inspect_line = |raw_line: &[u8]| -> ControlFlow<Option<T>> {
+        let Some(first) = raw_line.iter().position(|b| !b.is_ascii_whitespace()) else {
+            return ControlFlow::Continue(());
+        };
+        let last = raw_line
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .unwrap_or(first);
+        let trimmed = &raw_line[first..=last];
+        let Ok(meta) = serde_json::from_slice::<CustomRowMeta>(trimmed) else {
+            return ControlFlow::Continue(());
         };
         if meta.kind == "session" {
-            break;
+            return ControlFlow::Break(None);
         }
         let Some(id) = meta.id else {
-            continue;
+            return ControlFlow::Continue(());
         };
         if !found_leaf {
             found_leaf = true;
             expected = Some(id.clone());
         }
         if expected.as_deref() != Some(id.as_str()) {
-            continue;
+            return ControlFlow::Continue(());
         }
         expected = meta.parent_id;
         if meta.kind == "custom" && meta.custom_type.as_deref() == Some(custom_type) {
-            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            if let Ok(value) = serde_json::from_slice::<Value>(trimmed) {
                 if let Some(parsed) = value.get("data").and_then(&parse) {
-                    return Some(parsed);
+                    return ControlFlow::Break(Some(parsed));
                 }
             }
         }
         if expected.is_none() {
-            break;
+            return ControlFlow::Break(None);
+        }
+        ControlFlow::Continue(())
+    };
+
+    let mut offset = tail_offset;
+    let mut next_chunk = Some(initial_tail_chunk);
+    let mut trailing_segments: Vec<Vec<u8>> = Vec::new();
+
+    loop {
+        let chunk = if let Some(initial) = next_chunk.take() {
+            initial
+        } else {
+            if offset == 0 {
+                break;
+            }
+            let start = offset.saturating_sub(chunk_bytes as u64);
+            let len = (offset - start) as usize;
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let mut buf = vec![0u8; len];
+            file.read_exact(&mut buf).ok()?;
+            offset = start;
+            buf
+        };
+
+        let mut cursor = chunk.len();
+        while let Some(nl_pos) = chunk[..cursor].iter().rposition(|&b| b == b'\n') {
+            let head = &chunk[nl_pos + 1..cursor];
+            let flow = if trailing_segments.is_empty() {
+                inspect_line(head)
+            } else {
+                let total_len = head.len() + trailing_segments.iter().map(Vec::len).sum::<usize>();
+                let mut assembled = Vec::with_capacity(total_len);
+                assembled.extend_from_slice(head);
+                for seg in trailing_segments.drain(..).rev() {
+                    assembled.extend_from_slice(&seg);
+                }
+                inspect_line(&assembled)
+            };
+            if let ControlFlow::Break(done) = flow {
+                return done;
+            }
+            cursor = nl_pos;
+        }
+        if cursor > 0 {
+            trailing_segments.push(chunk[..cursor].to_vec());
+        }
+    }
+
+    if !trailing_segments.is_empty() {
+        let total_len = trailing_segments.iter().map(Vec::len).sum::<usize>();
+        let mut assembled = Vec::with_capacity(total_len);
+        for seg in trailing_segments.drain(..).rev() {
+            assembled.extend_from_slice(&seg);
+        }
+        if let ControlFlow::Break(done) = inspect_line(&assembled) {
+            return done;
         }
     }
     None
@@ -123,8 +204,64 @@ fn read_latest_active_branch_custom<T>(
 /// session JSONL file, respecting `plan: null` clear tombstones.
 #[must_use]
 pub fn read_persisted_plan_from_file(path: &Path) -> Option<SessionPlan> {
-    read_latest_active_branch_custom(path, PLAN_STATE_CUSTOM_TYPE, parse_persisted_plan_state)
-        .and_then(|state| state.plan)
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let file_len = meta.len();
+    if file_len == 0 {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    let tail_offset = file_len.saturating_sub(PLAN_TAIL_CHUNK_BYTES as u64);
+    let tail_len = (file_len - tail_offset) as usize;
+    file.seek(SeekFrom::Start(tail_offset)).ok()?;
+    let mut tail_chunk = vec![0u8; tail_len];
+    file.read_exact(&mut tail_chunk).ok()?;
+    let tail_sha256: [u8; 32] = Sha256::digest(&tail_chunk).into();
+
+    {
+        let mut cache = PERSISTED_PLAN_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(idx) = cache.iter().position(|entry| {
+            entry.file_len == file_len
+                && entry.modified == modified
+                && entry.tail_sha256 == tail_sha256
+                && entry.path == path
+        }) {
+            let hit = cache.remove(idx).expect("cached index");
+            let plan = hit.plan.clone();
+            cache.push_back(hit);
+            return plan;
+        }
+    }
+
+    let plan = read_latest_active_branch_custom_from_open_file(
+        &mut file,
+        tail_offset,
+        tail_chunk,
+        PLAN_TAIL_CHUNK_BYTES,
+        PLAN_STATE_CUSTOM_TYPE,
+        parse_persisted_plan_state,
+    )
+    .and_then(|state| state.plan);
+
+    {
+        let mut cache = PERSISTED_PLAN_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.retain(|entry| entry.path != path);
+        if cache.len() >= PLAN_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back(CachedPlanEntry {
+            path: path.to_path_buf(),
+            file_len,
+            modified,
+            tail_sha256,
+            plan: plan.clone(),
+        });
+    }
+    plan
 }
 
 /// Custom message type for the hidden (`display: false`) per-turn `<live-plan>`
@@ -1173,6 +1310,107 @@ mod tests {
     }
 
     #[test]
+    fn reverse_chunk_reader_handles_multibyte_utf8_oversized_rows_and_branching() {
+        use std::io::Write as _;
+
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("branched-large.jsonl");
+        let oversized_blob = "é🚀日本語".repeat(12_000);
+        let lines = [
+            json!({ "type": "session", "id": "s0" }).to_string(),
+            json!({
+                "type": "custom",
+                "id": "e1",
+                "parentId": null,
+                "customType": PLAN_STATE_CUSTOM_TYPE,
+                "data": {
+                    "plan": {
+                        "schema": 2,
+                        "revision": 1,
+                        "updatedAt": 10,
+                        "updatedBy": "agent",
+                        "counts": { "total": 1, "pending": 0, "in_progress": 1, "completed": 0, "skipped": 0 },
+                        "items": [{
+                            "id": "step_1",
+                            "content": "Active root step 🚀",
+                            "status": "in_progress",
+                            "updatedAt": 10
+                        }]
+                    },
+                    "revision": 1,
+                    "updatedAt": 10,
+                    "updatedBy": "agent"
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "custom",
+                "id": "abandoned",
+                "parentId": "e1",
+                "customType": PLAN_STATE_CUSTOM_TYPE,
+                "data": {
+                    "plan": null,
+                    "revision": 2,
+                    "updatedAt": 20,
+                    "updatedBy": "agent"
+                }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "id": "e2",
+                "parentId": "e1",
+                "message": { "role": "user", "content": oversized_blob }
+            })
+            .to_string(),
+            json!({
+                "type": "message",
+                "id": "e3",
+                "parentId": "e2",
+                "message": { "role": "assistant", "content": [] }
+            })
+            .to_string(),
+        ];
+        std::fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let mut open = std::fs::File::open(&file).unwrap();
+        let total = open.metadata().unwrap().len();
+        let tail_off = total.saturating_sub(17);
+        open.seek(SeekFrom::Start(tail_off)).unwrap();
+        let mut tail = vec![0u8; (total - tail_off) as usize];
+        open.read_exact(&mut tail).unwrap();
+        let small_chunk_state = read_latest_active_branch_custom_from_open_file(
+            &mut open,
+            tail_off,
+            tail,
+            17,
+            PLAN_STATE_CUSTOM_TYPE,
+            parse_persisted_plan_state,
+        )
+        .and_then(|s| s.plan)
+        .expect("plan found across tiny chunks");
+        assert_eq!(small_chunk_state.items[0].content, "Active root step 🚀");
+
+        let cached = read_persisted_plan_from_file(&file).expect("cached active plan");
+        assert_eq!(cached.items[0].content, "Active root step 🚀");
+        assert_eq!(read_persisted_plan_from_file(&file), Some(cached));
+
+        let tombstone = json!({
+            "type": "custom",
+            "id": "e4",
+            "parentId": "e3",
+            "customType": PLAN_STATE_CUSTOM_TYPE,
+            "data": { "plan": null, "revision": 3, "updatedAt": 30, "updatedBy": "agent" }
+        });
+        let mut append = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(append, "{tombstone}").unwrap();
+        assert!(read_persisted_plan_from_file(&file).is_none());
+    }
+
+    #[test]
     fn done_start_next_is_idempotent_when_following_step_is_already_active() {
         let mut driver = PlanDriver::new(true);
         driver
@@ -1384,7 +1622,8 @@ mod tests {
         assert!(one_active_ctx.contains("1. [in_progress] Fix typo in config parser"));
         assert!(one_active_ctx.contains("Mark each step done immediately when that task finishes"));
         assert!(one_active_ctx.contains("notifications fire per step and on completion"));
-        assert!(one_active_ctx.contains("add steps via `append(...)`/`insert(...)` whenever steers arrive"));
+        assert!(one_active_ctx
+            .contains("add steps via `append(...)`/`insert(...)` whenever steers arrive"));
 
         let one_done = driver
             .apply(

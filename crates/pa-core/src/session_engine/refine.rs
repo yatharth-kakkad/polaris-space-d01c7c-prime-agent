@@ -496,13 +496,20 @@ async fn refinement_basis(
         local_store_dir(local_harness_dir.as_deref())?;
     }
     // Planning state: global, or merged global+local for local refinements.
-    let global_state = load_harness_state(&stores.global_dir, HarnessScope::Global);
+    // Target stores use strict reads so a corrupt/partial existing file fails
+    // closed instead of planning or committing over an empty substitute.
+    let global_state = if requested_scope == HarnessScope::Global {
+        crate::refinement::load_harness_state_strict(&stores.global_dir, HarnessScope::Global)?
+    } else {
+        load_harness_state(&stores.global_dir, HarnessScope::Global)
+    };
     let planning_state = if requested_scope == HarnessScope::Global {
         global_state
     } else {
         let local_state = local_harness_dir
             .as_deref()
-            .map(|dir| load_harness_state(dir, HarnessScope::Local));
+            .map(|dir| crate::refinement::load_harness_state_strict(dir, HarnessScope::Local))
+            .transpose()?;
         merge_harness_states(&global_state, local_state.as_ref())
     };
     let global = load_global_refinement_history(&stores.global_dir);
@@ -519,7 +526,8 @@ async fn refinement_basis(
         HarnessScope::Global => stores.global_dir.clone(),
         HarnessScope::Local => local_store_dir(local_harness_dir.as_deref())?,
     };
-    let baseline_state = load_harness_state(&baseline_dir, baseline_scope);
+    let baseline_state =
+        crate::refinement::load_harness_state_strict(&baseline_dir, baseline_scope)?;
     Ok((
         RefinementBasis {
             core_options,
@@ -732,7 +740,7 @@ pub(crate) async fn commit_refinement(
             super::refinement_gate::enabled(settings.as_ref()),
             "Harness refinements were disabled during planning; the result was discarded"
         );
-        let mut state = load_harness_state(&target_dir, target_scope);
+        let mut state = crate::refinement::load_harness_state_strict(&target_dir, target_scope)?;
         let result = apply_refinement_plan(
             &mut state,
             plan,
@@ -2241,5 +2249,42 @@ Reviewer instructions: record it"
             !state.entries[&crate::refinement::RefinementKind::Memory].contains_key("m1"),
             "the inverse Delete landed in the session's own store"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_refinement_refuses_to_overwrite_corrupt_target_store() {
+        let dir = TempDir::new().unwrap();
+        let manager = persisted_session(&dir);
+        let local_dir = local_store_for(&manager);
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let state_path = crate::refinement::get_harness_state_path(&local_dir);
+        let corrupt = "{corrupt-local-harness-state";
+        std::fs::write(&state_path, corrupt).unwrap();
+
+        let session = tokio::sync::Mutex::new(manager);
+        let agent = Arc::new(Agent::new(AgentOptions::default()));
+        let global_dir = dir.path().join("harness");
+        let reply = r#"{"summary":"note it","rationale":"repeated","expectedOutcome":"recall","edits":[{"action":"create","kind":"memory","id":"m1","title":"Tactic","content":"Use tactic A"}]}"#;
+        let err = execute_refinement(
+            &session,
+            &agent,
+            RefinementTranscript {
+                messages: &[user_message("do a thing twice")],
+                refinement_history: &[],
+            },
+            &RefinementStores {
+                global_dir,
+                local_dir: Some(local_dir),
+            },
+            &test_model(),
+            &RefineOptions::default(),
+            RefinementSource::User,
+            seam(reply),
+            None,
+        )
+        .await
+        .expect_err("corrupt target store must fail closed without clobbering");
+        assert!(err.to_string().contains("parse harness state JSON"));
+        assert_eq!(std::fs::read_to_string(&state_path).unwrap(), corrupt);
     }
 }

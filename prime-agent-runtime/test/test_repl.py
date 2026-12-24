@@ -763,6 +763,27 @@ class ReplTest(unittest.TestCase):
         self.assertNotIn("ast.py", text)
         self.assertEqual(one(events, "done")["status"], "error")
 
+    def test_system_exit_reports_cell_error_and_preserves_kernel(self):
+        events = self.repl.execute("exit1", "import sys\nsurvivor = 41\nsys.exit(2)")
+        error = one(events, "error")
+        self.assertEqual(error["ename"], "SystemExit")
+        self.assertEqual(error["evalue"], "2")
+        self.assertIn("<cell-", "".join(error["traceback"]))
+        self.assertEqual(one(events, "done")["status"], "error")
+
+        subtask_events = self.repl.execute(
+            "exit2",
+            "import asyncio\nasync def _die():\n    sys.exit('subtask-exit')\nawait asyncio.create_task(_die())",
+        )
+        sub_err = one(subtask_events, "error")
+        self.assertEqual(sub_err["ename"], "SystemExit")
+        self.assertEqual(sub_err["evalue"], "subtask-exit")
+        self.assertEqual(one(subtask_events, "done")["status"], "error")
+
+        follow = self.repl.execute("exit3", "survivor + 1")
+        self.assertEqual(one(follow, "result")["text"], "42")
+        self.assertEqual(one(follow, "done")["status"], "ok")
+
     def test_snapshot_restore_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "kernel-state.dill")
@@ -3418,8 +3439,7 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         self._assert_pair(old_payload, old_manifest)
         self._assert_only_pair_files()
 
-    def test_manifest_replace_failure_leaves_new_payload_old_manifest(self):
-        # The documented unavoidable failure state between the two renames.
+    def test_manifest_replace_failure_restores_prior_pair(self):
         old_payload, old_manifest = self._old_pair()
         ns = {"keep": 2, "big": b"x" * 100_000}
         real_replace = os.replace
@@ -3432,12 +3452,79 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
         with mock.patch("os.replace", failing_manifest_replace):
             result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
         self.assertTrue(result["error"].startswith("manifest write failed"))
-        with open(self.path, "rb") as fh:
-            self.assertNotEqual(fh.read(), old_payload)  # new payload committed
-        with open(self.manifest_path, "rb") as fh:
-            self.assertEqual(fh.read(), old_manifest)  # old manifest intact
+        self._assert_pair(old_payload, old_manifest)
         self._assert_only_pair_files()
         self.assertIn("big", ns)  # not pruned
+
+        # Fresh directory with no prior pair: uncommitted payload is also removed.
+        with tempfile.TemporaryDirectory() as fresh_dir:
+            fresh_path = os.path.join(fresh_dir, "kernel-state.dill")
+            fresh_manifest = os.path.join(fresh_dir, "kernel-state.json")
+
+            def fail_fresh_manifest(src, dst):
+                if dst == fresh_manifest:
+                    raise OSError("rename failed")
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", fail_fresh_manifest):
+                fresh_res = self._snap({"keep": 3}, path=fresh_path, manifest_path=fresh_manifest)
+            self.assertTrue(fresh_res["error"].startswith("manifest write failed"))
+            self.assertEqual(os.listdir(fresh_dir), [])
+
+    def test_prune_skips_variable_rebound_before_deletion(self):
+        ns = {"rebound": b"x" * 100_000, "stale": b"y" * 100_000}
+        real_replace = os.replace
+
+        def rebind_on_manifest_replace(src, dst):
+            real_replace(src, dst)
+            if dst == self.manifest_path and ns.get("rebound") != "small-replacement":
+                ns["rebound"] = "small-replacement"
+
+        with mock.patch("os.replace", rebind_on_manifest_replace):
+            result = self._snap(ns, max_variable_bytes=1024, prune_oversized=True)
+        self.assertNotIn("error", result)
+        self.assertEqual(result["pruned"], ["stale"])
+        self.assertEqual(ns, {"rebound": "small-replacement"})
+        with open(self.manifest_path) as fh:
+            self.assertEqual(json.load(fh)["pruned"], ["stale"])
+        self._assert_only_pair_files()
+
+    def test_cell_source_linecache_is_bounded_and_capture_buffers_clear(self):
+        import linecache
+
+        from rlm import repl as repl_mod
+
+        exec_ctx = repl_mod._CellExecution(capture_output=True)
+        exec_ctx.record_output("stdout", "hello")
+        exec_ctx.record_output("stderr", "warn")
+        self.assertEqual(exec_ctx.snapshot_captured_output(), (5, "hello", 4, "warn"))
+        exec_ctx.clear_captured_output()
+        self.assertEqual(exec_ctx.stdout_chunks, [])
+        self.assertEqual(exec_ctx.stderr_chunks, [])
+        exec_ctx.record_output("stdout", "late-detached-output")
+        self.assertEqual(exec_ctx.stdout_chunks, [])
+
+        with (
+            mock.patch.object(repl_mod, "_CELL_SOURCE_MAX_ENTRIES", 4),
+            mock.patch.object(repl_mod, "_CELL_SOURCE_MAX_BYTES", 200),
+        ):
+            with repl_mod._interrupt_lock:
+                repl_mod._cell_files["<cell-active-test>"] = "active-id"
+            try:
+                repl_mod._record_cell_source("<cell-active-test>", "x = " + "'a'" * 30)
+                for idx in range(8):
+                    repl_mod._record_cell_source(f"<cell-fin-{idx}>", f"v = {idx} # " + "z" * 40)
+                self.assertIn("<cell-active-test>", linecache.cache)
+                self.assertLessEqual(len(repl_mod._cell_source_sizes), 4)
+                self.assertLessEqual(repl_mod._cell_source_bytes, 200)
+                self.assertNotIn("<cell-fin-0>", linecache.cache)
+            finally:
+                with repl_mod._interrupt_lock:
+                    repl_mod._cell_files.pop("<cell-active-test>", None)
+                    for key in list(repl_mod._cell_source_sizes):
+                        if key.startswith("<cell-active-test") or key.startswith("<cell-fin-"):
+                            repl_mod._cell_source_bytes -= repl_mod._cell_source_sizes.pop(key)
+                            linecache.cache.pop(key, None)
 
     def test_sigint_during_final_temp_cleanup_is_parked_and_consumed(self):
         # The handler must stay parked through discard_temps and restore last.
