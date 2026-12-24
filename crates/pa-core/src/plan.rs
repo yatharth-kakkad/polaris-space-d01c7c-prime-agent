@@ -341,7 +341,7 @@ pub fn format_live_plan_context(plan: &SessionPlan, from_earlier_turn: bool) -> 
         lines.push(format!("Warning: {warning}"));
     }
     lines.push(
-        "Mark each step done immediately when that task finishes — never batch completions at the end, since notifications fire per step and on completion (`await rlm.plan.advance()` / `done(..., start_next=True)`); add steps via `append(...)`/`insert(...)` whenever steers arrive (or `edit(...)`/`skip(...)`/`write([...])`), preserve completed steps on steers, and reconcile every step before your final answer.".to_string(),
+        "Mark each step done immediately when that task finishes — never batch completions at the end, since notifications fire per step and on completion (`await rlm.plan.done(n)` for parallel steps; `advance()` or `done(n, start_next=True)` for sequential work). For immediate steer work, use `await rlm.plan.insert_next(..., start=True)` (or `insert(pos, ..., start=True)`) before remaining pending steps; use `append(...)` for later work. Mark each step `in_progress` as soon as work starts (`await rlm.plan.start(n)` for queued steps). Preserve completed steps on steers, revise with `edit(...)`/`skip(...)`/`write([...])`, and reconcile every step before your final answer.".to_string(),
     );
     lines.push("</live-plan>".to_string());
     lines.join("\n")
@@ -502,7 +502,7 @@ fn validate_plan_items(items: &Value) -> Result<Vec<DraftItem>> {
     Ok(plan)
 }
 
-fn normalize_steps(items: &Value, start_index: usize) -> Result<Vec<DraftItem>> {
+fn normalize_steps(items: &Value, start_index: usize, start: bool) -> Result<Vec<DraftItem>> {
     let Some(array) = items.as_array() else {
         bail!("Name at least one step.");
     };
@@ -512,7 +512,13 @@ fn normalize_steps(items: &Value, start_index: usize) -> Result<Vec<DraftItem>> 
     array
         .iter()
         .enumerate()
-        .map(|(offset, item)| normalize_step(item, &format!("Step {}", start_index + offset + 1)))
+        .map(|(offset, item)| {
+            let mut step = normalize_step(item, &format!("Step {}", start_index + offset + 1))?;
+            if start && !step.status.is_terminal() {
+                step.status = PlanStepStatus::InProgress;
+            }
+            Ok(step)
+        })
         .collect()
 }
 
@@ -715,7 +721,7 @@ impl PlanDriver {
     ///
     /// Supports both full replacement (`op: "write"` or bare `items: [...]`) and
     /// atomic incremental operations (`done`, `start`, `move_to`, `advance`,
-    /// `skip`, `append`, `insert`, `edit`, `remove`, `set`, `clear`).
+    /// `skip`, `append`, `insert`, `insert_next`, `edit`, `remove`, `set`, `clear`).
     ///
     /// # Errors
     ///
@@ -735,6 +741,7 @@ impl PlanDriver {
         if op == "clear" {
             return self.clear(updated_by, session);
         }
+        let mut insertion = None;
         let next_drafts = match op {
             "write" => {
                 let items = obj
@@ -760,12 +767,13 @@ impl PlanDriver {
                     .ok_or_else(|| anyhow!("A plan has 1-{PLAN_MAX_STEPS} steps."))?;
                 validate_plan_items(items)?
             }
-            "advance" | "done" | "start" | "move_to" | "skip" | "append" | "insert" | "edit"
-            | "remove" => {
+            "advance" | "done" | "start" | "move_to" | "skip" | "append" | "insert"
+            | "insert_next" | "edit" | "remove" => {
                 let existing = self.plan.as_ref().ok_or_else(|| {
-                    if matches!(op, "append" | "insert") {
+                    if matches!(op, "append" | "insert" | "insert_next") {
+                        let action = if op == "append" { "append to" } else { "insert into" };
                         anyhow!(
-                            "No active plan to {op} to (the previous plan may have finished and been cleared); call rlm.plan.write([...]) to start a new plan."
+                            "No active plan to {action} (the previous plan may have finished and been cleared); call rlm.plan.write([...]) to start a new plan."
                         )
                     } else {
                         anyhow!("There is no plan yet; write or set one first.")
@@ -879,48 +887,59 @@ impl PlanDriver {
                             }
                         }
                     }
-                    "append" => {
+                    "append" | "insert" | "insert_next" => {
                         if !drafts.is_empty() && drafts.iter().all(|item| item.status.is_terminal())
                         {
+                            let action = if op == "append" {
+                                "appending to"
+                            } else {
+                                "inserting into"
+                            };
                             bail!(
-                                "The previous plan is already finished; call rlm.plan.write([...]) to start a fresh plan instead of appending to a completed one."
+                                "The previous plan is already finished; call rlm.plan.write([...]) to start a fresh plan instead of {action} a completed one."
                             );
                         }
+                        let index = if op == "insert" {
+                            let numbers = obj
+                                .and_then(|map| map.get("steps"))
+                                .and_then(Value::as_array)
+                                .ok_or_else(|| anyhow!("Name one insertion position."))?;
+                            if numbers.len() != 1 {
+                                bail!("Name one insertion position.");
+                            }
+                            let pos = numbers[0]
+                                .as_u64()
+                                .and_then(|v| usize::try_from(v).ok())
+                                .unwrap_or(0);
+                            if pos < 1 || pos > drafts.len() + 1 {
+                                bail!(
+                                    "Insert at a position 1-{}; step {pos} does not exist.",
+                                    drafts.len() + 1
+                                );
+                            }
+                            pos - 1
+                        } else if op == "insert_next" {
+                            drafts
+                                .iter()
+                                .position(|step| step.status == PlanStepStatus::Pending)
+                                .unwrap_or(drafts.len())
+                        } else {
+                            drafts.len()
+                        };
+                        let start = match payload.get("start") {
+                            None => false,
+                            Some(Value::Bool(start)) => *start,
+                            Some(_) => bail!("start must be a boolean"),
+                        };
                         let added = normalize_steps(
-                            obj.and_then(|map| map.get("items")).unwrap_or(&Value::Null),
-                            drafts.len(),
+                            payload.get("items").unwrap_or(&Value::Null),
+                            index,
+                            start,
                         )?;
+                        // Assign existing steps' IDs first so a matching title or explicit ID in
+                        // a middle insertion cannot take a later step's identity.
+                        insertion = Some((index, added.len()));
                         drafts.extend(added);
-                    }
-                    "insert" => {
-                        if !drafts.is_empty() && drafts.iter().all(|item| item.status.is_terminal())
-                        {
-                            bail!(
-                                "The previous plan is already finished; call rlm.plan.write([...]) to start a fresh plan instead of inserting into a completed one."
-                            );
-                        }
-                        let numbers = obj
-                            .and_then(|map| map.get("steps"))
-                            .and_then(Value::as_array)
-                            .ok_or_else(|| anyhow!("Name one insertion position."))?;
-                        if numbers.len() != 1 {
-                            bail!("Name one insertion position.");
-                        }
-                        let pos = numbers[0]
-                            .as_u64()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(0);
-                        if pos < 1 || pos > drafts.len() + 1 {
-                            bail!(
-                                "Insert at a position 1-{}; step {pos} does not exist.",
-                                drafts.len() + 1
-                            );
-                        }
-                        let added = normalize_steps(
-                            obj.and_then(|map| map.get("items")).unwrap_or(&Value::Null),
-                            pos - 1,
-                        )?;
-                        drafts.splice((pos - 1)..(pos - 1), added);
                     }
                     "edit" => {
                         let targets =
@@ -1009,7 +1028,10 @@ impl PlanDriver {
             .plan
             .as_ref()
             .map_or(&[][..], |plan| plan.items.as_slice());
-        let items = assign_ids(next_drafts, previous_items, now);
+        let mut items = assign_ids(next_drafts, previous_items, now);
+        if let Some((index, count)) = insertion {
+            items[index..].rotate_right(count);
+        }
         let counts = PlanCounts::from_items(&items);
         let warnings = plan_warnings(&items, self.plan.as_ref().map(|p| p.items.as_slice()));
         self.last_revision += 1;
@@ -1508,8 +1530,125 @@ mod tests {
         assert!(done_ctx.contains("All 3 previous steps are finished."));
     }
 
+    fn apply_plan(driver: &mut PlanDriver, payload: &Value) -> SessionPlan {
+        driver
+            .apply(payload, PlanUpdatedBy::Agent, /*session*/ None)
+            .unwrap()
+            .plan
+            .unwrap()
+    }
+
     #[test]
-    fn append_and_insert_reject_completed_or_cleared_plans() {
+    fn additions_can_start_all_new_non_terminal_steps_in_one_revision() {
+        use PlanStepStatus::{Completed, InProgress, Skipped};
+
+        for (op, index) in [("append", 2), ("insert", 1), ("insert_next", 0)] {
+            let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+            let before = apply_plan(&mut driver, &json!({ "items": [{"content": "A"}, "B"] }));
+            let mut payload = json!({
+                "op": op, "start": true,
+                "items": [
+                    "Fix",
+                    {"content": "Check", "status": "pending"},
+                    {"content": "Found", "status": "completed"},
+                    {"content": "Obsolete", "status": "skipped"}
+                ]
+            });
+            if op == "insert" {
+                payload["steps"] = json!([2]);
+            }
+            let mut after = apply_plan(&mut driver, &payload);
+            assert_eq!(after.revision, before.revision + 1);
+            let added: Vec<_> = after
+                .items
+                .drain(index..index + 4)
+                .map(|item| item.status)
+                .collect();
+            assert_eq!(added, [InProgress, InProgress, Completed, Skipped], "{op}");
+            assert_eq!(after.items, before.items, "{op}");
+        }
+    }
+
+    #[test]
+    fn additions_reject_non_boolean_start_without_changing_the_plan_or_revision() {
+        let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+        let before = apply_plan(&mut driver, &json!({ "items": ["Inspect", "Verify"] }));
+        for request in [
+            json!({ "op": "append", "items": ["Patch"], "start": 1 }),
+            json!({ "op": "insert", "steps": [2], "items": ["Patch"], "start": "true" }),
+            json!({ "op": "insert_next", "items": ["Patch"], "start": null }),
+        ] {
+            let error = driver
+                .apply(&request, PlanUpdatedBy::Agent, /*session*/ None)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "start must be a boolean");
+            assert_eq!(driver.current().as_ref(), Some(&before));
+            assert_eq!(driver.revision(), before.revision);
+        }
+    }
+
+    #[test]
+    fn insert_next_before_pending_preserves_existing_ids_even_when_steps_repeat() {
+        let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+        let before = apply_plan(
+            &mut driver,
+            &json!({"items": [
+                {"content": "Inspect", "status": "completed"},
+                {"content": "Optional", "status": "skipped"},
+                {"content": "Patch", "status": "in_progress"},
+                {"content": "Verify", "status": "pending"},
+                {"content": "Ship", "id": "release"}
+            ]}),
+        );
+        let after = apply_plan(
+            &mut driver,
+            &json!({
+                "op": "insert_next", "start": true,
+                "items": ["Verify", {"content": "Review", "id": "release"}]
+            }),
+        );
+        assert_eq!(after.items[..3], before.items[..3]);
+        assert_eq!(after.items[5..], before.items[3..]);
+        let ids: HashSet<_> = after.items.iter().map(|item| &item.id).collect();
+        assert_eq!(ids.len(), after.items.len());
+        let added: Vec<_> = after.items[3..5]
+            .iter()
+            .map(|item| (item.content.as_str(), item.status))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                ("Verify", PlanStepStatus::InProgress),
+                ("Review", PlanStepStatus::InProgress)
+            ]
+        );
+        assert!(after.warnings.is_empty());
+    }
+
+    #[test]
+    fn insert_next_appends_when_all_steps_are_running_and_honors_explicit_status() {
+        let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+        let before = apply_plan(
+            &mut driver,
+            &json!({"items": [
+                {"content": "Patch", "status": "in_progress"},
+                {"content": "Review", "status": "in_progress"}
+            ]}),
+        );
+        let after = apply_plan(
+            &mut driver,
+            &json!({
+                "op": "insert_next",
+                "items": [{"content": "Docs", "status": "in_progress"}, "Ship"]
+            }),
+        );
+        assert_eq!(after.items[..2], before.items);
+        assert_eq!(after.items[2].status, PlanStepStatus::InProgress);
+        assert_eq!(after.items[3].status, PlanStepStatus::Pending);
+    }
+
+    #[test]
+    fn additions_reject_completed_or_cleared_plans() {
         let mut driver = PlanDriver::new(true);
 
         // Cleared / absent plan gives a clear hint to start a new plan.
@@ -1524,7 +1663,7 @@ mod tests {
         assert!(empty_err.contains("No active plan to append to"));
         assert!(empty_err.contains("rlm.plan.write"));
 
-        // Active unfinished plan still accepts append and insert normally.
+        // Appending a string to a live plan queues it, unlike writing an all-string plan.
         driver
             .apply(
                 &json!({
@@ -1539,7 +1678,7 @@ mod tests {
             .unwrap();
         let appended = driver
             .apply(
-                &json!({ "op": "append", "items": [{ "content": "Step 3" }] }),
+                &json!({ "op": "append", "items": ["Step 3"] }),
                 PlanUpdatedBy::Agent,
                 None,
             )
@@ -1547,8 +1686,9 @@ mod tests {
             .plan
             .unwrap();
         assert_eq!(appended.items.len(), 3);
+        assert_eq!(appended.items[2].status, PlanStepStatus::Pending);
 
-        // Once every step is terminal (completed or skipped), append and insert are rejected.
+        // No operation can add steps once every step is completed or skipped.
         driver
             .apply(
                 &json!({ "op": "done", "steps": [2] }),
@@ -1564,27 +1704,18 @@ mod tests {
             )
             .unwrap();
 
-        let append_err = driver
-            .apply(
-                &json!({ "op": "append", "items": [{ "content": "Next task" }] }),
-                PlanUpdatedBy::Agent,
-                None,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(append_err.contains("already finished"));
-        assert!(append_err.contains("rlm.plan.write"));
-
-        let insert_err = driver
-            .apply(
-                &json!({ "op": "insert", "steps": [4], "items": [{ "content": "Next task" }] }),
-                PlanUpdatedBy::Agent,
-                None,
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(insert_err.contains("already finished"));
-        assert!(insert_err.contains("rlm.plan.write"));
+        for request in [
+            json!({ "op": "append", "items": ["Next task"] }),
+            json!({ "op": "insert", "steps": [4], "items": ["Next task"] }),
+            json!({ "op": "insert_next", "items": ["Next task"], "start": true }),
+        ] {
+            let error = driver
+                .apply(&request, PlanUpdatedBy::Agent, /*session*/ None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("already finished"));
+            assert!(error.contains("rlm.plan.write"));
+        }
 
         // Writing a fresh plan still works cleanly.
         let fresh = driver
@@ -1622,8 +1753,10 @@ mod tests {
         assert!(one_active_ctx.contains("1. [in_progress] Fix typo in config parser"));
         assert!(one_active_ctx.contains("Mark each step done immediately when that task finishes"));
         assert!(one_active_ctx.contains("notifications fire per step and on completion"));
-        assert!(one_active_ctx
-            .contains("add steps via `append(...)`/`insert(...)` whenever steers arrive"));
+        assert!(one_active_ctx.contains("insert_next(..., start=True)"));
+        assert!(one_active_ctx.contains("insert(pos, ..., start=True)"));
+        assert!(one_active_ctx.contains("`append(...)` for later work"));
+        assert!(one_active_ctx.contains("`in_progress` as soon as work starts"));
 
         let one_done = driver
             .apply(

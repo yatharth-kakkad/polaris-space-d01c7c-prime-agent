@@ -32,6 +32,10 @@ class PlanApiUnitTest(unittest.TestCase):
                 await rlm.plan.skip(3, reason="not needed")
                 await rlm.plan.append("Docs")
                 await rlm.plan.insert(2, "Extra")
+                await rlm.plan.insert_next("Review")
+                await rlm.plan.append("Publish", start=True)
+                await rlm.plan.insert(3, "Check", start=True)
+                await rlm.plan.insert_next("Review", "Revise", start=True)
                 await rlm.plan.edit(1, "Inspect deeply", active_form="Inspecting", note="fast")
                 await rlm.plan.remove(4)
                 await rlm.plan.show()
@@ -54,6 +58,10 @@ class PlanApiUnitTest(unittest.TestCase):
                 ("plan_write", {"op": "skip", "steps": [3], "reason": "not needed"}),
                 ("plan_write", {"op": "append", "items": ["Docs"]}),
                 ("plan_write", {"op": "insert", "steps": [2], "items": ["Extra"]}),
+                ("plan_write", {"op": "insert_next", "items": ["Review"]}),
+                ("plan_write", {"op": "append", "items": ["Publish"], "start": True}),
+                ("plan_write", {"op": "insert", "steps": [3], "items": ["Check"], "start": True}),
+                ("plan_write", {"op": "insert_next", "items": ["Review", "Revise"], "start": True}),
                 (
                     "plan_write",
                     {
@@ -78,8 +86,16 @@ class PlanApiUnitTest(unittest.TestCase):
                 await rlm.plan.done(1, start_next=1)  # type: ignore[arg-type]
             with self.assertRaises(TypeError):
                 await rlm.plan.start(1, complete_previous=0)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                await rlm.plan.append("a", start="yes")  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                await rlm.plan.insert(1, "b", start=1)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                await rlm.plan.insert_next("c", start=0)  # type: ignore[arg-type]
 
-        asyncio.run(exercise())
+        with patch.object(rlm, "host_request", new_callable=AsyncMock) as request:
+            asyncio.run(exercise())
+            request.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -88,21 +88,31 @@ async def skip(*steps: int, reason: str | None = None) -> dict[str, Any]:
     return await host_request("plan_write", payload)
 
 
-async def append(*steps: Any) -> dict[str, Any]:
-    """Add steps to the end of the plan, leaving every existing step unchanged."""
+async def _add_steps(payload: dict[str, Any], *, start: bool) -> dict[str, Any]:
+    _validate_bool(start, "start")
     from . import host_request
 
-    return await host_request("plan_write", {"op": "append", "items": list(steps)})
+    if start:
+        payload["start"] = True
+    return await host_request("plan_write", payload)
 
 
-async def insert(step: int, *steps: Any) -> dict[str, Any]:
-    """Insert steps before a 1-based position, leaving every existing step unchanged."""
-    from . import host_request
+async def append(*steps: Any, start: bool = False) -> dict[str, Any]:
+    """Append steps, optionally starting all new non-terminal steps."""
+    return await _add_steps({"op": "append", "items": list(steps)}, start=start)
 
-    return await host_request(
-        "plan_write",
-        {"op": "insert", "steps": [step], "items": list(steps)},
-    )
+
+async def insert(step: int, *steps: Any, start: bool = False) -> dict[str, Any]:
+    """Insert before a 1-based position, optionally starting all new non-terminal steps."""
+    return await _add_steps({"op": "insert", "steps": [step], "items": list(steps)}, start=start)
+
+
+async def insert_next(*steps: Any, start: bool = False) -> dict[str, Any]:
+    """Insert before the first pending step, or append if none are pending.
+
+    Set `start=True` to start all new non-terminal steps.
+    """
+    return await _add_steps({"op": "insert_next", "items": list(steps)}, start=start)
 
 
 async def edit(
@@ -171,11 +181,14 @@ class _RLMPlanNamespace:
     async def skip(self, *steps: int, reason: str | None = None) -> dict[str, Any]:
         return await skip(*steps, reason=reason)
 
-    async def append(self, *steps: Any) -> dict[str, Any]:
-        return await append(*steps)
+    async def append(self, *steps: Any, start: bool = False) -> dict[str, Any]:
+        return await append(*steps, start=start)
 
-    async def insert(self, step: int, *steps: Any) -> dict[str, Any]:
-        return await insert(step, *steps)
+    async def insert(self, step: int, *steps: Any, start: bool = False) -> dict[str, Any]:
+        return await insert(step, *steps, start=start)
+
+    async def insert_next(self, *steps: Any, start: bool = False) -> dict[str, Any]:
+        return await insert_next(*steps, start=start)
 
     async def edit(
         self,

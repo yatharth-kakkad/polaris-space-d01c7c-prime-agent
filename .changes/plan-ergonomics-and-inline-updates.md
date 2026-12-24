@@ -1,0 +1,1 @@
+- Roadmaps can now show follow-up work as running immediately, ahead of queued steps, without a separate status update.
