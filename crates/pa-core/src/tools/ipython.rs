@@ -191,12 +191,13 @@ pub trait IpythonKernelProvisioner: Send + Sync {
 }
 
 /// The outcome of a `stop_cell` request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CellStop {
     /// No backgrounded cell with that id is running.
     NotRunning,
-    /// The cell stopped on its interrupt.
-    Stopped,
+    /// Acknowledge only when the tool returns the stop note. A dropped call
+    /// leaves the detached completion responsible for delivery.
+    Stopped(tokio::sync::oneshot::Sender<()>),
     /// The cell ignored its interrupt, so its kernel was retired.
     KernelRetired,
 }
@@ -572,7 +573,13 @@ pub async fn execute_ipython(
     // transcript for replay of the ended turn.
     let spin_action = match &options.spin_detector {
         Some(detector) => {
-            observe_spin(detector, code, options.provisioner.has_background_work()).await
+            observe_spin(
+                detector,
+                code,
+                options.provisioner.has_background_work(),
+                &r,
+            )
+            .await
         }
         None => SpinAction::None,
     };
@@ -636,6 +643,7 @@ async fn observe_spin(
     detector: &busy_wait::BusyWaitSpinDetectorHandle,
     code: &str,
     mut has_bg_work: bool,
+    result: &ExecuteResult,
 ) -> SpinAction {
     let lock = || {
         detector
@@ -651,7 +659,7 @@ async fn observe_spin(
             }
         }
     }
-    lock().observe(code, has_bg_work)
+    lock().observe_result(code, has_bg_work, result)
 }
 
 /// The `python_repl` tool definition: exact name, schema, and description.
@@ -682,13 +690,17 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     }
                     Some(_) => anyhow::bail!("python_repl stop_cell must be a string"),
                 };
+                let mut stop_ack = None;
                 let stop_note = match stop_cell_id {
                     None => None,
                     Some(cell_id) => Some(match options.provisioner.stop_cell(cell_id).await {
                         CellStop::NotRunning => anyhow::bail!(
                             "No running backgrounded cell '{cell_id}', so this cell did not run."
                         ),
-                        CellStop::Stopped => format!("Stopped cell '{cell_id}'."),
+                        CellStop::Stopped(ack) => {
+                            stop_ack = Some(ack);
+                            format!("Stopped cell '{cell_id}'.")
+                        }
                         CellStop::KernelRetired => format!(
                             "Cell '{cell_id}' ignored the interrupt; the kernel restarted and unsnapshotted state was lost."
                         ),
@@ -713,6 +725,9 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     } else {
                         format!("{note}\n{text}")
                     };
+                    if let Some(ack) = stop_ack {
+                        let _ = ack.send(());
+                    }
                 }
                 Ok(result)
             })
@@ -1052,22 +1067,24 @@ mod tests {
     #[tokio::test]
     async fn interleaved_child_probes_yield_only_while_work_is_running() {
         use SpinAction::{EndTurn, None, Warn};
+        let poll = "n = await rlm.inbox.count(); print('count:', n)";
         let cells = [
-            "rows = await rlm.collect(handles, wait_any=True)\nprint(rows)",
+            poll,
             "total = sum(values)",
-            "kids = await rlm.list_subagents()\nfor k in kids: print(k.status)",
-            "n = await rlm.inbox.count(); print('count:', n)",
+            poll,
+            poll,
             "print(total)",
-            "events = await agent_observe.list_agents()\nfor e in events:\n    print(e)",
+            poll,
             "values.sort()",
-            "msgs = await rlm.session.messages()\nprint('inbox:', len(msgs))",
+            poll,
         ];
         let mut state = busy_wait::BusyWaitSpinDetector::new();
         state.child_count = Some(Box::new(|| Box::pin(async { Ok(1) })));
         let detector = Arc::new(std::sync::Mutex::new(state));
         let mut actions = Vec::new();
+        let result = ExecuteResult::default();
         for code in cells {
-            actions.push(observe_spin(&detector, code, /*has_bg_work*/ false).await);
+            actions.push(observe_spin(&detector, code, /*has_bg_work*/ false, &result).await);
         }
         assert_eq!(actions, [None, None, None, None, None, Warn, None, EndTurn]);
     }

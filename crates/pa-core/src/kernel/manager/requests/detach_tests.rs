@@ -322,15 +322,15 @@ fn background_cell_outcomes() -> (
     (outcomes, callback)
 }
 
-#[tokio::test]
-async fn parked_collect_outlives_the_cell_budget_but_not_a_wake() {
-    use super::*;
-    use crate::kernel::shared::{host_handler, DetachReason, KernelManagerOptions};
+fn collect_manager(
+    dir: &std::path::Path,
+    handler: crate::kernel::shared::HostHandlerFn,
+) -> super::ReplKernelManager {
+    use crate::kernel::shared::KernelManagerOptions;
     use std::os::unix::fs::PermissionsExt;
 
     // Use this checkout's runtime, not a previously installed kernel shim.
-    let dir = tempfile::tempdir().unwrap();
-    let python = dir.path().join("kernel");
+    let python = dir.join("kernel");
     std::fs::write(
         &python,
         "#!/bin/sh\nPYTHONPATH=\"$PWD\" exec python3 -B \"$@\"\n",
@@ -344,16 +344,65 @@ async fn parked_collect_outlives_the_cell_budget_but_not_a_wake() {
         ),
         ..Default::default()
     };
+    options.host_handlers.register("rlm.collect", handler);
+    super::ReplKernelManager::new(options)
+}
+
+#[tokio::test]
+async fn completed_empty_collect_does_not_extend_the_next_wait() {
+    use super::*;
+    use crate::kernel::shared::{host_handler, DetachReason};
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = collect_manager(
+        dir.path(),
+        host_handler(|_| async { Ok(json!({ "results": [] })) }),
+    );
+    manager.start(KernelStartOptions::default()).await.unwrap();
+    let printed = Arc::new(tokio::sync::Notify::new());
+    let ready = Arc::clone(&printed);
+    let cell = manager.execute(
+        "import rlm, asyncio\nprint(await rlm.collect([], timeout_ms=3000))\nawait asyncio.Event().wait()",
+        ExecuteOptions {
+            cell_timeout_ms: Some(1_000),
+            wake: Some(Arc::new(crate::kernel::cell_wake::CellWake::new())),
+            on_stream: Some(Arc::new(move |text, _| {
+                if text.contains("[]") {
+                    ready.notify_one();
+                }
+            })),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(cell);
+    tokio::select! {
+        () = printed.notified() => {}
+        result = &mut cell => panic!("collect did not return: {result:?}"),
+    }
+    tokio::time::pause();
+    let result = cell.await.unwrap();
+    manager.kill();
+    assert_eq!(
+        result.detached.unwrap().reason,
+        DetachReason::WaitBudget(1_000)
+    );
+}
+
+#[tokio::test]
+async fn parked_collect_outlives_the_cell_budget_but_not_a_wake() {
+    use super::*;
+    use crate::kernel::shared::{host_handler, DetachReason};
+
+    let dir = tempfile::tempdir().unwrap();
     let parked = Arc::new(tokio::sync::Notify::new());
     let entered = Arc::clone(&parked);
-    options.host_handlers.register(
-        "rlm.collect",
+    let manager = collect_manager(
+        dir.path(),
         host_handler(move |_| {
             entered.notify_one();
             std::future::pending()
         }),
     );
-    let manager = ReplKernelManager::new(options);
     manager.start(KernelStartOptions::default()).await.unwrap();
     let wake = Arc::new(crate::kernel::cell_wake::CellWake::new());
     for wake in [None, Some(wake)] {

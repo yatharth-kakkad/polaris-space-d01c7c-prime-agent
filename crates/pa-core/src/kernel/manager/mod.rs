@@ -115,6 +115,8 @@ struct ExecBuffers {
     ended_turn: bool,
     /// Only allocated for positive-timeout collects: outstanding waits and their deadline.
     collect_wait: Option<tokio::sync::watch::Sender<(usize, tokio::time::Instant)>>,
+    /// Only `stop_cell` can acknowledge a stop in its own foreground result.
+    stop_ack: Option<oneshot::Receiver<()>>,
     done_fields: Option<Value>,
     settled: bool,
 }
@@ -752,18 +754,38 @@ impl ReplKernelManager {
     /// until it settled or its kernel was retired for ignoring the
     /// interrupt. `false` when no detached execution with that id is running.
     pub async fn stop_detached_execution(&self, request_id: &str) -> bool {
-        let stopped = self.inner.stop_active_executions(|execution| {
-            execution.request_id == request_id && execution.detached.load(Ordering::SeqCst)
-        });
-        for execution in &stopped {
-            // The execution holds the sender, so the wait cannot fail.
-            let _ = execution
-                .settled_tx
-                .subscribe()
-                .wait_for(|settled| *settled)
-                .await;
+        self.stop_detached_execution_with_ack(request_id, /*stop_ack*/ None)
+            .await
+    }
+
+    pub(crate) async fn stop_detached_execution_with_ack(
+        &self,
+        request_id: &str,
+        stop_ack: Option<oneshot::Receiver<()>>,
+    ) -> bool {
+        let Some(execution) = lock(&self.inner.guarded)
+            .active_execution(request_id)
+            .filter(|execution| execution.detached.load(Ordering::SeqCst))
+        else {
+            return false;
+        };
+        {
+            let mut buffers = lock(&execution.buffers);
+            if buffers.settled {
+                return false;
+            }
+            if !execution.stop_signal.is_aborted() {
+                buffers.stop_ack = stop_ack;
+                execution.stop_signal.abort();
+            }
         }
-        !stopped.is_empty()
+        // The execution holds the sender, so the wait cannot fail.
+        let _ = execution
+            .settled_tx
+            .subscribe()
+            .wait_for(|settled| *settled)
+            .await;
+        true
     }
 
     /// The number of live background `bash()` handles (the count behind

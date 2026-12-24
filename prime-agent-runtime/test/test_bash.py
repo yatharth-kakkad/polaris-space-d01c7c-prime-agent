@@ -1975,6 +1975,38 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rows[plain.pid]["persistent"])
         await plain
 
+    async def test_running_waits_for_result_publication_after_reap(self):
+        entered = threading.Event()
+        release = threading.Event()
+        original = bash_module.BashHandle._finalize_locked
+
+        def held_finalize(handle, *args, **kwargs):
+            entered.set()
+            release.wait(10)
+            return original(handle, *args, **kwargs)
+
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), mock.patch.object(
+                bash_module.BashHandle, "_finalize_locked", held_finalize
+            ):
+                entered.clear()
+                release.clear()
+                handle = bash("exit 7", persistent=persistent)
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                    self.assertTrue(handle.running)
+                    self.assertIsNone(handle.poll())
+                    with mock.patch.object(bash_module, "_deliver_signal_group") as send:
+                        handle.kill(signal.SIGKILL)
+                        send.assert_not_called()
+                finally:
+                    release.set()
+                    result = await asyncio.wait_for(handle, timeout=5)
+                self.assertFalse(handle.running)
+                self.assertEqual(handle.poll(), result)
+                self.assertEqual(result.exit_code, 7)
+                self.assertFalse(handle._stopped)
+
     async def test_persistent_completion_notice_waits_for_an_in_flight_await(self):
         from rlm import repl
 

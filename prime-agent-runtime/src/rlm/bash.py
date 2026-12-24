@@ -670,7 +670,7 @@ class BashSnapshot:
 
     @property
     def running(self) -> bool:
-        """Live group liveness of the underlying command through the handle."""
+        """Live running state of the underlying handle."""
         return self.handle.running
 
     @property
@@ -1273,10 +1273,11 @@ class BashHandle:
 
     @property
     def running(self) -> bool:
-        # Group liveness, matching kill()'s guard and the journal; poll()/await
-        # keep foreground result semantics after `cmd &` returns early.
+        """False only once the group is reaped and the foreground result is ready."""
+        # Reaping must disarm kill() before the final output drains. Conversely,
+        # `cmd &` can publish a result while the group is still live.
         self._released = True
-        return not self._reaped
+        return not (self._reaped and self._done.is_set())
 
     def output(self) -> str:
         self._released = True

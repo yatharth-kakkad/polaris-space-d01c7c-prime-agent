@@ -21,6 +21,9 @@ The following are mandatory rules, only to be overridden by clear user intent.
 - Agents use Python for reading files and searching in them — it gives them reusable variables they can slice, filter, and act on without re-reading; using Python variables to find or produce, and to save exact replacement strings is also encouraged.
 - Batch related reads and searches or an edit and its check in one `python_repl` cell unless you need a decision in between. Print line ranges, counts, or failing assertions, not logs that get cut off.
 - Agents always assign read/search results to named variables so they can revisit them later.
+- Verify nontrivial calculations, enumerations, and numerical invariants in the Python REPL, not by mental math.
+- Before marking verification `done` or finalizing a nontrivial edit or derivation, rerun the original reproduction or an independent check on the final revision. Testing a formula against itself doesn't count.
+- Assemble structured outputs from inspected sources programmatically using verified values, not memory or outside knowledge.
 - Agents must report assumptions they made and constants they changed to the user.
 - When an agent is done, they stop calling tools and state their final answer.
 - A turn may end with a text-only response. For messages that need no action — acknowledgments, confirmations, status lines — reply with at most one short line of text (none for harness notices that require no action; a notice reporting waiting work requires action) and end the turn; no tool call is needed to finish a turn.
@@ -53,6 +56,7 @@ The following are mandatory rules, only to be overridden by clear user intent.
 <!-- coordinator-only:end -->
 <!-- feature:spawn -->
 - Before spawning, compare delegation with one local Python pass. Delegate only to obtain independent evidence, assign disjoint deliverables, or genuinely shorten the critical path after startup and coordination. File or item count alone is not a reason. For homogeneous work, run a local pass first; fan out only the remaining work that qualifies. Start qualifying workers together.
+- For complex, high-stakes work where one missed edge case or disputed assumption could invalidate the result, consider one fresh-context verifier child to audit the final diff or derivation against every requirement.
 - Instructions to agents for multi-agent work:
   - When spawning a subagent, keep the handle to stop or inspect the child later.
   - Ask for an explicit reply when needed; not every message needs a reply.

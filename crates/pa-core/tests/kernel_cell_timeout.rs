@@ -610,7 +610,7 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
     let blocker = backgrounded_cell(
         &repl_call(
             &tool,
-            json!({ "code": "import time\ntime.sleep(120)", "timeout": 1 }),
+            json!({ "code": "import time\nprint('already shown')\ntime.sleep(120)", "timeout": 1 }),
         )
         .await
         .unwrap(),
@@ -623,14 +623,6 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
     .await
     .unwrap();
     assert_eq!(text.trim_end(), format!("Stopped cell '{blocker}'.\n42"));
-    // The awaiting cell cannot settle before the release below, so the first
-    // completion is the stopped cell's.
-    let stopped = next_outcome(&mut outcome_rx).await;
-    assert_eq!(stopped.cell_id, blocker);
-    assert_eq!(
-        stopped.result.error.map(|error| error.ename).as_deref(),
-        Some("KeyboardInterrupt")
-    );
 
     let refusal = repl_call(
         &tool,
@@ -643,6 +635,7 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
         format!("No running backgrounded cell '{blocker}', so this cell did not run.")
     );
 
+    // The stop was already reported by the tool. Only the other cell wakes us.
     std::fs::write(&go, "").expect("release the awaiting cell");
     let completion = next_outcome(&mut outcome_rx).await;
     assert_eq!(completion.cell_id, awaiter);
@@ -680,4 +673,7 @@ async fn stop_cell_stops_only_the_named_backgrounded_cell_then_runs_the_code() {
             .ends_with("</ipython_kernel_reset>\n\nfresh"),
         "{text}"
     );
+    let retired = next_outcome(&mut outcome_rx).await;
+    assert_eq!(retired.cell_id, stubborn);
+    assert_eq!(retired.result.error.unwrap().ename, "CellUserCancelRetired");
 }

@@ -177,10 +177,30 @@ async fn a_finish_reason_or_done_marker_completes() {
     }
 }
 
+#[tokio::test]
+async fn falsy_error_fields_do_not_interrupt_valid_deltas() {
+    for sentinel in [json!(false), json!(0), json!(0.0), Value::Null, json!("")] {
+        let chunk = json!({
+            "error": sentinel.clone(),
+            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": null}]
+        });
+        let (_, terminal) = stream_events(format!("data: {chunk}\n\n{FINISH}{DONE}")).await;
+        let AssistantMessageEvent::Done { message, .. } = terminal else {
+            panic!("valid delta with {sentinel} error must complete");
+        };
+        let text = message.content.iter().find_map(|block| match block {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(text, Some("ok"), "sentinel: {sentinel}");
+        assert_eq!(message.error_message, None);
+    }
+}
+
 /// The Prime Inference rate-limit shape: HTTP 200, then a chunk with no choices and an `error`
 /// object. It fails the request as the 429 it stands for (the retryable `rate_limit` kind), also
 /// after content streamed, instead of completing an empty turn at the `[DONE]` marker.
-const RATE_LIMIT_CHUNK: &str = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"model\":\"openai/gpt-6.2-sol\",\"choices\":[],\"error\":{\"code\":429,\"message\":\"Rate limit reached. Please retry shortly.\",\"metadata\":{\"error_type\":\"rate_limit_exceeded\"}}}\n\n";
+const RATE_LIMIT_CHUNK: &str = "data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"model\":\"openai/gpt-6.2-sol\",\"choices\":[],\"error\":{\"code\":429,\"type\":\"rate_limit_error\",\"message\":\"Rate limit reached. Please retry shortly.\",\"metadata\":{\"error_type\":\"rate_limit_exceeded\",\"raw\":\"opaque-sse-marker\"}}}\n\n";
 
 #[tokio::test]
 async fn an_in_stream_error_chunk_fails_the_request_with_its_code() {
@@ -201,12 +221,28 @@ async fn an_in_stream_error_chunk_fails_the_request_with_its_code() {
             Some("429 Rate limit reached. Please retry shortly.")
         );
         assert_eq!(failure_kind(&error).as_deref(), Some("rate_limit"));
+        let diagnostics = serde_json::to_value(&error.diagnostics).unwrap();
+        assert_eq!(
+            diagnostics[0]["details"]["providerErrorType"],
+            "rate_limit_error"
+        );
+        assert!(!diagnostics.to_string().contains("opaque-sse-marker"));
         let text = error.content.iter().find_map(|block| match block {
             AssistantContent::Text(text) => Some(text.text.as_str()),
             _ => None,
         });
         assert_eq!(text, partial_text);
     }
+
+    let opaque = json!({"error": {"opaque_payload": "opaque-sse-marker"}});
+    let (_, terminal) = stream_events(format!("data: {opaque}\n\n{DONE}")).await;
+    let AssistantMessageEvent::Error { error, .. } = terminal else {
+        panic!("an opaque error chunk must fail");
+    };
+    let message = error.error_message.as_deref().unwrap();
+    assert_eq!(message, "Provider stream failed");
+    let diagnostics = serde_json::to_string(&error.diagnostics).unwrap();
+    assert!(!diagnostics.contains("opaque-sse-marker"));
 }
 
 /// Serve the SSE body and hold the connection open: no `Content-Length`,

@@ -339,13 +339,13 @@ fn provider_error_objects_read_every_wire_shape() {
     // Mistral: a top-level object whose message may itself be structured.
     let mistral = parse(
         serde_json::json!({"object": "error", "type": "invalid_request_message_error",
-        "message": {"detail": [{"msg": "bad"}]}}),
+        "message": {"detail": [{"msg": "bad", "input": "opaque-sse-marker"}]}}),
     );
     assert_eq!(
         mistral.error_type.as_deref(),
         Some("invalid_request_message_error")
     );
-    assert!(mistral.message.unwrap().contains("bad"));
+    assert_eq!(mistral.message.as_deref(), Some("bad"));
     // A quota code beside a generic type is still a payment failure.
     let quota = parse(serde_json::json!({"error": {"type": "server_error",
         "code": "credit_balance_exhausted"}}));
@@ -373,9 +373,16 @@ fn stream_error_frames_are_classified_and_never_blank() {
         gemini.message,
         "Provider server error (INTERNAL, 500): An internal error has occurred."
     );
-    // No code, type or message: the raw frame is the detail.
+    // No code, type or message: the opaque frame is not shown or persisted.
     let empty = frame(r#"{"error":{}}"#).unwrap();
-    assert_eq!(empty.message, r#"Provider stream failed: {"error":{}}"#);
+    assert_eq!(empty.message, "Provider stream failed");
+    assert_eq!(empty.info.raw, None);
+    let opaque = frame(r#"{"error":{"opaque_payload":"opaque-sse-marker"}}"#).unwrap();
+    assert_eq!(opaque.message, "Provider stream failed");
+    let diagnostics = serde_json::to_string(&opaque.info).unwrap();
+    assert!(!diagnostics.contains("opaque-sse-marker"));
+    assert!(frame(r#"{"error":[]}"#).is_some());
+    assert!(frame(r#"{"type":"error","error":false}"#).is_some());
 }
 
 #[test]

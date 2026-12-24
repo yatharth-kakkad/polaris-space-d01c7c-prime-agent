@@ -489,13 +489,17 @@ impl IpythonKernelProvisioner for KernelProvisioner {
             let Some(manager) = manager else {
                 return CellStop::NotRunning;
             };
-            if !manager.stop_detached_execution(&cell_id).await {
+            let (ack, receipt) = tokio::sync::oneshot::channel();
+            if !manager
+                .stop_detached_execution_with_ack(&cell_id, Some(receipt))
+                .await
+            {
                 return CellStop::NotRunning;
             }
             if manager.retired_for_ignored_interrupt() {
                 CellStop::KernelRetired
             } else {
-                CellStop::Stopped
+                CellStop::Stopped(ack)
             }
         })
     }

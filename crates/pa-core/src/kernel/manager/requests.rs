@@ -601,11 +601,12 @@ impl ReplKernelManager {
                     return std::future::pending().await;
                 };
                 tokio::time::sleep_until(budget_start + Duration::from_millis(ms)).await;
-                // Only the expired timer checks for a parked collect. Keep the normal
-                // wake and settlement arms live while allowing time to return its reply.
+                // A completed collect leaves its watch behind. Only a wait still
+                // parked at expiry can use the allowance for returning its reply.
                 let wait = lock(&execution.buffers)
                     .collect_wait
                     .as_ref()
+                    .filter(|wait| wait.borrow().0 > 0)
                     .map(tokio::sync::watch::Sender::subscribe);
                 if let Some(mut wait) = wait {
                     let cap = budget_start
@@ -696,6 +697,7 @@ impl ReplKernelManager {
                         )
                     };
                     let cell_id = execution.request_id.clone();
+                    let shown = (stdout.len(), stderr.len());
                     let completion = execution.opts.on_background_cell.clone();
                     let detached_execution = Arc::clone(&execution);
                     let inner = Arc::downgrade(&self.inner);
@@ -769,7 +771,31 @@ impl ReplKernelManager {
                             reason,
                             cell_id: detached_execution.request_id.clone(),
                         });
-                        if let Some(callback) = completion {
+                        // The streams are append-only until truncated. Retain any new
+                        // output, rich result, unexpected failure or unclaimed abort.
+                        let stop_ack = lock(&detached_execution.buffers).stop_ack.take();
+                        let acknowledged = if let Some(ack) = stop_ack {
+                            result.status == ExecuteStatus::Aborted
+                                && result
+                                    .error
+                                    .as_ref()
+                                    .is_none_or(|e| e.ename == "KeyboardInterrupt")
+                                && !result.stdout_truncated
+                                && !result.stderr_truncated
+                                && shown == (result.stdout.len(), result.stderr.len())
+                                && result.result.is_none()
+                                && result.attachments.is_none()
+                                && result.diffs.is_none()
+                                && result.sent_agent_messages.is_none()
+                                && result.inbox_messages.is_none()
+                                && result.background_output.is_none()
+                                && result.bash_commands.is_none()
+                                && result.transcript_reads.is_none()
+                                && ack.await.is_ok()
+                        } else {
+                            false
+                        };
+                        if let Some(callback) = completion.filter(|_| !acknowledged) {
                             callback(crate::kernel::shared::BackgroundCellOutcome {
                                 cell_id: detached_execution.request_id.clone(),
                                 reason,

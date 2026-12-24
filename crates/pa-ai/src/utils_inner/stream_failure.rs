@@ -652,9 +652,20 @@ impl ProviderErrorObject {
         }
         let message = match node.get("message") {
             Some(Value::String(message)) => Some(message.trim().to_string()),
-            Some(Value::Null) | None => None,
             // Mistral's validation errors carry `message: {"detail": [...]}`.
-            Some(other) => Some(other.to_string()),
+            Some(Value::Object(message)) => {
+                let messages = message
+                    .get("detail")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|detail| text(detail, "msg"))
+                    .collect::<Vec<_>>();
+                (!messages.is_empty()).then(|| messages.join("; "))
+            }
+            Some(Value::Number(number)) => Some(number.to_string()),
+            Some(Value::Bool(value)) => Some(value.to_string()),
+            Some(Value::Null | Value::Array(_)) | None => None,
         }
         .filter(|message| !message.is_empty())
         .or_else(|| text(top, "message").map(str::to_string))
@@ -715,7 +726,7 @@ impl ProviderErrorObject {
     }
 
     /// A classified stream failure, e.g. "Provider requires payment (`insufficient_quota`, 429): You
-    /// exceeded your current quota". The raw frame stands in for a missing message.
+    /// exceeded your current quota". Only recognized fields from the frame are retained.
     pub(crate) fn into_failure(self, raw: &str, request_id: Option<String>) -> StreamFailureError {
         let info = StreamFailureInfo {
             kind: self.kind(None),
@@ -723,13 +734,10 @@ impl ProviderErrorObject {
             status: self.status,
             request_id,
             retry_after_ms: self.retry_after_ms,
-            raw: Some(truncate_raw_payload(raw)),
+            raw: None,
         };
-        let detail = self.message.or_else(|| {
-            info.provider_error_type
-                .is_none()
-                .then(|| truncate_raw_payload(raw.trim()))
-        });
+        // A caller may use the entire unparseable frame as its fallback message.
+        let detail = self.message.filter(|message| message.as_str() != raw);
         StreamFailureError {
             message: stream_failure_message(&info, detail.as_deref()),
             info,
@@ -744,10 +752,14 @@ pub(crate) fn stream_error_frame(
     chunk: &serde_json::Value,
     raw: &str,
 ) -> Option<StreamFailureError> {
-    let is_error = chunk
-        .get("error")
-        .is_some_and(|error| !error.is_null() && error != "")
-        || chunk.get("type").and_then(serde_json::Value::as_str) == Some("error")
+    let is_error = chunk.get("error").is_some_and(|error| match error {
+        serde_json::Value::Null | serde_json::Value::Bool(false) => false,
+        serde_json::Value::Number(number) => number.as_f64() != Some(0.0),
+        serde_json::Value::String(text) => !text.is_empty(),
+        serde_json::Value::Bool(true)
+        | serde_json::Value::Array(_)
+        | serde_json::Value::Object(_) => true,
+    }) || chunk.get("type").and_then(serde_json::Value::as_str) == Some("error")
         || chunk.get("object").and_then(serde_json::Value::as_str) == Some("error");
     is_error.then(|| ProviderErrorObject::parse(chunk).into_failure(raw, None))
 }
