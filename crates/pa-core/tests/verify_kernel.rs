@@ -152,6 +152,7 @@ async fn real_kernel_verify_roundtrip_blocks_substitution_and_tracks_staleness()
 
     let cell_code = r#"
 import pathlib
+from rlm import file_guard
 
 await rlm.plan.write(["Lock check", "Verify after edit"])
 
@@ -173,6 +174,7 @@ except Exception as exc:
 
 # Mutate watched file -> status() detects drift -> stale -> plan.done warns!
 pathlib.Path("calc.py").write_text("VALUE = 99\n")
+file_guard.flush_activity()
 st = await rlm.verify.status()
 assert st["obligations"][0]["status"] == "stale", st
 
@@ -184,6 +186,7 @@ r_fail = await rlm.verify.run("calc_eq_5")
 assert r_fail["obligations"][0]["status"] == "failed", r_fail
 
 pathlib.Path("calc.py").write_text("VALUE = 5\n")
+file_guard.flush_activity()
 r_ok = await rlm.verify.run("calc_eq_5")
 assert r_ok["obligations"][0]["status"] == "passed", r_ok
 
@@ -280,4 +283,60 @@ print("VERIFY_KERNEL_E2E_OK")
         .expect("verification state present");
     assert_eq!(final_state.counts.passed, 1);
     assert_eq!(final_state.counts.open_count(), 0);
+
+    // A real workspace write, passing check and later edit must steer once. The
+    // final answer can report the blocker without another tool or continuation.
+    let before = provider.calls().len();
+    let cells = [
+        (
+            "write",
+            "p = pathlib.Path('gate.py')\np.write_text('VALUE = 5')\nfile_guard.flush_activity()",
+        ),
+        ("check", "assert p.read_text() == 'VALUE = 5'"),
+        (
+            "edit",
+            "p.write_text('VALUE = 6')\nfile_guard.flush_activity()",
+        ),
+    ];
+    for (id, code) in cells {
+        provider.push_tool_call_turn(None, vec![(id, "python_repl", json!({ "code": code }))]);
+    }
+    provider.push_text_turn("Finished.");
+    provider.push_text_turn("The final gate.py edit remains unverified.");
+    engine
+        .prompt("edit gate.py", PromptOptions::default())
+        .await
+        .unwrap();
+    let requests = provider.calls();
+    assert_eq!(requests.len() - before, cells.len() + 2);
+    let follow_up =
+        serde_json::to_string(requests.last().unwrap().messages.last().unwrap()).unwrap();
+    assert!(
+        follow_up.contains("stale")
+            && follow_up.contains("ambient:last_check")
+            && follow_up.contains("gate.py"),
+        "{follow_up}"
+    );
+
+    // The same session now has a failed ambient check, but this new request
+    // was diagnostic only. Prior code edits must not trigger another turn.
+    provider.push_tool_call_turn(
+        None,
+        vec![(
+            "diagnose",
+            "python_repl",
+            json!({ "code": "assert p.read_text() == 'VALUE = 5'" }),
+        )],
+    );
+    provider.push_text_turn("The value is 6, not 5.");
+    engine
+        .prompt("why does this check fail?", PromptOptions::default())
+        .await
+        .unwrap();
+    let diagnostic = engine.verification_driver.lock().await.current().unwrap();
+    assert!(diagnostic.obligations.iter().any(|o| {
+        o.id == pa_core::verification::AMBIENT_LAST_CHECK_ID
+            && o.status == pa_types::verification::ObligationStatus::Failed
+    }));
+    assert_eq!(provider.calls().len() - requests.len(), 2);
 }

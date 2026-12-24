@@ -665,11 +665,11 @@ pub async fn create_session_for_client(
     // every mode): the in-process sinks steer the notice row onto this
     // session's agent and fire the embedding's wake once the agent
     // exists (the slot binds below).
-    let bash_notice_agent = super::bash_notices::BashNoticeAgentSlot::default();
+    let agent_slot = super::bash_notices::BashNoticeAgentSlot::default();
     if let Some(wake) = config.bash_notice_wake.clone() {
         super::bash_notices::register_in_process_kernel_notice_handlers(
             &wake,
-            &bash_notice_agent,
+            &agent_slot,
             &mut handlers,
         );
     }
@@ -713,9 +713,10 @@ pub async fn create_session_for_client(
     // here (T-0328) so an auto-backgrounded cell's [cell-done] notice
     // reaches the model instead of vanishing with no worker to admit it.
     let on_background_cell = config.on_background_cell.clone().or_else(|| {
-        config.bash_notice_wake.as_ref().map(|wake| {
-            super::bash_notices::in_process_background_cell_sink(wake, &bash_notice_agent)
-        })
+        config
+            .bash_notice_wake
+            .as_ref()
+            .map(|wake| super::bash_notices::in_process_background_cell_sink(wake, &agent_slot))
     });
     // The cell wait budget arms exactly when that lane exists: a cell that
     // outlives it auto-backgrounds (it keeps running; its completion lands
@@ -1123,10 +1124,15 @@ pub async fn create_session_for_client(
             let steering = config.queued_steering_probe.clone();
             let boundary = config.should_stop_after_turn.take();
             let guard = loop_guard.clone();
+            let coordinator = config.rlm_depth.unwrap_or(0) == 0;
+            let verification = Arc::clone(wiring.runtime.verification_driver());
+            let agent_slot = Arc::clone(&agent_slot);
             Some(std::sync::Arc::new(move |context| {
                 let steering = steering.clone();
                 let boundary = boundary.clone();
                 let guard = guard.clone();
+                let verification = Arc::clone(&verification);
+                let agent_slot = Arc::clone(&agent_slot);
                 Box::pin(async move {
                     if steering.as_ref().is_some_and(|probe| probe()) {
                         return Ok(true);
@@ -1137,10 +1143,33 @@ pub async fn create_session_for_client(
                     {
                         return Ok(stop);
                     }
-                    match boundary {
-                        Some(hook) => hook(context).await,
-                        None => Ok(false),
+                    let final_answer = coordinator
+                        && context.message.stop_reason == pa_agent::types::StopReason::Stop
+                        && context.message.error_message.is_none()
+                        && context.tool_results.is_empty()
+                        && context.message.tool_calls().is_empty();
+                    let stop = match boundary {
+                        Some(hook) => hook(context).await?,
+                        None => false,
+                    };
+                    if stop || !final_answer {
+                        return Ok(stop);
                     }
+                    // Follow-ups run only when the loop would otherwise finish. The
+                    // embedding owns the separate autonomous continuation hook.
+                    let mut verification = verification.lock().await;
+                    let agent = agent_slot
+                        .lock()
+                        .expect("agent slot lock")
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade);
+                    let Some(agent) = agent.filter(|a| !a.has_queued_messages()) else {
+                        return Ok(false);
+                    };
+                    if let Some(row) = verification.take_stop_gate() {
+                        agent.follow_up(row);
+                    }
+                    Ok(false)
                 })
             }))
         },
@@ -1184,6 +1213,11 @@ pub async fn create_session_for_client(
                             .reset();
                     }
                     match &event {
+                        pa_agent::types::AgentEvent::MessageEnd { message }
+                            if message.role() == "user" =>
+                        {
+                            verify_driver.lock().await.begin_request();
+                        }
                         pa_agent::types::AgentEvent::ToolExecutionStart {
                             tool_call_id,
                             tool_name,
@@ -1258,11 +1292,9 @@ pub async fn create_session_for_client(
             })
             .await;
     }
-    // The in-process bash-notice sinks bind their agent late: their
-    // handlers registered before the agent existed.
-    *bash_notice_agent
-        .lock()
-        .expect("bash notice agent slot lock") = Some(Arc::downgrade(&agent));
+    // The notice sinks and verification stop hook share a late-bound weak
+    // agent reference. A strong reference from the hook would keep it alive.
+    *agent_slot.lock().expect("agent slot lock") = Some(Arc::downgrade(&agent));
     // TS `_startRlmChildRun`'s spawn anchor: the `rlm.spawn` host handler
     // names the parent's in-flight turn through this weak seam (the
     // bridge is built before the agent exists, and a strong edge would

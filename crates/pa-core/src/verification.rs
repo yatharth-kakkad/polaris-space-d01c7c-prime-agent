@@ -68,24 +68,55 @@ fn paths_match(watched: &str, mutated: &str) -> bool {
     m.ends_with(&format!("/{w}")) || w.ends_with(&format!("/{m}"))
 }
 
-fn is_ephemeral_scratch_path(path: &str) -> bool {
-    let norm = normalize_path_str(path);
-    norm.is_empty()
-        || norm.starts_with("/tmp/")
+fn is_ephemeral_scratch_path(norm: &str, cwd: Option<&Path>) -> bool {
+    // A checkout in a temporary directory is still the session's workspace.
+    let temporary = norm.starts_with("/tmp/")
         || norm.starts_with("/private/tmp/")
         || norm.starts_with("/var/folders/")
+        || norm.starts_with("/private/var/folders/");
+    let path = Path::new(norm);
+    let in_workspace = |root: &Path| {
+        // file_guard resolves macOS /tmp and /var symlinks; the cwd may not.
+        path.starts_with(root)
+            || (cfg!(target_os = "macos")
+                && norm
+                    .strip_prefix("/private")
+                    .is_some_and(|alias| Path::new(alias).starts_with(root)))
+    };
+    norm.is_empty()
+        || (temporary && !cwd.is_some_and(in_workspace))
         || norm.contains("/__pycache__/")
         || norm.contains("/.git/")
         || norm.contains("/.pytest_cache/")
         || norm.contains("/.mypy_cache/")
         || norm.contains("/.ruff_cache/")
         || norm.contains("/node_modules/")
-        || norm.ends_with(".pyc")
-        || norm.ends_with(".pyo")
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
 }
 
 fn short_display_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+// Passive observations don't know the task. Err on the side of not interrupting
+// for documentation, data, or other non-code writes. Explicit watches always count.
+fn is_code_file(path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "py", "pyi", "pyx", "ipynb", "rs", "c", "cc", "cpp", "cxx", "h", "hpp", "cu", "go", "java",
+        "kt", "kts", "scala", "cs", "fs", "swift", "m", "mm", "js", "cjs", "mjs", "jsx", "ts",
+        "tsx", "mts", "cts", "vue", "svelte", "html", "css", "scss", "dart", "rb", "php", "pl",
+        "lua", "r", "jl", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "sql", "lean", "hs",
+        "ml", "ex", "exs", "clj", "zig", "asm", "s", "f90", "sol", "gradle", "cmake",
+    ];
+    if let Some(ext) = Path::new(path).extension().and_then(|s| s.to_str()) {
+        return EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str());
+    }
+    matches!(
+        short_display_name(path),
+        "Makefile" | "Dockerfile" | "Rakefile" | "Justfile"
+    ) || (cfg!(unix) && crate::platform::perms::is_executable(Path::new(path)))
 }
 
 fn looks_mocked(code: &str) -> bool {
@@ -245,12 +276,24 @@ pub fn read_persisted_verification_from_file(path: &Path) -> Option<SessionVerif
     None
 }
 
+/// Code writes in the current user request. A document edit after a green
+/// check can stale a passive watch, but is not itself a reason to interrupt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeEdits {
+    None,
+    Unchecked,
+    Checked,
+}
+
 /// Stateful controller for one session's durable verification obligations.
 #[derive(Debug, Clone)]
 pub struct VerificationDriver {
     state: Option<SessionVerificationState>,
     last_revision: u64,
     is_coordinator: bool,
+    last_stop_gate_revision: Option<u64>,
+    stop_gate_sent_this_request: bool,
+    code_edits: CodeEdits,
     /// Session-mutated workspace files observed passively from `file_guard` activity.
     mutated_files: Vec<String>,
     /// Subset of `mutated_files` written since the last passing check.
@@ -265,6 +308,9 @@ impl VerificationDriver {
             state: None,
             last_revision: 0,
             is_coordinator,
+            last_stop_gate_revision: None,
+            stop_gate_sent_this_request: false,
+            code_edits: CodeEdits::None,
             mutated_files: Vec::new(),
             unverified_files: Vec::new(),
         }
@@ -293,9 +339,7 @@ impl VerificationDriver {
                 Self {
                     state: item.state,
                     last_revision,
-                    is_coordinator,
-                    mutated_files: Vec::new(),
-                    unverified_files: Vec::new(),
+                    ..Self::new(is_coordinator)
                 }
             }
             None => Self::new(is_coordinator),
@@ -327,6 +371,83 @@ impl VerificationDriver {
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.last_revision
+    }
+
+    /// Only an actual user message starts a fresh request, not a tool result,
+    /// automatic continuation or a verification reminder itself.
+    pub(crate) fn begin_request(&mut self) {
+        self.code_edits = CodeEdits::None;
+        self.stop_gate_sent_this_request = false;
+    }
+
+    /// Offer at most one follow-up per ledger revision AND per user request.
+    /// A re-run can fail differently every time; it must never buy another turn.
+    pub(crate) fn take_stop_gate(&mut self) -> Option<pa_agent::types::AgentMessage> {
+        let state = self.state.as_ref()?;
+        if !self.is_coordinator
+            || self.stop_gate_sent_this_request
+            || self.last_stop_gate_revision == Some(state.revision)
+        {
+            return None;
+        }
+        let mut checks = Vec::new();
+        let mut files = Vec::new();
+        for item in &state.obligations {
+            if !matches!(
+                item.status,
+                ObligationStatus::Stale | ObligationStatus::Failed
+            ) {
+                continue;
+            }
+            if matches!(
+                item.id.as_str(),
+                AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
+            ) && (self.code_edits == CodeEdits::None
+                || (item.status == ObligationStatus::Stale
+                    && self.code_edits == CodeEdits::Checked))
+            {
+                continue;
+            }
+            checks.push(format!("{} {:?}", item.status.as_str(), item.id));
+            for path in &item.watch_files {
+                let name = if Path::new(path).is_absolute() {
+                    short_display_name(path)
+                } else {
+                    path
+                };
+                if files.len() < 4 && !files.contains(&name) {
+                    files.push(name);
+                }
+            }
+        }
+        if checks.is_empty() {
+            return None;
+        }
+        let watches = if files.is_empty() {
+            String::new()
+        } else {
+            format!("; watched {files:?}")
+        };
+        let text = format!(
+            "Verification: {}{watches}.\nRe-run on the final revision, waive with `await rlm.verify.waive(id, reason)`, or explicitly report the unresolved blocker to the user.",
+            checks.join("; ")
+        );
+        self.last_stop_gate_revision = Some(state.revision);
+        self.stop_gate_sent_this_request = true;
+        let row = pa_types::session::CustomMessage {
+            custom_type: "verification_stop_gate".to_string(),
+            content: pa_types::ai::UserContent::Text(text),
+            display: false,
+            details: Some(json!({"revision": state.revision})),
+            timestamp: now_ms(),
+            rest: JsonMap::new(),
+        };
+        Some(pa_agent::types::AgentMessage::Custom(
+            pa_agent::types::CustomAgentMessage {
+                role: "custom".to_string(),
+                payload: serde_json::to_value(row).expect("verification notice serializes"),
+            },
+        ))
     }
 
     /// Fast O(1) check used to keep hot paths zero-overhead when no obligations exist.
@@ -733,6 +854,7 @@ impl VerificationDriver {
     ) -> Result<PersistedVerificationState> {
         let ts = now_ms();
         self.state = None;
+        self.code_edits = CodeEdits::None;
         self.mutated_files.clear();
         self.unverified_files.clear();
         self.finalize_mutation(ts, session)
@@ -754,11 +876,15 @@ impl VerificationDriver {
             return Ok(None);
         }
         let mut workspace_writes = Vec::new();
+        let cwd = session.as_deref().map(SessionManager::get_cwd);
         for raw in paths {
-            if is_ephemeral_scratch_path(raw) {
+            let norm = normalize_path_str(raw);
+            if is_ephemeral_scratch_path(&norm, cwd) {
                 continue;
             }
-            let norm = normalize_path_str(raw);
+            if is_code_file(&norm) {
+                self.code_edits = CodeEdits::Unchecked;
+            }
             if !self.mutated_files.iter().any(|p| paths_match(p, &norm))
                 && self.mutated_files.len() < MAX_TRACKED_MUTATED_FILES
             {
@@ -821,8 +947,8 @@ impl VerificationDriver {
             .cloned()
             .collect();
 
-        if failed {
-            let (id, stmt) = if self.mutated_files.is_empty() {
+        let (id, statement, status, observation) = if failed {
+            let (id, statement) = if self.mutated_files.is_empty() {
                 (
                     AMBIENT_INITIAL_REPRO_ID,
                     "Passively observed initial reproduction / check failure",
@@ -833,88 +959,84 @@ impl VerificationDriver {
                     "Passively observed post-edit check failure",
                 )
             };
-            let obs = compact_failure_line(output);
-            let state = self.ensure_state_mut(ts);
-            if let Some(existing) = state.obligations.iter_mut().find(|o| o.id == id) {
-                if existing.status == ObligationStatus::Waived {
-                    return Ok(None);
-                }
-                existing.status = ObligationStatus::Failed;
-                existing.scope = scope;
-                existing.last_result = Some(obs);
-                if !watch_snapshot.is_empty() {
-                    existing.watch_files = watch_snapshot;
-                }
-                existing.updated_at = ts;
-            } else if state.obligations.len() < VERIFICATION_MAX_OBLIGATIONS {
-                state.obligations.push(VerificationObligation {
-                    id: id.to_string(),
-                    statement: stmt.to_string(),
-                    status: ObligationStatus::Failed,
-                    scope,
-                    probe_hash: None,
-                    watch_files: watch_snapshot,
-                    artifact_digest: None,
-                    last_result: Some(obs),
-                    waiver_reason: None,
-                    challenge_count: 0,
-                    created_at: ts,
-                    updated_at: ts,
-                    rest: JsonMap::new(),
-                });
-            } else {
-                return Ok(None);
+            (
+                id,
+                statement,
+                ObligationStatus::Failed,
+                compact_failure_line(output),
+            )
+        } else {
+            self.unverified_files.clear();
+            if self.code_edits == CodeEdits::Unchecked {
+                self.code_edits = CodeEdits::Checked;
             }
-            return Ok(Some(self.finalize_mutation(ts, session)?));
-        }
+            (
+                AMBIENT_LAST_CHECK_ID,
+                "Passively observed post-edit check",
+                ObligationStatus::Passed,
+                "ambient check passed".to_string(),
+            )
+        };
 
-        // Clean passing check after workspace edits: clear unverified-edit debt and mark ambient checks green.
-        self.unverified_files.clear();
+        // Unlike explicit receipts, a passive observation only earns a revision
+        // if something other than the time of observation has changed.
         let state = self.ensure_state_mut(ts);
-        if let Some(existing) = state
-            .obligations
-            .iter_mut()
-            .find(|o| o.id == AMBIENT_LAST_CHECK_ID)
-        {
-            if existing.status != ObligationStatus::Waived {
-                existing.status = ObligationStatus::Passed;
-                existing.scope = scope;
-                existing.watch_files.clone_from(&watch_snapshot);
-                existing.last_result = Some("ambient check passed".to_string());
-                existing.updated_at = ts;
+        let mut changed = false;
+        if let Some(item) = state.obligations.iter_mut().find(|o| o.id == id) {
+            let new_watches = !watch_snapshot.is_empty()
+                && (item.watch_files.len() != watch_snapshot.len()
+                    || watch_snapshot.iter().any(|p| !item.watch_files.contains(p)));
+            if item.status != ObligationStatus::Waived
+                && (item.status != status
+                    || item.scope != scope
+                    || item.last_result.as_deref() != Some(observation.as_str())
+                    || new_watches)
+            {
+                item.status = status;
+                item.scope = scope;
+                item.last_result = Some(observation);
+                if new_watches {
+                    item.watch_files.clone_from(&watch_snapshot);
+                }
+                item.updated_at = ts;
+                changed = true;
             }
         } else if state.obligations.len() < VERIFICATION_MAX_OBLIGATIONS {
             state.obligations.push(VerificationObligation {
-                id: AMBIENT_LAST_CHECK_ID.to_string(),
-                statement: "Passively observed post-edit check".to_string(),
-                status: ObligationStatus::Passed,
+                id: id.to_string(),
+                statement: statement.to_string(),
+                status,
                 scope,
                 probe_hash: None,
                 watch_files: watch_snapshot.clone(),
                 artifact_digest: None,
-                last_result: Some("ambient check passed".to_string()),
+                last_result: Some(observation),
                 waiver_reason: None,
                 challenge_count: 0,
                 created_at: ts,
                 updated_at: ts,
                 rest: JsonMap::new(),
             });
+            changed = true;
         }
-        // Only a real (non-mock) passing post-edit check resolves a passively captured initial repro.
-        if scope == CheckScope::Real {
+        // A real pass can still resolve the initial repro even if last_check
+        // itself was unchanged, waived, or could not be added to a full ledger.
+        if !failed && scope == CheckScope::Real {
             if let Some(repro) = state
                 .obligations
                 .iter_mut()
-                .find(|o| o.id == AMBIENT_INITIAL_REPRO_ID)
+                .find(|o| o.id == AMBIENT_INITIAL_REPRO_ID && o.status.is_open())
             {
-                if repro.status.is_open() {
-                    repro.status = ObligationStatus::Passed;
-                    repro.scope = CheckScope::Real;
-                    repro.watch_files = watch_snapshot;
-                    repro.last_result = Some("post-edit real check passed".to_string());
-                    repro.updated_at = ts;
-                }
+                repro.status = ObligationStatus::Passed;
+                repro.scope = CheckScope::Real;
+                repro.watch_files = watch_snapshot;
+                repro.last_result = Some("post-edit real check passed".to_string());
+                repro.updated_at = ts;
+                changed = true;
             }
+        }
+        if !changed {
+            return Ok(None);
         }
         Ok(Some(self.finalize_mutation(ts, session)?))
     }
@@ -1359,6 +1481,143 @@ mod tests {
             ObligationStatus::Waived
         );
         assert!(driver.open_obligation_summary().is_none());
+    }
+
+    fn observe_check(
+        driver: &mut VerificationDriver,
+        output: &str,
+        session: Option<&mut SessionManager>,
+    ) {
+        driver
+            .observe_repl_execution(
+                "assert solve()",
+                output,
+                /*is_error*/ false,
+                /*had_kernel_error*/ false,
+                session,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn extensionless_workspace_files_count_only_if_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("configure");
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(!is_code_file(path.to_str().unwrap()));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_code_file(path.to_str().unwrap()));
+    }
+
+    #[test]
+    fn failed_ambient_gate_is_bounded_by_both_revision_and_user_request() {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let source = ["src/solver.py".to_string()];
+        driver.observe_file_writes(&source, None).unwrap();
+        observe_check(&mut driver, "AssertionError: original", None);
+        let Some(pa_agent::types::AgentMessage::Custom(row)) = driver.take_stop_gate() else {
+            panic!("expected hidden follow-up");
+        };
+        assert_eq!(row.payload["display"], false);
+        assert!(driver.take_stop_gate().is_none());
+
+        driver.begin_request();
+        driver.observe_file_writes(&source, None).unwrap();
+        assert!(driver.take_stop_gate().is_none(), "same failed revision");
+        observe_check(&mut driver, "AssertionError: changed failure", None);
+        assert!(driver.take_stop_gate().is_some());
+        observe_check(&mut driver, "AssertionError: failed again", None);
+        assert!(driver.take_stop_gate().is_none(), "no retry loop");
+    }
+
+    #[test]
+    fn documentation_edits_only_gate_explicit_watches_on_the_coordinator() {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let docs = ["README.md".to_string()];
+        driver
+            .observe_file_writes(&["solver.py".to_string(), docs[0].clone()], None)
+            .unwrap();
+        observe_check(&mut driver, "ok", None);
+        driver.observe_file_writes(&docs, None).unwrap();
+        assert_eq!(driver.current().unwrap().counts.stale, 1);
+        assert!(driver.take_stop_gate().is_none());
+
+        driver
+            .declare(
+                &json!({"id": "examples", "statement": "Examples run", "watchFiles": docs}),
+                None,
+            )
+            .unwrap();
+        driver
+            .record(&json!({"id": "examples", "passed": true}), None)
+            .unwrap();
+        driver.observe_file_writes(&docs, None).unwrap();
+        driver.set_coordinator(/*is_coordinator*/ false);
+        assert!(driver.take_stop_gate().is_none());
+        driver.set_coordinator(/*is_coordinator*/ true);
+        let Some(pa_agent::types::AgentMessage::Custom(row)) = driver.take_stop_gate() else {
+            panic!("expected follow-up for explicit documentation watch");
+        };
+        let text = row.payload["content"].as_str().unwrap();
+        assert!(
+            text.contains("examples")
+                && text.contains("README.md")
+                && !text.contains(AMBIENT_LAST_CHECK_ID)
+        );
+    }
+
+    #[test]
+    fn passive_repeats_only_commit_changes_to_the_check_or_its_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::persisted(dir.path(), dir.path());
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let source = ["src/solver.py".to_string()];
+        driver
+            .observe_file_writes(&source, Some(&mut session))
+            .unwrap();
+        for _ in 0..2 {
+            observe_check(&mut driver, "", Some(&mut session));
+        }
+        for _ in 0..2 {
+            driver
+                .observe_file_writes(&source, Some(&mut session))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            observe_check(&mut driver, "AssertionError", Some(&mut session));
+        }
+        driver
+            .observe_file_writes(&["src/extra.py".to_string()], Some(&mut session))
+            .unwrap();
+        observe_check(&mut driver, "AssertionError", Some(&mut session));
+        session.flush_now().unwrap();
+        let log = std::fs::read_to_string(session.get_session_file().unwrap()).unwrap();
+        let history: Vec<_> = log
+            .lines()
+            .filter_map(|line| {
+                let FileEntry::Custom { payload, .. } = serde_json::from_str(line).unwrap() else {
+                    return None;
+                };
+                let state = parse_persisted_verification_state(&payload.data.unwrap())
+                    .unwrap()
+                    .state
+                    .unwrap();
+                let check = &state.obligations[0];
+                Some((state.revision, check.status, check.watch_files.len()))
+            })
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (1, ObligationStatus::Passed, 1),
+                (2, ObligationStatus::Stale, 1),
+                (3, ObligationStatus::Failed, 1),
+                (4, ObligationStatus::Failed, 2),
+            ]
+        );
     }
 
     #[test]
