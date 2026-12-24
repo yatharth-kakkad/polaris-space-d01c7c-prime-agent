@@ -137,6 +137,229 @@ class VerifyApiUnitTest(unittest.TestCase):
         self.assertEqual(len(verdict["counterexamples"]), 1)
         self.assertEqual(verdict["counterexamples"][0]["input"], "w=[7]")
 
+    def test_contract_challenge_checks_conventions_and_proposed_tests(self) -> None:
+        prompt = build_clean_room_prompt(
+            "Compute the distance between points of different dimensions.",
+            {"assumptions": "Missing coordinates are zero.", "test plan": ["empty", "singleton"]},
+            focus="Coordinate ordering",
+            mode="contract",
+        )
+        for fragment in (
+            "## Contract Challenge",
+            "Missing coordinates are zero.",
+            "empty",
+            "singleton",
+            "Coordinate ordering",
+            "conventions",
+            "boundary",
+            "concrete",
+            "rlm.verify.expect",
+            "missing planned tests as counterexamples",
+            "not run",
+        ):
+            self.assertIn(fragment, prompt)
+        self.assertNotIn("## Artifact Challenge", prompt)
+        self.assertIn("Do not inspect repository files", prompt)
+
+    def test_artifact_challenge_checks_implementation_and_test_oracles(self) -> None:
+        diff = "diff --git a/math.py b/math.py\n@@ -1 +1 @@\n- return 0\n+ return 1"
+        prompt = build_clean_room_prompt("Return zero for empty input.", {"diff": diff}, mode="artifact")
+        for fragment in (
+            "## Artifact Challenge",
+            diff,
+            "concrete",
+            "sibling",
+            "callers",
+            "invariants",
+            "circular",
+            "weak assertions",
+        ):
+            self.assertIn(fragment, prompt)
+        self.assertNotIn("## Contract Challenge", prompt)
+
+    def test_auto_mode_distinguishes_contracts_from_artifacts(self) -> None:
+        cases = [
+            (None, "Contract"),
+            ({"assumptions": "zero padded", "edge cases": ["empty", "one point"]}, "Contract"),
+            ({"assumptions": "zero padded", "output": "a scalar"}, "Contract"),
+            ("Assume zero padding; test empty and singleton inputs.", "Contract"),
+            ("Assumptions:\n- return zero for an empty list\n- assert x > 0", "Contract"),
+            ("Test plan:\n```python\nassert f([]) == 0\n```", "Contract"),
+            ("Draft contract\nAssumptions:\n- return zero", "Contract"),
+            ("x = y", "Contract"),
+            ({"test plan": "assert solve([]) == 0"}, "Contract"),
+            ({"proposed_test_plan": "def test_empty(): assert solve([]) == 0"}, "Contract"),
+            ("solution.py", "Artifact"),
+            (Path("src/solution.py"), "Artifact"),
+            ("C:\\tmp\\my solution.py", "Artifact"),
+            (["src/solution.py", "tests/test_solution.py"], "Artifact"),
+            ("diff --git a/solution.py b/solution.py\n@@ -1 +1 @@\n-x\n+y", "Artifact"),
+            ("-x = 1\n+x = 2", "Artifact"),
+            ("Assumptions:\n- zero padding\ndiff --git a/f.py b/f.py", "Artifact"),
+            ("def solve(items):\n    return sum(items)", "Artifact"),
+            ("def f(x):\n    # Assumptions: x is nonnegative\n    return x", "Artifact"),
+            ("```python\n# Assumptions: x >= 0\ndef f(x): return x\n```", "Artifact"),
+            ("print(solve([]))", "Artifact"),
+            ("```\nsolve([])\n```", "Artifact"),
+            ("FAILED tests/test_math.py::test_empty - AssertionError", "Artifact"),
+            ("stdout:\n42\nstderr:\nNone", "Artifact"),
+            ("output: 42", "Artifact"),
+            ("Assumptions:\noutput: 42", "Contract"),
+            ({"stdout": "42"}, "Artifact"),
+            ({"result": "42"}, "Artifact"),
+            ({"diff": "+ return 1"}, "Artifact"),
+            ({"assumptions": "zero padded", "diff": "+ return 1"}, "Artifact"),
+            ({"assumptions": "zero padded", "solution.py": "def f(): return 1"}, "Artifact"),
+            ({"test_plan": ["empty"], "stdout": "AssertionError: 42"}, "Artifact"),
+            ({"solution.py": "return 1"}, "Artifact"),
+        ]
+        for artifacts, expected in cases:
+            with self.subTest(artifacts=artifacts):
+                prompt = build_clean_room_prompt("spec", artifacts)
+                self.assertIn(f"## {expected} Challenge", prompt)
+
+        # Explicit modes are the escape hatch for inherently ambiguous inputs.
+        self.assertIn(
+            "## Contract Challenge",
+            build_clean_room_prompt("spec", "solution.py", mode="contract"),
+        )
+        self.assertIn(
+            "## Artifact Challenge",
+            build_clean_room_prompt("spec", "An otherwise ambiguous output", mode="artifact"),
+        )
+
+    def test_challenge_without_artifacts_is_clean_room_contract_review(self) -> None:
+        fake_handle = SimpleNamespace(name="verify-check-1", rlm_child_id="sub-123", model="test/model")
+
+        async def exercise() -> None:
+            with (
+                patch.object(
+                    rlm,
+                    "host_request",
+                    new=AsyncMock(return_value={"challengeRuns": 1, "private": "SECRET_LEDGER"}),
+                ) as mock_host,
+                patch.object(rlm, "spawn", new=AsyncMock(return_value=fake_handle)) as mock_spawn,
+                patch.object(rlm, "collect", new=AsyncMock()) as mock_collect,
+            ):
+                result = await rlm.verify.challenge("Raw problem specification", wait=False)
+                prompt = mock_spawn.await_args.args[0]
+                self.assertIn("## Contract Challenge", prompt)
+                self.assertIn("Raw problem specification", prompt)
+                self.assertNotIn("SECRET_LEDGER", prompt)
+                self.assertEqual(
+                    mock_host.await_args.args, ("verify_challenge_begin", {"overrideLimit": False})
+                )
+                mock_collect.assert_not_awaited()
+                self.assertEqual(result["status"], "running")
+                self.assertIs(result["handle"], fake_handle)
+
+                await rlm.verify.challenge("spec", "solution.py", mode="contract", wait=False)
+                self.assertIn("## Contract Challenge", mock_spawn.await_args.args[0])
+                await rlm.verify.challenge("spec", {"assumptions": "x"}, mode="artifact", wait=False)
+                self.assertIn("## Artifact Challenge", mock_spawn.await_args.args[0])
+
+        asyncio.run(exercise())
+
+    def test_invalid_challenge_mode_does_not_consume_budget(self) -> None:
+        async def exercise() -> None:
+            with (
+                patch.object(rlm, "host_request", new=AsyncMock()) as mock_host,
+                patch.object(rlm, "spawn", new=AsyncMock()) as mock_spawn,
+            ):
+                with self.assertRaisesRegex(ValueError, "mode"):
+                    await rlm.verify.challenge("spec", "solution.py", mode="invalid")
+                mock_host.assert_not_awaited()
+                mock_spawn.assert_not_awaited()
+
+        asyncio.run(exercise())
+
+    def test_artifact_challenge_needs_a_target_before_consuming_budget(self) -> None:
+        async def exercise() -> None:
+            with (
+                patch.object(rlm, "host_request", new=AsyncMock()) as mock_host,
+                patch.object(rlm, "spawn", new=AsyncMock()) as mock_spawn,
+            ):
+                for missing in (None, "", "  ", [], {}, [" ", ""], {"path": ""}, {"diff": ""}):
+                    with self.subTest(artifacts=missing), self.assertRaisesRegex(ValueError, "artifact"):
+                        await rlm.verify.challenge("spec", missing, mode="artifact")
+                mock_host.assert_not_awaited()
+                mock_spawn.assert_not_awaited()
+
+                await rlm.verify.challenge("spec", {"solution.py": ""}, mode="artifact", wait=False)
+                mock_host.assert_awaited_once()
+                # Existing positional calls still work when an inferred artifact is empty.
+                await rlm.verify.challenge("spec", {"diff": ""}, wait=False)
+                self.assertEqual(mock_host.await_count, 2)
+
+        asyncio.run(exercise())
+
+    def test_challenge_runs_through_the_real_repl_host_protocol(self) -> None:
+        try:
+            from test_repl import ReplProcess, stream_text, wait_for_host_request
+        except ImportError:
+            from test.test_repl import ReplProcess, stream_text, wait_for_host_request
+
+        repl = ReplProcess()
+        self.addCleanup(repl.close)
+        repl.ready()
+        cases = [
+            (
+                "early",
+                "import rlm; result = await rlm.verify.challenge("
+                "'Raw spec', {'assumptions': 'zero padded'}, mode='contract', wait=False); "
+                "print(result['status'])",
+                "## Contract Challenge",
+                "running",
+            ),
+            (
+                "late",
+                "import rlm; result = await rlm.verify.challenge("
+                "'Return zero for empty input', {'diff': '+ return 1'}, mode='artifact'); "
+                "print(result['verdict'], result['counterexamples'][0]['input'])",
+                "## Artifact Challenge",
+                "falsified []",
+            ),
+        ]
+        for run_num, (cell, code, heading, output) in enumerate(cases, 1):
+            with self.subTest(cell=cell):
+                repl.send({"type": "execute", "id": cell, "code": code})
+                begin = wait_for_host_request(repl, [])
+                self.assertEqual(begin["data"]["type"], "verify_challenge_begin")
+                repl.send({"type": "host_reply", "id": begin["id"], "data": {
+                    "status": "ok", "result": {"challengeRuns": run_num, "private": "SECRET_LEDGER"},
+                }})
+
+                spawn = wait_for_host_request(repl, [])
+                self.assertEqual(spawn["data"]["type"], "rlm.run")
+                self.assertIn(heading, spawn["data"]["prompt"])
+                self.assertNotIn("SECRET_LEDGER", spawn["data"]["prompt"])
+                self.assertNotIn("model", spawn["data"]["kwargs"])
+                repl.send({"type": "host_reply", "id": spawn["id"], "data": {
+                    "status": "ok", "result": {
+                        "rlm_child_id": f"sub-{run_num}", "name": f"verify-check-{run_num}",
+                        "session_dir": "/tmp", "model": "test/model",
+                    },
+                }})
+
+                if cell == "late":
+                    collect = wait_for_host_request(repl, [])
+                    self.assertEqual(collect["data"]["type"], "rlm.collect")
+                    verdict = (
+                        '{"verdict":"falsified","counterexamples":'
+                        '[{"input":"[]","expected":"0","observed":"1"}]}'
+                    )
+                    repl.send({"type": "host_reply", "id": collect["id"], "data": {
+                        "status": "ok", "result": {"results": [{
+                            "rlm_child_id": f"sub-{run_num}", "status": "done", "settled": True,
+                            "answer_text": verdict,
+                        }]},
+                    }})
+                events = repl.until_done(cell)
+                self.assertEqual(events[-1]["status"], "ok")
+                self.assertIn(output, stream_text(events, "stdout"))
+
+        self.assertEqual(repl.shutdown(), 0)
+
     def test_challenge_calls_budget_gate_and_collects_verdict(self) -> None:
         fake_handle = SimpleNamespace(
             name="verify-repro-1",
@@ -156,17 +379,34 @@ class VerifyApiUnitTest(unittest.TestCase):
 
         async def exercise() -> dict:
             with (
-                patch.object(rlm, "host_request", new=AsyncMock(side_effect=fake_host)),
+                patch.object(rlm, "host_request", new=AsyncMock(side_effect=fake_host)) as mock_host,
                 patch.object(rlm, "spawn", new=AsyncMock(return_value=fake_handle)) as mock_spawn,
-                patch.object(rlm, "collect", new=AsyncMock(return_value=[fake_result])),
+                patch.object(rlm, "collect", new=AsyncMock(return_value=[fake_result])) as mock_collect,
             ):
                 res = await rlm.verify.challenge(
                     "Function must accept both DataFrame and ndarray.",
                     ["solution.py"],
+                    focus="Empty inputs",
                     obligation="repro",
+                    name="verify-repro-1",
+                    thinking="high",
+                    cwd="/tmp/example",
+                    timeout_ms=1234,
+                    override_limit=True,
                 )
                 # Confirm model is NOT forced so session settings govern.
                 self.assertNotIn("model", mock_spawn.call_args.kwargs)
+                self.assertIn("## Artifact Challenge", mock_spawn.await_args.args[0])
+                self.assertIn("Empty inputs", mock_spawn.await_args.args[0])
+                self.assertEqual(
+                    mock_spawn.await_args.kwargs,
+                    {"name": "verify-repro-1", "thinking": "high", "cwd": "/tmp/example"},
+                )
+                self.assertEqual(
+                    mock_host.await_args.args,
+                    ("verify_challenge_begin", {"overrideLimit": True, "obligationId": "repro"}),
+                )
+                self.assertEqual(mock_collect.await_args.kwargs, {"timeout_ms": 1234})
                 return res
 
         out = asyncio.run(exercise())

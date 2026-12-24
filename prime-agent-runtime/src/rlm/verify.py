@@ -10,10 +10,10 @@ Two composable primitives:
    separate real-runtime checks from mocks, and invalidate passing checks when
    watched files change.
 2. Single-shot blind clean-room challenge (`challenge`):
-   spawns a fresh, zero-CoT child given only the verbatim spec and candidate
-   artifact(s) to construct concrete executable counterexamples or surface
-   uncontracted spec ambiguities — bounded per obligation/session so agents
-   never get stuck in ping-pong loops.
+   spawns a fresh child given the raw spec and either a proposed test contract
+   or candidate artifact(s), without the author's reasoning, to find concrete
+   counterexamples or spec ambiguities. Challenges are bounded per
+   obligation/session so agents never get stuck in ping-pong loops.
 """
 
 from __future__ import annotations
@@ -316,39 +316,213 @@ async def clear() -> dict[str, Any]:
     return await host_request("verify_clear", {})
 
 
-def _format_artifacts_block(artifacts: str | Sequence[str] | Mapping[str, str]) -> str:
-    if isinstance(artifacts, str):
+_ChallengeArtifacts = (
+    str | os.PathLike[str] | Sequence[str | os.PathLike[str]] | Mapping[str, Any] | None
+)
+_ARTIFACT_LABELS = {
+    "artifact", "artifacts", "code", "diff", "file", "files", "implementation",
+    "patch", "path", "paths", "source", "stderr", "stdout", "test_file",
+}
+_CONTRACT_LABELS = {
+    "assumption", "assumptions", "base_assumptions", "edge_case_plan", "edge_cases",
+    "invariant", "invariants", "plan", "planned_edge_cases", "planned_tests",
+    "proposed_assumptions", "proposed_invariants", "proposed_test_plan", "proposed_tests",
+    "test_cases", "test_plan", "tests",
+}
+_OUTPUT_LABELS = {"output", "outputs", "result", "results"}
+
+
+def _normalize_label(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(value).lower()).strip("_")
+
+
+def _looks_like_path(value: Any) -> bool:
+    if isinstance(value, os.PathLike):
+        return True
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or "\n" in text or "\r" in text:
+        return False
+    if text.startswith(("/", "./", "../", "~/")) or re.match(r"^[A-Za-z]:[/\\]", text):
+        return True
+    if re.fullmatch(r"[A-Za-z0-9_.@~+\\/:-]+", text) and (
+        "/" in text
+        or "\\" in text
+        or re.search(r"\.[A-Za-z][A-Za-z0-9_]{0,15}$", text)
+        or text in {"Makefile", "Dockerfile"}
+    ):
+        return True
+    try:
+        return len(text) <= 1024 and Path(text).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _looks_like_artifact(value: Any) -> bool:
+    """Infer from recognizable paths, diffs, code, or labeled artifact data."""
+    if isinstance(value, os.PathLike):
+        return True
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return False
+        if re.search(
+            r"(?m)^(?:diff --git |Index: |--- (?:a/|/dev/null)|"
+            r"\+\+\+ (?:b/|/dev/null)|@@(?:\s|$))",
+            text,
+        ) or re.search(r"(?im)^[ \t]*(?:stdout|stderr)[ \t]*:", text):
+            return True
+        heading = re.search(
+            r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?(?:proposed[ _-]+)?"
+            r"(?:assumptions?|invariants?|test[ _-]+plan|planned[ _-]+tests?|edge[ _-]+cases?)"
+            r"[ \t]*(?::|$)",
+            text,
+        )
+        markers = [
+            re.search(
+                r"(?m)^(?:[+-]\s*(?:return|def|class|fn|let|assert)\b|"
+                r"(?:-[^\n]*\n)+\+(?!\+\+)|(?:\+[^\n]*\n)+-(?!--)|"
+                r"```(?:(?:diff|patch|python|py|rust|rs|javascript|js|typescript|ts)\b|[ \t]*(?:\n|$)))",
+                text,
+            ),
+            re.search(
+                r"(?m)^\s*(?:(?:async\s+)?def\s+\w+\s*\(|class\s+\w+|"
+                r"(?:pub\s+)?(?:async\s+)?fn\s+\w+|impl(?:<[^>]+>)?\s+\w+|"
+                r"function\s+\w+|(?:from\s+\S+\s+import|import\s+)|"
+                r"(?:return|raise)\s+|(?:let|const|var)\s+\w+\s*=|"
+                r"(?:print|println!|console\.log)\s*\(|"
+                r"Traceback \(most recent call last\):|FAILED\s+\S+)",
+                text,
+            ),
+            re.search(r"(?im)^[ \t]*(?:output|result)[ \t]*:", text),
+        ]
+        first_marker = min((match.start() for match in markers if match), default=None)
+        if heading and (first_marker is None or heading.start() < first_marker):
+            return False
+        if first_marker is not None:
+            return True
+        return _looks_like_path(text)
+    if isinstance(value, Mapping):
+        labels = {_normalize_label(key) for key in value}
+        if labels & _ARTIFACT_LABELS:
+            return True
+        if any(
+            _looks_like_path(key)
+            for key in value
+            if _normalize_label(key) not in _CONTRACT_LABELS
+        ):
+            return True
+        if labels & _CONTRACT_LABELS:
+            return False
+        if labels & _OUTPUT_LABELS:
+            return True
+        return any(
+            _looks_like_artifact(key) or _looks_like_artifact(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, Sequence):
+        return any(_looks_like_artifact(item) for item in value)
+    return False
+
+
+def _has_artifact_target(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, os.PathLike):
+        return bool(os.fspath(value).strip())
+    if isinstance(value, Mapping):
+        generic_labels = _ARTIFACT_LABELS | _CONTRACT_LABELS | _OUTPUT_LABELS
+        return any(
+            (_normalize_label(key) not in generic_labels and _looks_like_path(key))
+            or _has_artifact_target(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, Sequence):
+        return any(_has_artifact_target(item) for item in value)
+    return value is not None
+
+
+def _format_artifacts_block(artifacts: _ChallengeArtifacts) -> str:
+    if artifacts is None:
+        return "_None supplied._"
+    if isinstance(artifacts, (str, os.PathLike)):
         return f"- {artifacts}"
     if isinstance(artifacts, Mapping):
         parts: list[str] = []
         for label, content in artifacts.items():
+            if not isinstance(content, str):
+                content = json.dumps(content, ensure_ascii=False, indent=2, default=str)
             parts.append(f"### {label}\n```\n{content}\n```")
         return "\n\n".join(parts)
     if isinstance(artifacts, Sequence):
         return "\n".join(f"- {item}" for item in artifacts)
-    raise TypeError("artifacts must be a path string, sequence of paths, or {label: content} mapping.")
+    raise TypeError("artifacts must be None, a string or path, a sequence, or a mapping.")
 
 
 def build_clean_room_prompt(
     spec: str,
-    artifacts: str | Sequence[str] | Mapping[str, str],
+    artifacts: _ChallengeArtifacts = None,
     *,
     focus: str | None = None,
+    mode: str = "auto",
 ) -> str:
-    """Build a strictly isolated, domain-general single-shot falsification brief.
+    """Build an early contract or late artifact review without the author's reasoning.
 
-    Never includes the coordinator's chain-of-thought, prior plan, or self-authored tests.
+    Auto mode uses input-shape heuristics; choose an explicit mode when ambiguous.
+    Artifact mode needs a non-empty target. Supply the raw spec and a concise
+    contract or artifact, not chain-of-thought.
     """
+    if mode not in ("auto", "contract", "artifact"):
+        raise ValueError("mode must be 'auto', 'contract', or 'artifact'.")
+    selected_mode = mode
+    if mode == "auto":
+        selected_mode = "artifact" if _looks_like_artifact(artifacts) else "contract"
+    if selected_mode == "artifact" and not _has_artifact_target(artifacts):
+        if mode == "artifact":
+            raise ValueError("artifact mode requires a non-empty artifact or path.")
+        selected_mode = "contract"
     sections = [
         "You are a blind, independent clean-room verifier.",
-        "You have ONLY the specification and the candidate artifact(s) below — none of the author's reasoning or self-tests.",
+        "Start ONLY with the specification, supplied material, and focus below. "
+        "Do not consult the parent's messages, shared board, or reasoning.",
         "",
         "## Specification",
         spec.strip(),
-        "",
-        "## Candidate Artifacts",
-        _format_artifacts_block(artifacts),
     ]
+    if selected_mode == "contract":
+        sections.extend(
+            [
+                "",
+                "## Proposed Assumptions and Test Plan",
+                _format_artifacts_block(artifacts),
+                "",
+                "## Contract Challenge",
+                "Do not inspect repository files or an implementation; "
+                "independent small calculations are fine.",
+                "Find unstated or ambiguous mathematical, API, and library conventions, "
+                "and missing degenerate, boundary, or adversarial input shapes.",
+                "Give concrete falsifying test cases and spec-derived expected results "
+                "to lock into rlm.verify.expect before implementation. "
+                "Report missing planned tests as counterexamples with observed 'not run'; "
+                "do not claim the implementation failed.",
+            ]
+        )
+    else:
+        sections.extend(
+            [
+                "",
+                "## Candidate Artifacts",
+                _format_artifacts_block(artifacts),
+                "",
+                "## Artifact Challenge",
+                "Inspect the supplied artifact or diff, reading file paths, and find concrete failing "
+                "inputs or tests against the actual code. Inspect relevant sibling methods, callers, "
+                "and state invariants for missed paths.",
+                "Check existing tests for circular or weak assertions; "
+                "derive an independent oracle from the specification, not from the implementation.",
+            ]
+        )
     if focus and focus.strip():
         sections.extend(["", "## Narrow Focus", focus.strip()])
     sections.extend(
@@ -356,11 +530,15 @@ def build_clean_room_prompt(
             "",
             "## Single-Shot Protocol (Strict)",
             "1. Read-only: do NOT edit or modify repository files.",
-            "2. Construct small, fast, independent checks to try to FALSIFY the candidate against the specification: edge/boundary inputs, unassumed input types or shapes, independent alternative calculations or manufactured exact cases, structural invariants, and real unmocked execution boundaries.",
-            "3. Verify your own counterexample oracle before reporting it. Do not invent requirements absent from the specification.",
-            "4. If two valid interpretations diverge only because the specification omits a convention, do NOT guess or spin — stop and report `verdict: \"ambiguous\"` with the exact gap.",
-            "5. Output ONLY a single JSON object as your final assistant message (and finish immediately — no multi-turn debate):",
-            '   `{"verdict": "falsified" | "ambiguous" | "held", "counterexamples": [{"input": "...", "expected": "...", "observed": "..."}], "ambiguities": ["..."], "checks_run": ["..."]}`',
+            "2. Verify each oracle against the specification; "
+            "do not invent requirements or give vague style commentary.",
+            "3. If interpretations diverge because a convention is unspecified, "
+            "report verdict 'ambiguous' and the exact gap rather than guessing.",
+            "4. Choose verdict 'falsified', 'ambiguous', or 'held' and output ONLY one "
+            "JSON object; finish immediately, without debate:",
+            '   `{"verdict": "...", "counterexamples": [{"input": "...", '
+            '"expected": "...", "observed": "..."}], "ambiguities": ["..."], '
+            '"checks_run": ["..."]}`',
         ]
     )
     return "\n".join(sections)
@@ -411,10 +589,11 @@ def parse_challenge_verdict(text: str | None) -> dict[str, Any]:
 
 async def challenge(
     spec: str,
-    artifacts: str | Sequence[str] | Mapping[str, str],
+    artifacts: _ChallengeArtifacts = None,
     *,
     focus: str | None = None,
     obligation: str | None = None,
+    mode: str = "auto",
     name: str | None = None,
     thinking: str | None = None,
     cwd: str | None = None,
@@ -424,6 +603,11 @@ async def challenge(
 ) -> dict[str, Any]:
     """Spawn a single-shot, blind clean-room challenger to hunt for concrete counterexamples.
 
+    Use `mode="contract"` before implementing to challenge assumptions and planned
+    tests, or `mode="artifact"` to challenge a candidate implementation. `"auto"`
+    infers from the supplied material; set the mode explicitly if it is ambiguous.
+    Pass only the raw spec and concise plan or artifacts, not chain-of-thought.
+
     Strictly bounded per obligation and per session on the host to prevent runaway
     agent-to-agent loops. Parent always adjudicates any returned counterexample locally.
     """
@@ -432,6 +616,7 @@ async def challenge(
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("spec must be a non-empty string.")
 
+    prompt = build_clean_room_prompt(spec, artifacts, focus=focus, mode=mode)
     begin_payload: dict[str, Any] = {"overrideLimit": bool(override_limit)}
     if obligation is not None and obligation.strip():
         begin_payload["obligationId"] = obligation.strip()
@@ -441,7 +626,6 @@ async def challenge(
     child_name = (name or "").strip() or (
         f"verify-{obligation.strip()[:24]}-{run_num}" if obligation else f"verify-check-{run_num}"
     )
-    prompt = build_clean_room_prompt(spec, artifacts, focus=focus)
     handle = await spawn(prompt, name=child_name, thinking=thinking, cwd=cwd)
     if not wait:
         return {
