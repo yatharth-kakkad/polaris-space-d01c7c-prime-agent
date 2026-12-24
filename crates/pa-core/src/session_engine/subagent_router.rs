@@ -40,7 +40,7 @@ pub const MODEL_BENCHMARKS_FILENAME: &str = "model-benchmarks.json";
 const MAX_BENCHMARKS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum number of characters from the subagent task prompt sent to the router.
-const MAX_TASK_PROMPT_CHARS: usize = 1_200;
+const MAX_TASK_PROMPT_CHARS: usize = 3_000;
 
 /// Maximum characters retained for the optional routing reason string.
 const MAX_REASON_CHARS: usize = 160;
@@ -65,9 +65,32 @@ const DEFAULT_OPENROUTER_DECISIONS_BASE_URL: &str = "https://openrouter.ai";
 /// `"openrouter"` API key is present (without a direct `"typesafe"` key).
 const DEFAULT_OPENROUTER_JEV_MODEL_ID: &str = "typesafe/jev-1.16";
 
-/// Instructions sent to TypeSafe Jev's `/v1/systemone` choice question.
-const TYPESAFE_ROUTE_INSTRUCTIONS: &str = "Select the best subagent model for this task based on \
-complexity, specialty, tier (HIGH/MID/LOW), capabilities, cost, and benchmark profile.";
+/// Instructions for Stage 1 (tier budgeting) in the single-shot System One / Decisions request.
+const TYPESAFE_TIER_INSTRUCTIONS: &str = "Choose the MINIMUM sufficient cost/capability tier for \
+this subagent task. Be strictly cost-conscious: default to 'low' or 'mid'. Reserve 'high' ONLY \
+as a rare exception when the core task is genuinely irreducible, deeply subtle work (e.g. \
+cryptographic/auth exploits, kernel/daemon deadlock & race proofs, cross-process wire protocol \
+invariants, or novel system architecture) that a strong mid-tier model would miss. Standard \
+code/UI/docs/scripts/CLI/packaging audits, read-only scans, tests, and routine sub-tasks belong \
+in 'low' or 'mid' even if boilerplate guidelines mention security or red-teaming.";
+
+const TIER_CRITERION_LOW: &str = "Routine, mechanical, or bounded read-only work: docs/README/\
+changelog checks, scripts/packaging/release audits, CLI/TUI flag checks, simple lookups, \
+file/log counting, formatting, boilerplate edits, or straightforward summaries.";
+
+const TIER_CRITERION_MID: &str = "Standard substantive engineering or research: UI/React/CSS/\
+panel audits, state-store/desktop-feature reviews, web/literature research, writing unit tests, \
+targeted bug fixes, or single-subsystem code/API audits (e.g. write/spaces/artifacts/skills/\
+python runtime).";
+
+const TIER_CRITERION_HIGH: &str = "RARE — genuinely hard, subtle, or high-stakes core work ONLY: \
+core daemon concurrency/locking/deadlock/process-lifecycle audits, cross-repo binary/IPC/\
+wire-protocol seam invariants, remote-relay/auth/sandbox security surfaces, or complex \
+multi-subsystem architecture/formal proofs.";
+
+/// Instructions for Stage 2 (within-tier model affinity) in the same single-shot request.
+const TYPESAFE_WITHIN_TIER_INSTRUCTIONS: &str = "Pick the single best model WITHIN this tier for \
+this task's specialty (coding vs reasoning vs long-context/vision/knowledge vs cost).";
 
 /// System prompt for the one-shot `pa_ai::complete_simple` SSE router path.
 const SSE_ROUTER_SYSTEM_PROMPT: &str = "You are a fast subagent model router. Given a subagent \
@@ -188,39 +211,66 @@ impl BenchmarkSnapshot {
             _ => (None, trimmed),
         };
 
-        // 2. Alias lookup (`aliases.get(bare_id)` then `aliases.get(selector)`).
-        if let Some(target) = self
-            .get_alias(bare_id)
-            .or_else(|| self.get_alias(trimmed))
-        {
-            if let Some(scores) = self.get_model(target) {
-                return Some(scores);
+        // Build candidate bare-slug variants:
+        // - full bare id, leaf slug after last `/` (handles Fireworks `accounts/fireworks/models/...`),
+        // - Fireworks decimal-`p` normalized (`v4p1` -> `v4.1`, `5p3` -> `5.3`),
+        // - Gemini generation-stripped (`gemini-4-helium` -> `gemini-helium`),
+        // - plus date-suffix stripped forms (`-YYYYMMDD`, `-YYYY-MM-DD`, `-MMDD`).
+        fn push_unique(variants: &mut Vec<String>, v: String) {
+            if !v.is_empty() && !variants.iter().any(|e| e.eq_ignore_ascii_case(&v)) {
+                variants.push(v);
+            }
+        }
+        let mut variants: Vec<String> = Vec::new();
+        push_unique(&mut variants, bare_id.to_string());
+        if let Some((_, leaf)) = bare_id.rsplit_once('/') {
+            push_unique(&mut variants, leaf.to_string());
+        }
+        for v in variants.clone() {
+            let dot_norm = normalize_fireworks_p_decimals(&v);
+            if dot_norm != v {
+                push_unique(&mut variants, dot_norm);
+            }
+        }
+        for v in variants.clone() {
+            if let Some(gen_stripped) = strip_gemini_generation(&v) {
+                push_unique(&mut variants, gen_stripped);
+            }
+        }
+        for v in variants.clone() {
+            if let Some(stripped) = strip_trailing_date_suffix(&v) {
+                push_unique(&mut variants, stripped.to_string());
+            }
+            if let Some(stripped4) = strip_trailing_mmdd_suffix(&v) {
+                push_unique(&mut variants, stripped4.to_string());
             }
         }
 
-        // 3. Date-suffix stripped lookup (`-YYYY-MM-DD` / `-YYYYMMDD`).
-        if let Some(stripped_bare) = strip_trailing_date_suffix(bare_id) {
+        // 2. Direct alias & provider-scoped lookup across normalized variants.
+        for variant in &variants {
             if let Some(provider) = provider_opt {
-                let candidate_key = format!("{provider}/{stripped_bare}");
-                if let Some(scores) = self.get_model(&candidate_key) {
+                let key = format!("{provider}/{variant}");
+                if let Some(scores) = self.get_model(&key) {
                     return Some(scores);
                 }
             }
-            if let Some(target) = self.get_alias(stripped_bare) {
+            if let Some(target) = self.get_alias(variant).or_else(|| self.get_alias(trimmed)) {
                 if let Some(scores) = self.get_model(target) {
                     return Some(scores);
                 }
             }
-            if let Some(scores) = self.get_model(stripped_bare) {
-                return Some(scores);
-            }
-            if let Some(scores) = self.find_by_normalized_bare(provider_opt, stripped_bare) {
+            if let Some(scores) = self.get_model(variant) {
                 return Some(scores);
             }
         }
 
-        // Final check: match undated candidate against dated keys in `models`.
-        self.find_by_normalized_bare(provider_opt, bare_id)
+        // 3. Normalized bare-name scan across `models` (matches across providers e.g. fireworks -> deepseek/zhipuai).
+        for variant in &variants {
+            if let Some(scores) = self.find_by_normalized_bare(provider_opt, variant) {
+                return Some(scores);
+            }
+        }
+        None
     }
 
     fn get_model(&self, key: &str) -> Option<&ModelBenchmarkScores> {
@@ -272,6 +322,48 @@ impl BenchmarkSnapshot {
 
 /// Strip a trailing `-YYYY-MM-DD` or `-YYYYMMDD` date suffix from a model id.
 #[must_use]
+/// Replace Fireworks-style version decimals (`v4p1` -> `v4.1`, `5p3` -> `5.3`)
+/// only where `'p'` / `'P'` sits directly between two ASCII digits.
+fn normalize_fireworks_p_decimals(slug: &str) -> String {
+    let bytes = slug.as_bytes();
+    let mut out = String::with_capacity(slug.len());
+    for i in 0..bytes.len() {
+        if (bytes[i] == b'p' || bytes[i] == b'P')
+            && i > 0
+            && i + 1 < bytes.len()
+            && bytes[i - 1].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+        {
+            out.push('.');
+        } else {
+            out.push(bytes[i] as char);
+        }
+    }
+    out
+}
+
+/// Normalize `gemini-4-helium` -> `gemini-helium` (some benchmark feeds omit the generation digit).
+fn strip_gemini_generation(slug: &str) -> Option<String> {
+    let lower = slug.to_ascii_lowercase();
+    let rest = lower.strip_prefix("gemini-")?;
+    let (gen_part, tail) = rest.split_once('-')?;
+    if !gen_part.is_empty() && gen_part.chars().all(|c| c.is_ascii_digit()) && !tail.is_empty() {
+        Some(format!("gemini-{tail}"))
+    } else {
+        None
+    }
+}
+
+/// Strip a trailing `-MMDD` 4-digit snapshot suffix (e.g. `deepseek-v4.1-flash-1214` -> `deepseek-v4.1-flash`).
+fn strip_trailing_mmdd_suffix(slug: &str) -> Option<&str> {
+    let (prefix, suffix) = slug.rsplit_once('-')?;
+    if !prefix.is_empty() && suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
 pub fn strip_trailing_date_suffix(id: &str) -> Option<&str> {
     let bytes = id.as_bytes();
     // `-YYYY-MM-DD` (11 bytes)
@@ -497,13 +589,28 @@ fn format_cost(model: &Model) -> String {
 #[must_use]
 pub fn truncate_task_prompt(prompt: &str, max_chars: usize) -> String {
     let trimmed = prompt.trim();
-    let count = trimmed.chars().count();
-    if count <= max_chars {
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
         return trimmed.to_string();
     }
-    let keep = max_chars.saturating_sub(3);
-    let mut out: String = trimmed.chars().take(keep).collect();
-    out.push_str("...");
+    if max_chars <= 20 {
+        let keep = max_chars.saturating_sub(3);
+        let mut out: String = chars.into_iter().take(keep).collect();
+        out.push_str("...");
+        return out;
+    }
+    let sep = "\n...\n";
+    let avail = max_chars.saturating_sub(sep.len());
+    let head = (avail * 3) / 4;
+    let tail = avail.saturating_sub(head);
+    let mut out = String::with_capacity(max_chars + 8);
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
+    out.push_str(sep);
+    for ch in &chars[chars.len() - tail..] {
+        out.push(*ch);
+    }
     out
 }
 
@@ -574,7 +681,13 @@ pub fn build_routing_prompt(task_prompt: &str, candidates: &[RoutableCandidate])
     out
 }
 
-/// Build the JSON request body for TypeSafe AI's Jev `/v1/systemone` endpoint.
+/// Build a single-shot multi-question JSON request body for TypeSafe Jev
+/// (`/v1/systemone` and OpenRouter `/api/v1/decisions`):
+/// - `questions.tier` classifies task difficulty/cost tier (`low`/`mid`/`high`)
+///   without letting high-tier benchmark numbers bias tier budgeting.
+/// - `questions.pick_<tier>` (emitted for each tier with >=2 candidates) picks
+///   the best specialty model strictly within that tier.
+/// If only one tier is populated, emits a single `pick_<tier>` question directly.
 #[must_use]
 pub fn build_typesafe_route_request_body(
     jev_model: &str,
@@ -582,23 +695,74 @@ pub fn build_typesafe_route_request_body(
     candidates: &[RoutableCandidate],
 ) -> Value {
     let truncated = truncate_task_prompt(task_prompt, MAX_TASK_PROMPT_CHARS);
-    let mut criteria = serde_json::Map::new();
-    for candidate in candidates {
-        criteria.insert(
-            candidate.selector(),
-            Value::String(candidate.format_typesafe_criterion()),
+    let mut questions = serde_json::Map::new();
+
+    let populated_tiers: Vec<(SubagentTier, Vec<&RoutableCandidate>)> = [
+        SubagentTier::Low,
+        SubagentTier::Mid,
+        SubagentTier::High,
+    ]
+    .into_iter()
+    .filter_map(|tier| {
+        let group: Vec<&RoutableCandidate> =
+            candidates.iter().filter(|c| c.tier == tier).collect();
+        if group.is_empty() {
+            None
+        } else {
+            Some((tier, group))
+        }
+    })
+    .collect();
+
+    if populated_tiers.len() >= 2 {
+        let mut tier_criteria = serde_json::Map::new();
+        for (tier, _) in &populated_tiers {
+            let (key, desc) = match tier {
+                SubagentTier::Low => ("low", TIER_CRITERION_LOW),
+                SubagentTier::Mid => ("mid", TIER_CRITERION_MID),
+                SubagentTier::High => ("high", TIER_CRITERION_HIGH),
+            };
+            tier_criteria.insert(key.to_string(), Value::String(desc.to_string()));
+        }
+        questions.insert(
+            "tier".to_string(),
+            json!({
+                "type": "choice",
+                "instructions": TYPESAFE_TIER_INSTRUCTIONS,
+                "criteria": Value::Object(tier_criteria),
+            }),
         );
     }
+
+    for (tier, group) in &populated_tiers {
+        if group.len() >= 2 || populated_tiers.len() == 1 {
+            let mut model_criteria = serde_json::Map::new();
+            for candidate in group {
+                model_criteria.insert(
+                    candidate.selector(),
+                    Value::String(candidate.format_typesafe_criterion()),
+                );
+            }
+            let q_key = match tier {
+                SubagentTier::High => "pick_high",
+                SubagentTier::Mid => "pick_mid",
+                SubagentTier::Low => "pick_low",
+            };
+            questions.insert(
+                q_key.to_string(),
+                json!({
+                    "type": "choice",
+                    "instructions": TYPESAFE_WITHIN_TIER_INSTRUCTIONS,
+                    "criteria": Value::Object(model_criteria),
+                }),
+            );
+        }
+    }
+
     json!({
         "model": jev_model,
         "state": truncated,
-        "questions": {
-            "route": {
-                "type": "choice",
-                "instructions": TYPESAFE_ROUTE_INSTRUCTIONS,
-                "criteria": Value::Object(criteria),
-            }
-        }
+        "questions": Value::Object(questions),
     })
 }
 
@@ -728,6 +892,13 @@ pub fn parse_route_decision(
 /// Accepts `answers.route.choice` as string (with `answers.route` string fallback) and validates
 /// that the chosen key is present in the authenticated candidate pool.
 #[must_use]
+fn extract_choice_str(answer: &Value) -> Option<&str> {
+    answer
+        .get("choice")
+        .and_then(Value::as_str)
+        .or_else(|| answer.as_str())
+}
+
 pub fn parse_typesafe_route_response(
     raw: &str,
     candidates: &[RoutableCandidate],
@@ -736,11 +907,55 @@ pub fn parse_typesafe_route_response(
         return None;
     }
     let parsed = parse_json_object_with_repair(raw)?;
-    let route_answer = parsed.get("answers")?.get("route")?;
-    let choice = route_answer
-        .get("choice")
-        .and_then(Value::as_str)
-        .or_else(|| route_answer.as_str())?;
+    let answers = parsed.get("answers")?;
+
+    // 1. Two-stage single-shot response (`answers.tier` + optional `answers.pick_<tier>`).
+    if let Some(tier_answer) = answers.get("tier") {
+        let tier_str = extract_choice_str(tier_answer)?;
+        let tier = SubagentTier::parse(tier_str)?;
+        let tier_candidates: Vec<&RoutableCandidate> =
+            candidates.iter().filter(|c| c.tier == tier).collect();
+        if tier_candidates.is_empty() {
+            return None;
+        }
+        let pick_key = match tier {
+            SubagentTier::High => "pick_high",
+            SubagentTier::Mid => "pick_mid",
+            SubagentTier::Low => "pick_low",
+        };
+        let chosen = answers
+            .get(pick_key)
+            .and_then(extract_choice_str)
+            .and_then(|choice| match_candidate(choice, candidates, Some(tier)))
+            .filter(|c| c.tier == tier)
+            .unwrap_or(tier_candidates[0]);
+        return Some(SubagentRouteDecision {
+            tier: chosen.tier,
+            model: chosen.model.clone(),
+            reason: None,
+        });
+    }
+
+    // 2. Single-populated-tier response (`answers.pick_<tier>` without `tier`).
+    for (tier, key) in [
+        (SubagentTier::High, "pick_high"),
+        (SubagentTier::Mid, "pick_mid"),
+        (SubagentTier::Low, "pick_low"),
+    ] {
+        if let Some(pick_answer) = answers.get(key) {
+            let choice = extract_choice_str(pick_answer)?;
+            let candidate = match_candidate(choice, candidates, Some(tier))?;
+            return Some(SubagentRouteDecision {
+                tier: candidate.tier,
+                model: candidate.model.clone(),
+                reason: None,
+            });
+        }
+    }
+
+    // 3. Legacy single-question `answers.route` compatibility.
+    let route_answer = answers.get("route")?;
+    let choice = extract_choice_str(route_answer)?;
     let candidate = match_candidate(choice, candidates, None)?;
     let reason = route_answer
         .get("reason")
@@ -1016,6 +1231,7 @@ fn prepare_route_plan(
     if candidates.is_empty() {
         return None;
     }
+
 
     let explicit_router = routing
         .router_model
@@ -1562,7 +1778,7 @@ mod tests {
     #[test]
     fn compact_prompt_formatting_includes_catalog_facts_and_benchmarks() {
         let candidates = sample_candidates();
-        let long_task = "x".repeat(2_000);
+        let long_task = "x".repeat(3_500);
         let prompt = build_routing_prompt(&long_task, &candidates);
 
         assert!(prompt.contains("[HIGH]"));
@@ -1579,7 +1795,7 @@ mod tests {
         ));
         // Long prompt was safely truncated.
         assert!(prompt.contains("..."));
-        assert!(prompt.len() < 2_200);
+        assert!(prompt.len() < 4_200);
     }
 
     #[test]
@@ -1658,48 +1874,61 @@ mod tests {
 
     #[test]
     fn typesafe_request_body_and_response_parsing() {
-        let candidates = sample_candidates();
+        let mut candidates = sample_candidates();
+        candidates.push(RoutableCandidate {
+            tier: SubagentTier::Mid,
+            model: sample_model("google", "gemini-4-carbon", true, true, 1_000_000, 1.0, 6.0),
+            scores: Some(ModelBenchmarkScores {
+                eci: Some(169.6),
+                coding: Some(67.2),
+                reasoning: Some(84.4),
+                agentic: Some(62.0),
+                knowledge: Some(88.2),
+            }),
+        });
         let body = build_typesafe_route_request_body(
-            "jev-latest",
+            "typesafe/jev-1.16",
             "Refactor the daemon auth refresh loop and add regression tests",
             &candidates,
         );
-        assert_eq!(body["model"], "jev-latest");
+        assert_eq!(body["model"], "typesafe/jev-1.16");
         assert_eq!(
             body["state"],
             "Refactor the daemon auth refresh loop and add regression tests"
         );
-        assert_eq!(body["questions"]["route"]["type"], "choice");
-        assert!(body["questions"]["route"]["instructions"]
+        assert_eq!(body["questions"]["tier"]["type"], "choice");
+        let tier_criteria = body["questions"]["tier"]["criteria"].as_object().unwrap();
+        assert_eq!(tier_criteria.len(), 3);
+        assert!(tier_criteria.contains_key("low"));
+        assert!(tier_criteria.contains_key("mid"));
+        assert!(tier_criteria.contains_key("high"));
+        assert!(body["questions"].get("pick_mid").is_some());
+        assert!(body["questions"].get("pick_high").is_none());
+        assert!(body["questions"].get("pick_low").is_none());
+        let mid_criteria = body["questions"]["pick_mid"]["criteria"].as_object().unwrap();
+        assert_eq!(mid_criteria.len(), 2);
+        assert!(mid_criteria["google/gemini-4-carbon"]
             .as_str()
             .unwrap()
-            .contains("Select the best subagent model"));
-        let criteria = body["questions"]["route"]["criteria"].as_object().unwrap();
-        assert_eq!(criteria.len(), 3);
-        assert!(criteria["anthropic/claude-opus-4-6"]
-            .as_str()
-            .unwrap()
-            .contains("[HIGH]"));
-        assert!(criteria["anthropic/claude-opus-4-6"]
-            .as_str()
-            .unwrap()
-            .contains("eci=142.3"));
-        assert!(criteria["google/gemini-2.5-flash"]
-            .as_str()
-            .unwrap()
-            .contains("[LOW]"));
+            .contains("eci=169.6"));
 
-        // Standard `answers.route.choice` response.
         let decision = parse_typesafe_route_response(
-            r#"{"answers":{"route":{"choice":"anthropic/claude-sonnet-4-6","confidence":0.91}}}"#,
+            r#"{"answers":{"tier":{"choice":"mid","confidence":0.94},"pick_mid":{"choice":"google/gemini-4-carbon","confidence":0.88}}}"#,
             &candidates,
         )
-        .expect("valid typesafe choice");
+        .expect("valid two-stage choice");
         assert_eq!(decision.tier, SubagentTier::Mid);
-        assert_eq!(decision.model.provider, "anthropic");
-        assert_eq!(decision.model.id, "claude-sonnet-4-6");
+        assert_eq!(decision.model.provider, "google");
+        assert_eq!(decision.model.id, "gemini-4-carbon");
 
-        // Fallback `answers.route` string response.
+        let decision_low = parse_typesafe_route_response(
+            r#"{"answers":{"tier":{"choice":"low","confidence":0.97}}}"#,
+            &candidates,
+        )
+        .expect("sole low candidate");
+        assert_eq!(decision_low.tier, SubagentTier::Low);
+        assert_eq!(decision_low.model.id, "gemini-2.5-flash");
+
         let decision_str = parse_typesafe_route_response(
             r#"{"answers":{"route":"google/gemini-2.5-flash"}}"#,
             &candidates,
@@ -1708,13 +1937,59 @@ mod tests {
         assert_eq!(decision_str.tier, SubagentTier::Low);
         assert_eq!(decision_str.model.id, "gemini-2.5-flash");
 
-        // Invalid / out-of-pool choice -> None.
         assert!(parse_typesafe_route_response(
             r#"{"answers":{"route":{"choice":"openai/not-in-pool"}}}"#,
             &candidates,
         )
         .is_none());
         assert!(parse_typesafe_route_response("not json", &candidates).is_none());
+    }
+
+    #[test]
+    fn benchmarks_lookup_matches_fireworks_p_decimals_and_gemini_generation_slugs() {
+        let mut snap = BenchmarkSnapshot::default();
+        snap.models.insert(
+            "deepseek/deepseek-v4.1-flash-1214".into(),
+            ModelBenchmarkScores {
+                eci: None,
+                coding: Some(67.3),
+                reasoning: Some(91.1),
+                agentic: Some(45.8),
+                knowledge: None,
+            },
+        );
+        snap.models.insert(
+            "zhipuai/glm-5.3".into(),
+            ModelBenchmarkScores {
+                eci: Some(156.8),
+                coding: Some(45.1),
+                reasoning: Some(56.3),
+                agentic: Some(56.6),
+                knowledge: Some(66.3),
+            },
+        );
+        snap.models.insert(
+            "google/gemini-helium".into(),
+            ModelBenchmarkScores {
+                eci: Some(166.7),
+                coding: Some(73.8),
+                reasoning: Some(86.9),
+                agentic: Some(72.0),
+                knowledge: Some(76.3),
+            },
+        );
+        let ds = snap
+            .lookup("fireworks/accounts/fireworks/models/deepseek-v4p1-flash-1214")
+            .expect("deepseek fireworks p-decimal match");
+        assert_eq!(ds.coding, Some(67.3));
+        let glm = snap
+            .lookup("fireworks/accounts/fireworks/models/glm-5p3")
+            .expect("glm fireworks p-decimal match");
+        assert_eq!(glm.eci, Some(156.8));
+        let hel = snap
+            .lookup("google/gemini-4-helium")
+            .expect("gemini generation-stripped match");
+        assert_eq!(hel.eci, Some(166.7));
     }
 
     #[tokio::test]
