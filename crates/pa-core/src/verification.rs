@@ -101,6 +101,11 @@ fn is_ephemeral_scratch_path(norm: &str, cwd: Option<&Path>) -> bool {
         || norm.contains("/.mypy_cache/")
         || norm.contains("/.ruff_cache/")
         || norm.contains("/node_modules/")
+        || norm.contains("/.prime/agent/")
+        || norm.contains("/session-artifacts/")
+        || norm.contains("/daemon-workers/")
+        || norm.ends_with(".orphans.jsonl")
+        || norm.ends_with(".jsonl.lock")
         || path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pyc") || ext.eq_ignore_ascii_case("pyo"))
@@ -1775,5 +1780,22 @@ mod tests {
             .expect("invalidated ambient checks");
         let after_edit = driver.open_obligation_summary().unwrap();
         assert!(after_edit.contains("2 stale [ambient:initial_repro, ambient:last_check]"));
+    }
+
+    #[test]
+    fn passive_observer_ignores_internal_daemon_orphan_and_agent_metadata_files() {
+        let mut driver = VerificationDriver::new(true);
+        let meta_paths = vec![
+            "/Users/dev/.prime/agent/sessions/abc.orphans.jsonl".to_string(),
+            "/var/tmp/hb_work/agent/sessions/foo.orphans.jsonl".to_string(),
+            "/Users/dev/.prime/agent/session-artifacts/s1/state.json".to_string(),
+            "/Users/dev/.prime/agent/daemon-workers/w1.jsonl.lock".to_string(),
+        ];
+        assert!(driver
+            .observe_file_writes(&meta_paths, None)
+            .unwrap()
+            .is_none());
+        assert!(!driver.has_attention_items());
+        assert!(driver.open_obligation_summary().is_none());
     }
 }

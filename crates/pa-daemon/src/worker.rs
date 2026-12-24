@@ -770,6 +770,19 @@ impl Worker {
                     if engine.session_is_closed() {
                         return;
                     }
+                    // A superseded auto-backgrounded cell (newer user cells already ran)
+                    // finishing after the session delivered its final answer and went idle
+                    // must not wake an extra status-only turn that overwrites the answer.
+                    let superseded_cell = notice
+                        .row
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("superseded"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if superseded_cell && !notice_core.lock().unwrap().busy {
+                        return;
+                    }
                     // An orphaned worker runs no turn nobody watches: the
                     // notice waits in the durable inbox for the next open.
                     // The inbox holds text, so a rich notice keeps its text.

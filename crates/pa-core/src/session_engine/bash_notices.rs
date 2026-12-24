@@ -119,16 +119,26 @@ impl KernelNotice {
             result.background_output.as_deref(),
         );
         let attachments = crate::tools::ipython::media_blocks_from_attachments(&result.attachments);
+        let mut row = messages::create_background_cell_completion_message(
+            &outcome.cell_id,
+            status,
+            duration_ms,
+            &reason,
+            &output,
+            &attachments,
+            crate::autonomous::now_millis(),
+        );
+        if outcome.superseded {
+            if let Some(details) = row
+                .details
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                details.insert("superseded".to_string(), serde_json::json!(true));
+            }
+        }
         Self {
-            row: messages::create_background_cell_completion_message(
-                &outcome.cell_id,
-                status,
-                duration_ms,
-                &reason,
-                &output,
-                &attachments,
-                crate::autonomous::now_millis(),
-            ),
+            row,
             preview_label: BACKGROUND_CELL_PREVIEW_LABEL,
         }
     }
@@ -542,6 +552,7 @@ mod tests {
             cell_id: cell_id.to_string(),
             reason,
             result,
+            superseded: false,
         }
     }
 

@@ -42,8 +42,8 @@ def _answer(reply: dict[str, Any], *, typed: bool, return_meta: bool) -> Any:
 
 async def query(
     prompt: str,
-    *,
     data: Any = None,
+    *,
     schema: dict[str, Any] | None = None,
     system: str | None = None,
     max_tokens: int | None = None,
@@ -64,7 +64,7 @@ async def query(
 
 async def map_queries(
     items: Sequence[Any],
-    prompt: str | Callable[[Any], str],
+    prompt: str | Callable[[Any], str] | None = None,
     *,
     schema: dict[str, Any] | None = None,
     system: str | None = None,
@@ -72,10 +72,11 @@ async def map_queries(
     max_tokens: int | None = None,
     return_meta: bool = False,
 ) -> list[Any]:
-    """Batch up to 64 independent queries; results stay in input order.
+    """Batch independent queries in parallel (auto-chunked in groups of 64); results stay in input order.
 
     A plain prompt sends each item as ``data``. Alternatively use an
-    ``{item}``, ``{0}`` or ``{}`` template, or a callable returning a prompt.
+    ``{item}``, ``{0}`` or ``{}`` template, a callable returning a prompt, or omit
+    ``prompt`` when ``items`` are already prompt strings or ``{"prompt": ...}`` dicts.
     Failed slots keep their ``{"ok": False, "error": ...}`` dictionaries.
     ``return_meta`` keeps each successful reply's model and usage as well.
     """
@@ -83,14 +84,12 @@ async def map_queries(
         raise TypeError("items must be a sequence of inputs")
     if not items:
         return []
-    if len(items) > 64:
-        raise ValueError("rlm.map accepts at most 64 items")
     if not isinstance(max_concurrency, int) or isinstance(max_concurrency, bool):
         raise TypeError("max_concurrency must be an int")
     if max_concurrency < 1:
         raise ValueError("max_concurrency must be positive")
-    if not isinstance(prompt, str) and not callable(prompt):
-        raise TypeError("prompt must be a str or callable")
+    if prompt is not None and not isinstance(prompt, str) and not callable(prompt):
+        raise TypeError("prompt must be a str, callable, or None")
 
     template = isinstance(prompt, str) and any(
         field in ("", "0", "item") or (field and field.startswith(("0[", "item[")))
@@ -98,7 +97,14 @@ async def map_queries(
     )
     requests = []
     for item in items:
-        if callable(prompt):
+        if prompt is None:
+            if isinstance(item, str):
+                text, data = item, None
+            elif isinstance(item, dict) and isinstance(item.get("prompt"), str):
+                text, data = item["prompt"], item.get("data")
+            else:
+                raise TypeError("when prompt is omitted, each item must be a str or {'prompt': str} dict")
+        elif callable(prompt):
             text, data = prompt(item), None
         elif template:
             text, data = prompt.format(item, item=item), None
@@ -108,8 +114,13 @@ async def map_queries(
 
     from . import host_request
 
-    reply = await host_request("rlm.map", {"requests": requests, "maxConcurrency": max_concurrency})
-    results = reply["results"]
-    if not isinstance(results, list) or len(results) != len(requests):
-        raise RuntimeError("rlm.map returned the wrong number of results")
-    return [_answer(result, typed=schema is not None, return_meta=return_meta) for result in results]
+    out: list[Any] = []
+    chunk_size = 64
+    for start in range(0, len(requests), chunk_size):
+        batch = requests[start : start + chunk_size]
+        reply = await host_request("rlm.map", {"requests": batch, "maxConcurrency": max_concurrency})
+        results = reply["results"]
+        if not isinstance(results, list) or len(results) != len(batch):
+            raise RuntimeError("rlm.map returned the wrong number of results")
+        out.extend(_answer(result, typed=schema is not None, return_meta=return_meta) for result in results)
+    return out
