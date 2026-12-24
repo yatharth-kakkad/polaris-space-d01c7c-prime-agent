@@ -7,13 +7,9 @@
 //! cell burns a full model round trip while the real work runs on in the
 //! background, so the loop only stops when the task's budget does.
 //!
-//! [`BusyWaitSpinDetector`] watches consecutive `python_repl` cells of one
-//! run and acts on the streak, never on a single cell: a warning is
-//! appended to the tool output after [`WARN_STREAK`] consecutive polling
-//! cells, and the turn is force-ended through the same `terminate` path
-//! `rlm.end_turn()` uses after [`END_STREAK`]. Both actions are
-//! non-destructive — background cells and bash handles keep running and
-//! their completion notices still wake the session.
+//! [`BusyWaitSpinDetector`] watches polling streaks and interleaved probes
+//! within one run. Yielding uses the same `terminate` path as `rlm.end_turn()`:
+//! children, background cells, and bash handles keep running and can wake us.
 
 /// Cells at or under this size are candidates for the polling classifier
 /// and the identical-skeleton streak rule.
@@ -37,11 +33,11 @@ const SHORT_LITERAL_CHARS: usize = 32;
 const MAX_POLLING_CELL_LINES: usize = 8;
 
 /// The warning appended to the `python_repl` output at [`WARN_STREAK`].
-pub const SPIN_WARNING_MESSAGE: &str = "[harness warning] Detected 4 consecutive busy-wait polling cells. Stop polling and end your turn now with one short plain-text line; the harness will wake you automatically when background work finishes.";
+pub const SPIN_WARNING_MESSAGE: &str = "[harness warning] Detected repeated busy-wait polling cells. Stop polling and end your turn now with one short plain-text line; the harness will wake you automatically when background work finishes.";
 
 /// The notice appended to the `python_repl` output when the turn is
 /// force-ended at [`END_STREAK`].
-pub const SPIN_END_TURN_MESSAGE: &str = "[harness notice] Ended turn automatically after 6 consecutive busy-wait polling cells. Background work continues running and will wake you when finished.";
+pub const SPIN_END_TURN_MESSAGE: &str = "[harness notice] Ended turn automatically after repeated busy-wait polling cells. Background work continues running and will wake you when finished.";
 
 /// The shared detector handle: the session engine keeps one for the
 /// per-run reset while the ipython tool feeds it cells.
@@ -68,18 +64,17 @@ pub enum SpinAction {
     EndTurn,
 }
 
-/// Counts consecutive busy-wait polling cells of one assistant run.
-///
-/// The detector is pure state: the caller resets it when a new run starts
-/// (every new user or notice turn) and feeds it each executed cell in
-/// order. A substantive cell — a distinct edit, test run, or inspection —
-/// resets the streak to zero immediately, so real coding never trips the
-/// breaker.
-#[derive(Debug, Default, Clone)]
+type ChildCount =
+    dyn Fn() -> futures::future::BoxFuture<'static, anyhow::Result<usize>> + Send + Sync;
+
+/// Per-run polling history, reset on a new user or notice turn.
+#[derive(Default)]
 pub struct BusyWaitSpinDetector {
     streak: u32,
+    probes: u8,
     warned: bool,
     last_skeleton: Option<String>,
+    pub(crate) child_count: Option<Box<ChildCount>>,
 }
 
 impl BusyWaitSpinDetector {
@@ -90,28 +85,37 @@ impl BusyWaitSpinDetector {
 
     pub fn reset(&mut self) {
         self.streak = 0;
+        self.probes = 0;
         self.warned = false;
         self.last_skeleton = None;
     }
 
     pub fn observe(&mut self, code: &str, has_bg_work: bool) -> SpinAction {
-        let polling = is_polling_cell(code, has_bg_work);
-        let short = code.len() <= MAX_POLLING_CELL_CHARS;
-        let skeleton = normalize_for_spin(code);
-        let repeated_skeleton = short && self.last_skeleton.as_deref() == Some(skeleton.as_str());
-        let idle_or_probe = is_idle_or_probe_cell(code);
-        if polling || (repeated_skeleton && idle_or_probe) {
+        let skeleton = (code.len() <= MAX_POLLING_CELL_CHARS).then(|| normalize_for_spin(code));
+        let repeated = skeleton.is_some() && self.last_skeleton == skeleton;
+        let cell = if has_bg_work || repeated {
+            classify(code, has_bg_work)
+        } else {
+            Cell::Work
+        };
+        if cell != Cell::Work {
             self.streak += 1;
         } else {
             self.streak = 0;
             self.warned = false;
         }
-        self.last_skeleton = Some(skeleton);
-        if self.streak >= END_STREAK {
+        self.last_skeleton = skeleton;
+        // Only live probes enter the eight-cell window; idle prints and
+        // uninterrupted streaks retain their existing consecutive rules.
+        let probe = has_bg_work && cell == Cell::Probe;
+        self.probes = (self.probes << 1) | u8::from(probe);
+        if self.streak >= END_STREAK || (probe && self.streak < 5 && self.probes.count_ones() >= 5)
+        {
             self.reset();
             return SpinAction::EndTurn;
         }
-        if self.streak == WARN_STREAK && !self.warned {
+        let warn = probe && (self.probes & 0b0011_1111).count_ones() >= WARN_STREAK;
+        if (self.streak == WARN_STREAK || warn) && !self.warned {
             self.warned = true;
             return SpinAction::Warn;
         }
@@ -209,29 +213,50 @@ pub fn normalize_for_spin(code: &str) -> String {
 /// a string literal, a comment, or beside substantive statements.
 #[must_use]
 pub fn is_polling_cell(code: &str, has_bg_work: bool) -> bool {
-    if !has_bg_work {
-        return false;
-    }
-    is_idle_or_probe_cell(code)
+    has_bg_work && classify(code, has_bg_work) != Cell::Work
 }
 
-/// The pure idle/probe classification shared by the polling classifier
-/// (background work outstanding) and the identical-skeleton streak: a
-/// short cell whose EVERY statement is a no-op (`pass`, `...`, bare
-/// literal `print(...)`) or a liveness probe. A marker inside a string
-/// literal or a comment is data, not a probe; a mixed cell — a probe
-/// beside substantive work — is real work.
-fn is_idle_or_probe_cell(code: &str) -> bool {
+#[derive(PartialEq, Eq)]
+enum Cell {
+    Work,
+    Idle,
+    Probe,
+}
+
+/// Simple displays can accompany a probe but are not probes by themselves.
+fn classify(code: &str, has_bg_work: bool) -> Cell {
     let trimmed = code.trim();
     if trimmed.len() > MAX_POLLING_CELL_CHARS || trimmed.lines().count() > MAX_POLLING_CELL_LINES {
-        return false;
+        return Cell::Work;
     }
-    if trimmed.is_empty() {
-        return true;
+    let mut cell = Cell::Idle;
+    for statement in statements(trimmed) {
+        if is_no_op_statement(&statement) {
+            continue;
+        }
+        if is_probe_statement(&statement, has_bg_work) {
+            cell = Cell::Probe;
+            continue;
+        }
+        if !has_bg_work {
+            return Cell::Work;
+        }
+        let display = statement
+            .strip_prefix("for ")
+            .and_then(|s| s.split_once(':'))
+            .filter(|(head, _)| head.contains(" in ") && !head.contains('('))
+            .map_or(statement.as_str(), |(_, body)| body.trim());
+        if !display.is_empty()
+            && !print_call_argument(display)
+                .is_some_and(|args| args.split("len(").all(|part| !part.contains('(')))
+        {
+            return Cell::Work;
+        }
+        if cell == Cell::Idle {
+            cell = Cell::Work;
+        }
     }
-    statements(trimmed)
-        .iter()
-        .all(|statement| is_no_op_statement(statement) || is_probe_statement(statement))
+    cell
 }
 
 /// Split a cell into top-level statements: semicolons and newlines at
@@ -310,9 +335,16 @@ fn push_statement(out: &mut Vec<String>, current: &mut String) {
 /// string literal or comment — and the shell peeks only inside a real
 /// `bash(...)` call's command text, so `time.sleep(` in replacement text
 /// or `ps` in a path reads as the work it is.
-fn is_probe_statement(statement: &str) -> bool {
-    const CODE_MARKERS: [&str; 7] = [
-        "rlm.inbox.read(",
+fn is_probe_statement(statement: &str, has_bg_work: bool) -> bool {
+    const CODE_MARKERS: &[&str] = &[
+        "rlm.collect(",
+        "rlm.list_subagents(",
+        "rlm.inbox.count(",
+        "agent_observe.",
+        "rlm.session.messages(",
+    ];
+    // Existing identical-skeleton probes also count without a live job.
+    const REPEAT_MARKERS: &[&str] = &[
         ".done()",
         ".running",
         ".poll()",
@@ -321,8 +353,49 @@ fn is_probe_statement(statement: &str) -> bool {
         "asyncio.sleep(",
     ];
     let blanked = blank_literals_and_comments(statement);
-    if CODE_MARKERS.iter().any(|marker| blanked.contains(marker)) {
-        return true;
+    if [
+        "edit(",
+        "apply_patch(",
+        "rlm.spawn",
+        "agent_message.send(",
+        ".write",
+        "open(",
+    ]
+    .iter()
+    .any(|marker| blanked.contains(marker))
+    {
+        return false;
+    }
+    if !blanked.contains("bash(") {
+        if REPEAT_MARKERS.iter().any(|marker| blanked.contains(marker)) {
+            return true;
+        }
+        // A probe may be assigned or displayed, but not fed into arbitrary work.
+        let rhs = blanked
+            .split_once('=')
+            .filter(|(name, _)| name.trim().chars().all(|c| c.is_alphanumeric() || c == '_'))
+            .map_or(blanked.as_str(), |(_, rhs)| rhs.trim());
+        let call = print_call_argument(rhs)
+            .map_or(rhs, |args| {
+                let args = args
+                    .split_once(',')
+                    .filter(|(label, _)| is_literal_value(label.trim()))
+                    .map_or(args, |(_, probe)| probe);
+                args.rsplit_once(',')
+                    .filter(|(_, label)| is_literal_value(label.trim()))
+                    .map_or(args, |(probe, _)| probe)
+            })
+            .trim();
+        let call = call
+            .strip_prefix("len(")
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(call);
+        let call = call.strip_prefix("await ").unwrap_or(call).trim_start();
+        return (call.starts_with("rlm.inbox.read(")
+            || has_bg_work && CODE_MARKERS.iter().any(|marker| call.starts_with(marker)))
+            && call
+                .strip_suffix(')')
+                .is_some_and(|body| !body.contains(')'));
     }
     bash_command_literals(statement)
         .iter()
@@ -612,6 +685,22 @@ mod tests {
     }
 
     #[test]
+    fn labeled_prints_accept_direct_probes_but_not_nested_analysis() {
+        assert!(is_polling_cell(
+            r#"print("inbox:", len(await rlm.inbox.read()))"#,
+            true
+        ));
+        assert!(is_polling_cell(
+            "print('children:', await rlm.collect(handles, timeout_ms=5), 'done')",
+            true
+        ));
+        assert!(!is_polling_cell(
+            "print('summary:', analyze(await rlm.session.messages()))",
+            true
+        ));
+    }
+
+    #[test]
     fn is_polling_cell_rejects_real_coding_cells() {
         assert!(!is_polling_cell("print(results.summary)", true));
         assert!(!is_polling_cell("df = load('data.csv')", true));
@@ -621,6 +710,23 @@ mod tests {
         ));
         // "steps " contains "ps " as a substring but is not the ps command.
         assert!(!is_polling_cell("steps = plan()", true));
+    }
+
+    #[test]
+    fn polling_amid_edits_or_analysis_does_not_turn_work_into_probes() {
+        assert_eq!(
+            actions_for(&["await rlm.collect()"; 8], false),
+            [SpinAction::None; 8]
+        );
+        for code in [
+            "rows = await rlm.collect()\nawait edit(path, old, new)",
+            "kids = await rlm.list_subagents()\nprint(analyze(kids))",
+            "n = await rlm.inbox.count()\nfor path in paths: print(path.write_text(text))",
+            "await apply_patch(make_patch(await rlm.collect()))",
+            "summary = analyze(await rlm.session.messages(agent=worker))",
+        ] {
+            assert!(!is_polling_cell(code, true), "{code}");
+        }
     }
 
     #[test]

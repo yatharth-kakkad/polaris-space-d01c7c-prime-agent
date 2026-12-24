@@ -113,6 +113,8 @@ struct ExecBuffers {
     status: ExecuteStatus,
     /// The cell called `rlm.end_turn()`; the host-request dispatch marks it.
     ended_turn: bool,
+    /// Only allocated for positive-timeout collects: outstanding waits and their deadline.
+    collect_wait: Option<tokio::sync::watch::Sender<(usize, tokio::time::Instant)>>,
     done_fields: Option<Value>,
     settled: bool,
 }

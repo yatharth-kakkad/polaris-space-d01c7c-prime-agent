@@ -729,9 +729,9 @@ async def collect(
     deleted, so a later ``collect`` re-reads them without waiting.
 
     ``wait_any`` (default False) turns a positive-timeout wait into a
-    first-settlement wait: the call returns as soon as ANY selected child
-    settles, with the still-running children as live snapshots. It is sent
-    to the host only when True, so older hosts stay compatible.
+    first-settlement wait: while children are running, it returns on the
+    first settlement not already reported by collect. All selected children
+    are still included in the snapshot.
     """
     if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms < 0:
         raise TypeError("timeout_ms must be a non-negative int")
@@ -748,6 +748,11 @@ async def collect(
             f"targets must be None, a target, or a list of targets, got {type(targets).__name__}"
         )
     request: dict[str, Any] = {"targets": selectors, "timeout_ms": timeout_ms}
+    if timeout_ms:
+        from . import repl
+
+        if (cell := repl.current_cell_id()) is not None:
+            request["cell"] = cell
     if wait_any:
         request["wait_any"] = True
     payload = await host_request("rlm.collect", request)

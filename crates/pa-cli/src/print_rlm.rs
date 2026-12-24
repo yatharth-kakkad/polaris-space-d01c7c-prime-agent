@@ -6,6 +6,7 @@
 //! `waitForRlmQuiescence` minus the #2270 bug (print must wait for RLM
 //! quiescence, not just headless idle).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -169,6 +170,7 @@ struct InlineChildState {
     /// `running` | `done` | `error` | `cancelled`.
     status: &'static str,
     settled: bool,
+    collected_settled: Arc<AtomicBool>,
     /// The full final-answer text, bounded by [`ANSWER_TEXT_MAX_CHARS`].
     answer_text: Option<String>,
     error: Option<String>,
@@ -599,6 +601,7 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
             return;
         }
         state.settled = true;
+        state.collected_settled = Arc::new(AtomicBool::new(false));
         state.settled_at_ms = Some(crate::util_time::now_ms());
         state.answer_text = answer.map(|text| cap_text(&text, ANSWER_TEXT_MAX_CHARS));
         let notice = if let Some(error) = run_error.or(terminal_error) {
@@ -968,6 +971,7 @@ impl RlmSubagentHost for InlineHost {
                 state: Mutex::new(InlineChildState {
                     status: "running",
                     settled: false,
+                    collected_settled: Arc::new(AtomicBool::new(false)),
                     answer_text: None,
                     error: None,
                     started_at_ms: crate::util_time::now_ms(),
@@ -1048,6 +1052,7 @@ impl RlmSubagentHost for InlineHost {
                 let mut state = child.state.lock().await;
                 state.settled = true;
                 if was_running {
+                    state.collected_settled = Arc::new(AtomicBool::new(false));
                     state.settled_at_ms = Some(crate::util_time::now_ms());
                     state.status = "cancelled";
                     state.error = Some("Deleted by parent orchestrator".to_string());
@@ -1085,6 +1090,7 @@ impl RlmSubagentHost for InlineHost {
                 resolved
             };
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            let mut reported = Vec::new();
             loop {
                 // The wake registers before the snapshot: a settle that
                 // lands mid-scan still wakes the collect.
@@ -1092,9 +1098,10 @@ impl RlmSubagentHost for InlineHost {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 let mut all_settled = true;
-                let mut any_settled = false;
+                let mut any_new_settlement = false;
                 let mut results = Vec::with_capacity(children.len());
-                for child in &children {
+                let mut collected_settlements = Vec::new();
+                for (index, child) in children.iter().enumerate() {
                     let unsettled = child_is_unsettled(child).await;
                     let has_bg_bash = child
                         .node
@@ -1104,7 +1111,23 @@ impl RlmSubagentHost for InlineHost {
                         .is_some_and(|engine| engine.has_background_bash());
                     let state = child.state.lock().await;
                     all_settled &= !unsettled;
-                    any_settled |= !unsettled;
+                    let flag = &state.collected_settled;
+                    if wait_any && timeout_ms > 0 {
+                        // Only the first scan observes other callers' prior reports.
+                        if reported.len() == index {
+                            reported.push(
+                                (!unsettled && flag.load(Ordering::SeqCst))
+                                    .then(|| Arc::clone(flag)),
+                            );
+                        }
+                        any_new_settlement |= !unsettled
+                            && reported[index]
+                                .as_ref()
+                                .is_none_or(|old| !Arc::ptr_eq(old, flag));
+                    }
+                    if !unsettled {
+                        collected_settlements.push(Arc::clone(flag));
+                    }
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
                         session_name: Some(
@@ -1141,9 +1164,12 @@ impl RlmSubagentHost for InlineHost {
                     });
                 }
                 if all_settled
-                    || (wait_any && any_settled)
+                    || (wait_any && any_new_settlement)
                     || deadline <= tokio::time::Instant::now()
                 {
+                    for collected in collected_settlements {
+                        collected.store(true, Ordering::SeqCst);
+                    }
                     return Ok(results);
                 }
                 let _ = tokio::time::timeout_at(deadline, notified.as_mut()).await;
@@ -1566,6 +1592,72 @@ mod tests {
             ("done", Some("child answer".to_string()), None),
             "the 429 retries instead of failing the child"
         );
+    }
+
+    #[tokio::test]
+    async fn collect_wait_any_waits_for_a_new_settlement_after_one_was_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        std::fs::create_dir_all(&options.config.agent_dir).unwrap();
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let script = json!({
+            "responses": ["parent"],
+            "children": { "a": { "responses": ["a"] }, "b": { "responses": ["b"] }, "c": { "responses": ["c"] } }
+        });
+        let mut node = root_node(&options, &manager, Some(script));
+        Arc::get_mut(&mut node).unwrap().max_depth = 2;
+        let host = InlineHost(Arc::clone(&node));
+        for name in ["a", "b", "c"] {
+            let request = RlmSpawnRequest {
+                prompt: "task".to_string(),
+                name: Some(name.to_string()),
+                model: None,
+                thinking: None,
+                subagent_effort: None,
+                kind: RlmSpawnKind::Subagent,
+                cwd: None,
+                spawned_by_request_id: None,
+                factory: None,
+            };
+            host.spawn(request).await.unwrap();
+        }
+        // Put B and C into follow-up runs without consuming A's settlement.
+        let wait_any = true;
+        let prior = host
+            .collect(
+                vec!["b".into(), "c".into()],
+                10_000,
+                /*wait_any*/ false,
+            )
+            .await
+            .unwrap();
+        assert!(prior[0].settled && prior[1].settled);
+        let children = node.children.lock().await.clone();
+        for child in &children[1..] {
+            let mut state = child.state.lock().await;
+            state.settled = false;
+            state.status = "running";
+            state.replied_since_task = true;
+        }
+        let timeout = Duration::from_secs(2);
+        let first = tokio::time::timeout(timeout, host.collect(vec![], 60_000, wait_any))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first[0].settled && !first[1].settled && !first[2].settled);
+        let mut waiters = [(); 2].map(|()| host.collect(vec![], 60_000, wait_any));
+        for waiter in &mut waiters {
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+        }
+        settle_child(&children[1], /*run_error*/ None).await;
+        for waiter in waiters {
+            let results = tokio::time::timeout(timeout, waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(results[0].settled && results[1].settled && !results[2].settled);
+        }
+        dispose_inline_subagents(&node).await;
     }
 
     /// The fake python tool of the landing test: records one late receipt

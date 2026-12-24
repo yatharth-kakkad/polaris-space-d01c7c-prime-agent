@@ -104,6 +104,35 @@ impl Inner {
             };
             return super::FACTORY_SPAWN_ORIGIN.scope(origin, request).await;
         }
+        if request_type == "rlm.collect" {
+            // A host without a wake lane must return at its normal budget to drain messages.
+            let cell = data["cell"]
+                .as_str()
+                .and_then(|id| lock(&self.guarded).active_execution(id))
+                .filter(|cell| cell.opts.wake.is_some());
+            let timeout = data["timeout_ms"].as_u64().filter(|ms| *ms > 0);
+            if let (Some(cell), Some(ms)) = (cell, timeout) {
+                let now = tokio::time::Instant::now();
+                let ms = ms.min(crate::kernel::shared::MAX_CELL_TIMEOUT_MS);
+                let wait = lock(&cell.buffers)
+                    .collect_wait
+                    .get_or_insert_with(|| tokio::sync::watch::channel((0, now)).0)
+                    .clone();
+                wait.send_modify(|(pending, until)| {
+                    *pending += 1;
+                    *until = (*until).max(now + Duration::from_millis(ms));
+                });
+                let result = request.await;
+                // A fast settlement must not give subsequent code the unused timeout.
+                wait.send_modify(|(pending, until)| {
+                    *pending -= 1;
+                    if *pending == 0 {
+                        *until = tokio::time::Instant::now();
+                    }
+                });
+                return result;
+            }
+        }
         request.await
     }
 

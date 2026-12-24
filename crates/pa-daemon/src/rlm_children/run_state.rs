@@ -1,5 +1,6 @@
 //! One child's run and task-prompt state. [`RunState::apply`] is their only writer.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -12,6 +13,8 @@ pub(super) struct RunState {
     changed: Arc<Notify>,
     /// When the run left `Running`: a settled child's duration stops here.
     ended_at_ms: Option<u64>,
+    /// Shared with a deleted child's tombstone, never with a subsequent run.
+    pub(super) collected_settled: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -69,6 +72,7 @@ impl RunState {
             prompt: PromptPhase::Held,
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
+            collected_settled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -79,6 +83,7 @@ impl RunState {
             prompt: PromptPhase::Admitted,
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
+            collected_settled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -89,6 +94,7 @@ impl RunState {
             prompt: PromptPhase::Admitted,
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
+            collected_settled: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -148,7 +154,10 @@ impl RunState {
         self.phase = next;
         match (was_running, self.is_running()) {
             (true, false) => self.ended_at_ms = Some(now_ms()),
-            (false, true) => self.ended_at_ms = None,
+            (false, true) => {
+                self.ended_at_ms = None;
+                self.collected_settled = Arc::new(AtomicBool::new(false));
+            }
             _ => {}
         }
         if changed {

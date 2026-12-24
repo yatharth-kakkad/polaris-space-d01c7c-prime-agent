@@ -322,6 +322,70 @@ fn background_cell_outcomes() -> (
     (outcomes, callback)
 }
 
+#[tokio::test]
+async fn parked_collect_outlives_the_cell_budget_but_not_a_wake() {
+    use super::*;
+    use crate::kernel::shared::{host_handler, DetachReason, KernelManagerOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Use this checkout's runtime, not a previously installed kernel shim.
+    let dir = tempfile::tempdir().unwrap();
+    let python = dir.path().join("kernel");
+    std::fs::write(
+        &python,
+        "#!/bin/sh\nPYTHONPATH=\"$PWD\" exec python3 -B \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut options = KernelManagerOptions {
+        python: Some(python),
+        cwd: Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../prime-agent-runtime/src"),
+        ),
+        ..Default::default()
+    };
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::clone(&parked);
+    options.host_handlers.register(
+        "rlm.collect",
+        host_handler(move |_| {
+            entered.notify_one();
+            std::future::pending()
+        }),
+    );
+    let manager = ReplKernelManager::new(options);
+    manager.start(KernelStartOptions::default()).await.unwrap();
+    let wake = Arc::new(crate::kernel::cell_wake::CellWake::new());
+    for wake in [None, Some(wake)] {
+        let cell = manager.execute(
+            "import rlm\nawait rlm.collect(timeout_ms=120000)",
+            ExecuteOptions {
+                cell_timeout_ms: Some(60_000),
+                wake: wake.clone(),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(cell);
+        tokio::select! {
+            () = parked.notified() => {}
+            result = &mut cell => panic!("collect did not park: {result:?}"),
+        }
+        tokio::time::pause();
+        let expected = if let Some(wake) = wake {
+            assert!(tokio::time::timeout(Duration::from_secs(119), &mut cell)
+                .await
+                .is_err());
+            wake.request();
+            DetachReason::Interrupted
+        } else {
+            DetachReason::WaitBudget(60_000)
+        };
+        assert_eq!(cell.await.unwrap().detached.unwrap().reason, expected);
+        tokio::time::resume();
+    }
+    manager.kill();
+}
+
 /// A wake lands mid-cell: the call returns early with the partial output
 /// and a detach marker, the cell is never signalled, and its completion
 /// arrives through the background sink with the full output.

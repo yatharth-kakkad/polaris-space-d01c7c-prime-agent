@@ -329,7 +329,7 @@ pub fn kernel_provisioner(
     cell_timeout_ms: Option<u64>,
     python_max_output_chars: Option<usize>,
     bash_await_timeout_ms: Option<u64>,
-    cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
+    cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
     on_background_work_settled: Option<crate::kernel::shared::BackgroundWorkSettledCallback>,
@@ -400,7 +400,7 @@ pub fn kernel_provisioner(
             // the runtime bootstrap and state ops never arm it).
             cell_timeout_ms,
             max_output_chars: python_max_output_chars,
-            cell_wake: Some(cell_wake),
+            cell_wake,
             on_background_cell,
             ready_gate,
             on_restore,

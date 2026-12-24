@@ -12,6 +12,7 @@ use crate::kernel::bootstrap::KernelPythonSkill;
 /// Per-cell stdout/stderr cap. `HeadTailBuffer` splits it between head and
 /// tail, so a long failing run keeps its printed verdict.
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 12_288;
+pub(crate) const MAX_CELL_TIMEOUT_MS: u64 = 180_000;
 pub const HOST_REQUEST_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 pub const KERNEL_SHUTDOWN_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_SNAPSHOT_DEBOUNCE_MS: u64 = 1_500;

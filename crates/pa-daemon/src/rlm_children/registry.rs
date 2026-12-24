@@ -30,6 +30,7 @@ impl SupervisorChildSessionsInner {
     pub(super) fn remember_deleted_child(&self, record: &ChildRecord) {
         let deleted = DeletedChild {
             rlm_child_id: record.rlm_child_id.clone(),
+            collected_settled: Arc::clone(&record.run.collected_settled),
             active_session_id: record.active_session_id.clone(),
             session_id: record.session_id.clone(),
             session_name: record.session_name.clone(),

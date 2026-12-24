@@ -496,7 +496,7 @@ pub fn ipython_tool_schema() -> serde_json::Value {
 }
 
 /// The largest per-call `timeout` the model may pass, in seconds.
-pub const PYTHON_REPL_TIMEOUT_MAX_S: u64 = 180;
+pub const PYTHON_REPL_TIMEOUT_MAX_S: u64 = crate::kernel::shared::MAX_CELL_TIMEOUT_MS / 1000;
 
 /// The model's `timeout` argument as a cell limit in milliseconds, clamped to
 /// 1..=[`PYTHON_REPL_TIMEOUT_MAX_S`] seconds.
@@ -570,7 +570,12 @@ pub async fn execute_ipython(
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
     // transcript for replay of the ended turn.
-    let spin_action = observe_spin(options, code);
+    let spin_action = match &options.spin_detector {
+        Some(detector) => {
+            observe_spin(detector, code, options.provisioner.has_background_work()).await
+        }
+        None => SpinAction::None,
+    };
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
@@ -627,15 +632,26 @@ pub async fn execute_ipython(
     })
 }
 
-fn observe_spin(options: &IpythonToolOptions, code: &str) -> busy_wait::SpinAction {
-    let Some(detector) = options.spin_detector.as_ref() else {
-        return SpinAction::None;
+async fn observe_spin(
+    detector: &busy_wait::BusyWaitSpinDetectorHandle,
+    code: &str,
+    mut has_bg_work: bool,
+) -> SpinAction {
+    let lock = || {
+        detector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
-    let has_bg_work = options.provisioner.has_background_work();
-    let mut detector = detector
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    detector.observe(code, has_bg_work)
+    if !has_bg_work && busy_wait::is_polling_cell(code, /*has_bg_work*/ true) {
+        let count = lock().child_count.as_ref().map(|count| count());
+        if let Some(count) = count {
+            match count.await {
+                Ok(n) => has_bg_work = n > 0,
+                Err(error) => tracing::warn!(%error, "could not check active subagents"),
+            }
+        }
+    }
+    lock().observe(code, has_bg_work)
 }
 
 /// The `python_repl` tool definition: exact name, schema, and description.
@@ -1031,6 +1047,29 @@ mod tests {
             non_str.to_string(),
             "python_repl stop_cell must be a string"
         );
+    }
+
+    #[tokio::test]
+    async fn interleaved_child_probes_yield_only_while_work_is_running() {
+        use SpinAction::{EndTurn, None, Warn};
+        let cells = [
+            "rows = await rlm.collect(handles, wait_any=True)\nprint(rows)",
+            "total = sum(values)",
+            "kids = await rlm.list_subagents()\nfor k in kids: print(k.status)",
+            "n = await rlm.inbox.count(); print('count:', n)",
+            "print(total)",
+            "events = await agent_observe.list_agents()\nfor e in events:\n    print(e)",
+            "values.sort()",
+            "msgs = await rlm.session.messages()\nprint('inbox:', len(msgs))",
+        ];
+        let mut state = busy_wait::BusyWaitSpinDetector::new();
+        state.child_count = Some(Box::new(|| Box::pin(async { Ok(1) })));
+        let detector = Arc::new(std::sync::Mutex::new(state));
+        let mut actions = Vec::new();
+        for code in cells {
+            actions.push(observe_spin(&detector, code, /*has_bg_work*/ false).await);
+        }
+        assert_eq!(actions, [None, None, None, None, None, Warn, None, EndTurn]);
     }
 
     #[tokio::test]

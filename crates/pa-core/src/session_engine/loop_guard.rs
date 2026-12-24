@@ -1,12 +1,13 @@
 //! Repeated-error and spin-loop guard for the session agent loop.
 //!
-//! Detects degenerate tool-call loops without imposing an arbitrary turn limit
-//! or tripping on distinct calls that return short/empty `ok` output:
+//! Detects degenerate tool-call loops and advises on environment failures
+//! without imposing an arbitrary turn limit or tripping on distinct calls:
 //! 1. Identical error signature streak (warn at 4, halt at 6)
 //! 2. Identical `(tool, trimmed_args, output_text)` streak (warn at 3, halt at 5)
 //! 3. Alternating 2-call `A-B` cycle (`A != B`) (warn at 3 cycles / 6 calls, halt at 4 cycles / 8 calls)
+//! 4. Environment failures in 4 of 6 results (advisory only, 12-turn cooldown)
 //!
-//! Escalation is two-stage: Stage 1 appends a concise `<loop_guard>` nudge to
+//! The first three signals use two-stage escalation: Stage 1 appends a `<loop_guard>` nudge to
 //! the tool result; Stage 2 appends a halt notice allowing one final text-only
 //! turn, blocks any tool call on that final turn via `before_tool_call`, and
 //! stops the loop via `should_stop_after_turn` so the model's final answer is
@@ -34,6 +35,8 @@ const CYCLE_HALT_COUNT: usize = 4;
 
 const MAX_CALL_HISTORY: usize = CYCLE_HALT_COUNT * 2;
 const MAX_ERROR_SUMMARY_CHARS: usize = 240;
+const ENV_SCAN_BYTES: usize = 4_096;
+const ENV_FAILURE_PATTERNS: &str = "temporary failure|could not resolve host|name or service not known|network is unreachable|connection refused|operation not permitted|permission denied|connectionerror|permissionerror";
 
 /// Env var that disables the loop guard when set to a truthy value (`1`, `true`, `yes`).
 pub const DISABLE_LOOP_GUARD_ENV: &str = "PRIME_AGENT_DISABLE_LOOP_GUARD";
@@ -73,6 +76,8 @@ struct LoopGuardState {
     identical_streak: usize,
     call_history: VecDeque<[u8; 32]>,
     warned_cycle: bool,
+    env_window: u8,           // Low six bits represent the last six results.
+    env_cooldown: Option<u8>, // Some(0) is still a warned episode.
     phase: GuardPhase,
     halt_reason: Option<String>,
 }
@@ -85,6 +90,8 @@ impl LoopGuardState {
         self.identical_streak = 0;
         self.call_history.clear();
         self.warned_cycle = false;
+        self.env_window = 0;
+        self.env_cooldown = None;
         self.phase = GuardPhase::Active;
         self.halt_reason = None;
     }
@@ -272,7 +279,7 @@ impl LoopGuard {
         }
 
         // Check Stage 1 warning thresholds.
-        let warn_notice = if state.error_streak == ERROR_WARN_STREAK {
+        let mut warn_notice = if state.error_streak == ERROR_WARN_STREAK {
             Some(format!(
                 "<loop_guard>Detected {} consecutive identical tool errors ({}). Change your approach or inspect the root cause instead of repeating the same failing call.</loop_guard>",
                 state.error_streak,
@@ -291,6 +298,42 @@ impl LoopGuard {
         } else {
             None
         };
+
+        let details = &context.result.details;
+        let env_failure = [Some(output_text.as_str()), error_summary.as_deref()]
+            .into_iter()
+            .chain(["stdout", "stderr", "result"].map(|key| details[key].as_str()))
+            .flatten()
+            .any(|text| {
+                let bytes = &text.as_bytes()[..text.len().min(ENV_SCAN_BYTES)];
+                ENV_FAILURE_PATTERNS.split('|').any(|p| {
+                    let p = p.as_bytes();
+                    bytes.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p))
+                })
+            });
+        let clean = !env_failure && error_summary.is_none();
+        let code = context.args["code"].as_str().unwrap_or("");
+        let code = &code[..code.floor_char_boundary(ENV_SCAN_BYTES)];
+        let edited = details.get("diffs").is_some()
+            || matches!(tool_name, "edit" | "apply_patch")
+            || state.env_window != 0
+                && ["edit(", "edit.run(", "apply_patch", ".write"]
+                    .iter()
+                    .any(|p| code.contains(p));
+        // A clean step ends a warned episode; before that it is just a gap in the window.
+        if clean && (edited || state.env_cooldown.is_some()) {
+            state.env_window = 0;
+            state.env_cooldown = None;
+        } else {
+            state.env_window = (state.env_window << 1 | u8::from(env_failure)) & 0b11_1111;
+            if env_failure
+                && state.env_window.count_ones() >= 4
+                && state.env_cooldown.is_none_or(|turns| turns == 0)
+            {
+                state.env_cooldown = Some(12);
+                warn_notice.get_or_insert_with(|| "<loop_guard>Several recent calls hit network or permission errors. Check the environment constraints and try a local alternative before retrying.</loop_guard>".to_string());
+            }
+        }
 
         warn_notice.map(|notice| AfterToolCallResult {
             content: Some(append_notice(&context.result.content, &notice)),
@@ -313,6 +356,7 @@ impl LoopGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.sync_user_messages(&context.context.messages);
+        state.env_cooldown = state.env_cooldown.map(|turns| turns.saturating_sub(1));
         match state.phase {
             GuardPhase::Active => None,
             GuardPhase::HaltPendingFinalTurn => {
@@ -581,6 +625,52 @@ mod tests {
             .as_deref()
             .map(extract_output_text)
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn environment_advisory_is_windowed_and_nonblocking() {
+        let guard = LoopGuard::new();
+        let msgs = vec![user_msg("work", 100)];
+        let before = before_ctx(&msgs, "python_repl", json!({}));
+        let probe = |step: usize, output: &str| {
+            let code = if matches!(step, 4 | 5) {
+                format!("path_{step}.write_text(data)") // raised and masked failures
+            } else {
+                format!("probe_{step}()")
+            };
+            let args = json!({"code": code});
+            let mut ctx = after_ctx(&msgs, "python_repl", args, output, json!({}), step == 4);
+            if step == 0 || step == 2 {
+                ctx.result.content.clear();
+                ctx.result.details[["stdout", "stderr"][step / 2]] = json!(output);
+            }
+            guard.on_after_tool_call(&ctx)
+        };
+        let outputs = "Temporary failure in name resolution|ok|Could not resolve host|ok|Network is unreachable|Permission denied";
+        for (step, output) in outputs.split('|').enumerate() {
+            assert_eq!(probe(step, output).is_some(), step == 5);
+            assert_eq!(guard.should_stop_after_turn(&stop_ctx(&msgs)), None);
+        }
+        for step in 6..17 {
+            assert!(probe(step, "Connection refused").is_none());
+            assert!(guard.on_before_tool_call(&before).is_none());
+            assert_eq!(guard.should_stop_after_turn(&stop_ctx(&msgs)), None);
+        }
+        assert!(probe(17, "Operation not permitted").is_some());
+        assert!(probe(18, "ok").is_none());
+        for step in 19..23 {
+            assert_eq!(probe(step, "Permission denied").is_some(), step == 22);
+        }
+        assert!(probe(23, "local work succeeded").is_none());
+        for step in 24..27 {
+            assert!(probe(step, "Permission denied").is_none());
+        }
+        let is_error = false;
+        let edited = after_ctx(&msgs, "edit", json!({}), "edited", json!({}), is_error);
+        assert!(guard.on_after_tool_call(&edited).is_none());
+        for step in 27..31 {
+            assert_eq!(probe(step, "Permission denied").is_some(), step == 30);
+        }
     }
 
     #[test]

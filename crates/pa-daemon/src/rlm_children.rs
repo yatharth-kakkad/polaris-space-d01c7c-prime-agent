@@ -321,6 +321,7 @@ async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
 #[derive(Debug, Clone)]
 struct DeletedChild {
     rlm_child_id: String,
+    collected_settled: Arc<std::sync::atomic::AtomicBool>,
     active_session_id: String,
     session_id: Option<String>,
     session_name: String,

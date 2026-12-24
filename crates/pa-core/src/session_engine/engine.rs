@@ -176,8 +176,7 @@ pub struct SessionEngineConfig {
     pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
     /// The session's shared cell wake: the embedding fires it to end a
     /// running cell's wait early when a user message or inbox arrival must
-    /// reach the session. `None` creates a private, never-fired one (cells
-    /// still auto-background at their wait budget).
+    /// reach the session. `None` leaves only the normal cell wait budget.
     pub cell_wake: Option<Arc<crate::kernel::cell_wake::CellWake>>,
     /// Receives the late completion of an auto-backgrounded cell; the
     /// embedding lands it as a notice. `None` drops the outcome (the cell
@@ -720,9 +719,6 @@ pub async fn create_session_for_client(
         on_background_cell.as_ref(),
         python_cell_timeout_ms,
     );
-    // The session's cell wake: an embedding-supplied one (the daemon worker
-    // fires it on user/inbox arrivals), else a private never-fired one.
-    let cell_wake = config.cell_wake.clone().unwrap_or_default();
     let provisioner = super::runtime_wiring::kernel_provisioner(
         session_id.clone(),
         handlers,
@@ -738,7 +734,7 @@ pub async fn create_session_for_client(
         cell_timeout_ms,
         python_max_output_chars,
         bash_await_timeout_ms,
-        cell_wake.clone(),
+        config.cell_wake,
         on_background_cell,
         on_restore,
         config.on_background_work_settled.clone(),
@@ -749,9 +745,11 @@ pub async fn create_session_for_client(
         config.daemonless,
         config.refine_child,
     );
-    let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
-        std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
-    );
+    let mut spin_detector = crate::tools::busy_wait::BusyWaitSpinDetector::new();
+    if let Some(host) = config.rlm_subagent_host.clone() {
+        spin_detector.child_count = Some(Box::new(move || host.active_subagent_count()));
+    }
+    let spin_detector = Arc::new(std::sync::Mutex::new(spin_detector));
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
         let definition = crate::tools::ipython::create_ipython_tool_definition(

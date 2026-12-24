@@ -2,6 +2,8 @@
 //! (`spawn`, `create_session`, `list_subagents`, `delete_subagent`,
 //! `collect`, `rename`) over the supervisor's child-sessions registry,
 //! with the spawn-admission helpers only this surface uses.
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use futures::StreamExt as _;
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
@@ -777,9 +779,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 Vec::with_capacity(targets.len())
             };
             // A target whose delete receipt already returned resolves
-            // immediately to its settled cancelled envelope; unknown
+            // to its settled cancelled envelope; unknown
             // selectors keep erroring (a respawned freed name wins first).
-            let mut deleted_results: Vec<RlmChildResult> = Vec::new();
+            let mut deleted_results = Vec::new();
+            let mut collected = Vec::new();
+            let mut fresh_deletion = false;
             for target in &targets {
                 let record = match this.resolve_record(target, "child").await {
                     Ok(record) => record,
@@ -794,8 +798,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             .collect::<Vec<_>>();
                         match matches.len() {
                             0 => return Err(miss),
-                            1 => deleted_results
-                                .push(SupervisorChildSessions::deleted_collect_result(&matches[0])),
+                            1 => {
+                                let deleted = &matches[0];
+                                deleted_results.push(SupervisorChildSessions::deleted_collect_result(deleted));
+                                fresh_deletion |= !deleted.collected_settled.load(Ordering::SeqCst);
+                                collected.push(Arc::clone(&deleted.collected_settled));
+                            }
                             _ => bail!(
                                 "RLM child selector \"{target}\" is ambiguous in the current parent session"
                             ),
@@ -806,11 +814,18 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 records.push(record);
             }
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut reported = Vec::new();
             if timeout_ms > 0 {
                 // Resolve every selector before this point, then release the
                 // selected live prompts as one batch before waiting on a child.
                 for record in &records {
                     let mut record = record.lock().await;
+                    // Freeze the reported generations for this waiter. A concurrent
+                    // collect cannot consume a settlement that arrives while we wait.
+                    if wait_any {
+                        let flag = &record.run.collected_settled;
+                        reported.push(flag.load(Ordering::SeqCst).then(|| Arc::clone(flag)));
+                    }
                     if record.run.is_running()
                         && !record.retirement.closed_by_parent()
                         && !record.retirement.retiring()
@@ -819,7 +834,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                 }
             }
-            let mut results = Vec::with_capacity(records.len());
             if wait_any && timeout_ms > 0 {
                 // Nothing selected can ever settle: the selected set is
                 // fixed at entry (a later spawn cannot join it), so an
@@ -829,7 +843,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 if records.is_empty() && deleted_results.is_empty() {
                     return Ok(Vec::new());
                 }
-                // The first settlement wins: every admitted child already
+                // The first uncollected settlement wins: every admitted child already
                 // has a settle watcher (`watch_child_settle` in
                 // lifecycle.rs) that refreshes the worker, applies the
                 // settle, and fires `settle_notify`, so this loop only
@@ -841,11 +855,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // cached snapshot; a later collect re-reads the answer
                 // (the wait-for-all path refreshes every record).
                 let settle_deadline = tokio::time::Instant::from_std(deadline);
-                while !any_selected_settled(&records, deleted_results.len()).await {
+                while !fresh_deletion && !selected_collect_ready(&records, &reported).await {
                     let notified = this.settle_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if any_selected_settled(&records, deleted_results.len()).await {
+                    if selected_collect_ready(&records, &reported).await {
                         break;
                     }
                     if settle_deadline <= tokio::time::Instant::now() {
@@ -853,25 +867,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                     let _ = tokio::time::timeout_at(settle_deadline, notified.as_mut()).await;
                 }
-                // Read the tree's swarm board once after waiting so any posts
-                // or votes written during the wait are attributed accurately.
-                let board_counts = this.board_contributions().await;
-                let board_posts = |record: &ChildRecord| {
-                    board_counts
-                        .as_ref()
-                        .zip(record.session_id.as_deref())
-                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
-                };
-                for record in &records {
-                    let result = {
-                        let record = record.lock().await;
-                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
-                    };
-                    results.push(result);
-                }
             } else {
+                let this_ref = &this;
                 if timeout_ms == 0 {
-                    let this_ref = &this;
                     futures::stream::iter(records.iter())
                         .for_each_concurrent(ZERO_COLLECT_CONCURRENCY, |record| async move {
                             let needs_refresh = {
@@ -911,22 +909,22 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         }
                     }
                 }
-                let board_counts = this.board_contributions().await;
-                let board_posts = |record: &ChildRecord| {
-                    board_counts
-                        .as_ref()
-                        .zip(record.session_id.as_deref())
-                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
-                };
-                for record in &records {
-                    let result = {
-                        let record = record.lock().await;
-                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
-                    };
-                    results.push(result);
-                }
             }
-            // Live entries first, the deleted generations' envelopes after.
+            // Publish observations only once the whole snapshot can be returned.
+            let board_counts = this.board_contributions().await;
+            let mut results = Vec::with_capacity(records.len() + deleted_results.len());
+            for record in &records {
+                let record = record.lock().await;
+                let posts = board_counts
+                    .as_ref()
+                    .zip(record.session_id.as_deref())
+                    .map(|(counts, id)| counts.get(id).copied().unwrap_or(0));
+                let result = SupervisorChildSessions::collect_result(&record, posts);
+                if result.settled {
+                    collected.push(Arc::clone(&record.run.collected_settled));
+                }
+                results.push(result);
+            }
             results.extend(deleted_results);
             let settled_results: Vec<RlmChildResult> = results
                 .iter()
@@ -945,6 +943,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     parent_session_id,
                     results: settled_results,
                 });
+            }
+            for flag in collected {
+                flag.store(true, Ordering::SeqCst);
             }
             Ok(results)
         })
@@ -1100,18 +1101,24 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
         })
 }
 
-/// Whether any selected collect target is settled: a deleted
-/// generation's tombstone, or a live child whose settle verdict landed.
-async fn any_selected_settled(records: &[Arc<Mutex<ChildRecord>>], deleted: usize) -> bool {
-    if deleted > 0 {
-        return true;
-    }
-    for record in records {
-        if !record.lock().await.run.is_running() {
+/// A fresh settlement, or no selected child still running, answers the wait.
+async fn selected_collect_ready(
+    records: &[Arc<Mutex<ChildRecord>>],
+    reported: &[Option<Arc<AtomicBool>>],
+) -> bool {
+    let mut any_running = false;
+    for (record, prior) in records.iter().zip(reported) {
+        let record = record.lock().await;
+        if record.run.is_running() {
+            any_running = true;
+        } else if prior
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &record.run.collected_settled))
+        {
             return true;
         }
     }
-    false
+    !any_running
 }
 
 #[cfg(test)]

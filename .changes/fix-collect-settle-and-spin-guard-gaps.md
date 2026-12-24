@@ -1,0 +1,1 @@
+- Fixed repeated subagent waits returning too early or unexpectedly moving into the background, and improved guidance on polling and repeated network or permission errors.

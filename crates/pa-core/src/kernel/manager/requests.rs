@@ -399,9 +399,11 @@ impl ReplKernelManager {
         // the wire: a wake or a budget that lands while the frame is still
         // being written is retained, not lost (queue wait and kernel boot
         // stay excluded — both clocks start at the write).
-        let cell_timeout_ms = execution.opts.cell_timeout_ms.filter(|ms| *ms > 0);
-        let budget_deadline =
-            cell_timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+        let cell_budget = execution
+            .opts
+            .cell_timeout_ms
+            .filter(|ms| *ms > 0)
+            .map(|ms| (tokio::time::Instant::now(), ms));
         let mut wake_rx = execution.opts.wake.as_ref().map(|wake| wake.subscribe());
         let wake_pending = execution.opts.wake.as_ref().and_then(|wake| wake.pending());
         if execution.opts.internal || hard_bounded {
@@ -594,13 +596,36 @@ impl ReplKernelManager {
             // consumed or cleared rechecks the level instead of detaching
             // a later cell. Without a predicate the wake keeps its
             // standalone edge-triggered contract.
-            let wait = loop {
-                let budget = || async {
-                    match budget_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
+            let budget = async {
+                let Some((budget_start, mut ms)) = cell_budget else {
+                    return std::future::pending().await;
                 };
+                tokio::time::sleep_until(budget_start + Duration::from_millis(ms)).await;
+                // Only the expired timer checks for a parked collect. Keep the normal
+                // wake and settlement arms live while allowing time to return its reply.
+                let wait = lock(&execution.buffers)
+                    .collect_wait
+                    .as_ref()
+                    .map(tokio::sync::watch::Sender::subscribe);
+                if let Some(mut wait) = wait {
+                    let cap = budget_start
+                        + Duration::from_millis(crate::kernel::shared::MAX_CELL_TIMEOUT_MS);
+                    loop {
+                        let deadline =
+                            (wait.borrow_and_update().1 + Duration::from_secs(5)).min(cap);
+                        if !matches!(
+                            tokio::time::timeout_at(deadline, wait.changed()).await,
+                            Ok(Ok(()))
+                        ) {
+                            ms = ms.max(deadline.duration_since(budget_start).as_millis() as u64);
+                            break;
+                        }
+                    }
+                }
+                Wait::Detach(crate::kernel::shared::DetachReason::WaitBudget(ms))
+            };
+            tokio::pin!(budget);
+            let wait = loop {
                 if let Some(pending) = &wake_pending {
                     if pending() {
                         // The settle window: the arrival predates the
@@ -617,13 +642,7 @@ impl ReplKernelManager {
                                     settled.unwrap_or_else(|_| Err(anyhow!("Kernel has been shut down"))),
                                 ));
                             }
-                            () = budget() => {
-                                break Wait::Detach(
-                                    crate::kernel::shared::DetachReason::WaitBudget(
-                                        cell_timeout_ms.unwrap_or(0),
-                                    ),
-                                );
-                            }
+                            detach = &mut budget => break detach,
                             () = settle => {
                                 if pending() {
                                     break Wait::Detach(
@@ -652,13 +671,7 @@ impl ReplKernelManager {
                         // With a level predicate, the loop top rechecks it
                         // (through the settle window).
                     }
-                    () = budget() => {
-                        break Wait::Detach(
-                            crate::kernel::shared::DetachReason::WaitBudget(
-                                cell_timeout_ms.unwrap_or(0),
-                            ),
-                        );
-                    }
+                    detach = &mut budget => break detach,
                 }
             };
             match wait {

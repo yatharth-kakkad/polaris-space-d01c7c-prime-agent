@@ -2548,6 +2548,9 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
         .await
         .expect_err("the collect must wait while every selected child runs");
 
+    // Park another caller, but poll its reply only after the first has returned.
+    let mut concurrent = sessions.collect(vec![], 60_000, /*wait_any*/ true);
+    assert!(futures::poll!(concurrent.as_mut()).is_pending());
     running_a.store(false, Ordering::SeqCst);
     sessions.settle_test_child("wait-a").await;
     let woken = tokio::time::Instant::now();
@@ -2570,6 +2573,11 @@ async fn collect_wait_any_returns_on_the_first_settlement() {
     assert_eq!(by_id("sub-b").status, "running");
     assert!(!by_id("sub-b").settled);
     assert!(running_b.load(Ordering::SeqCst));
+    let also_woken = tokio::time::timeout(Duration::from_secs(2), concurrent)
+        .await
+        .expect("one waiter cannot consume another's settlement")
+        .unwrap();
+    assert!(also_woken[0].settled && !also_woken[1].settled);
 }
 
 /// The default `wait_any=false` keeps the wait-for-all behavior: settling
@@ -2673,6 +2681,16 @@ async fn collect_wait_any_answers_a_settled_child_behind_a_stalled_worker() {
     assert_eq!(by_id("sub-a").status, "done");
     assert!(by_id("sub-a").settled);
     assert_eq!(by_id("sub-b").status, "running");
+
+    let wait_any = true;
+    let mut next = sessions.collect(vec!["sub-a".into(), "sub-b".into()], 60_000, wait_any);
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    sessions.settle_test_child("stall-b").await;
+    let results = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .expect("B's settlement wakes the collect")
+        .unwrap();
+    assert!(results[0].settled && results[1].settled);
 }
 
 /// Wait until the settle watcher parks in the child's subtree idle wait.

@@ -662,6 +662,18 @@ async fn engine_over(
     (engine, tmp)
 }
 
+#[tokio::test]
+async fn inline_print_preserves_missing_cell_wake() {
+    let (engine, _tmp) = engine_over(
+        /*extra_host_handlers*/ None,
+        /*cron_store*/ None,
+        PromptClient::InlinePrint,
+    )
+    .await;
+    // KernelManagerExecutor forwards this value directly to ExecuteOptions::wake.
+    assert!(engine.provisioner.cell_wake().is_none());
+}
+
 async fn prompt_lists_skill(engine: &SessionEngine, name: &str) -> bool {
     engine
         .system_prompt()
