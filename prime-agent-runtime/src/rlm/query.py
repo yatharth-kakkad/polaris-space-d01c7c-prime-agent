@@ -16,6 +16,7 @@ def _request(
     schema: dict[str, Any] | None,
     system: str | None,
     max_tokens: int | None,
+    thinking: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(prompt, str):
         raise TypeError("prompt must be a str")
@@ -30,7 +31,16 @@ def _request(
             raise TypeError("max_tokens must be an int or None")
         if max_tokens < 1:
             raise ValueError("max_tokens must be positive")
-    fields = {"prompt": prompt, "data": data, "schema": schema, "system": system, "maxTokens": max_tokens}
+    if thinking is not None and not isinstance(thinking, str):
+        raise TypeError("thinking must be a str or None")
+    fields = {
+        "prompt": prompt,
+        "data": data,
+        "schema": schema,
+        "system": system,
+        "maxTokens": max_tokens,
+        "thinking": thinking,
+    }
     return {key: value for key, value in fields.items() if value is not None}
 
 
@@ -47,6 +57,7 @@ async def query(
     schema: dict[str, Any] | None = None,
     system: str | None = None,
     max_tokens: int | None = None,
+    thinking: str | None = None,
     return_meta: bool = False,
 ) -> Any:
     """Ask the active model once, without the session history or tools.
@@ -57,7 +68,14 @@ async def query(
     """
     from . import host_request
 
-    request = _request(prompt, data=data, schema=schema, system=system, max_tokens=max_tokens)
+    request = _request(
+        prompt,
+        data=data,
+        schema=schema,
+        system=system,
+        max_tokens=max_tokens,
+        thinking=thinking,
+    )
     reply = await host_request("rlm.query", request)
     return _answer(reply, typed=schema is not None, return_meta=return_meta)
 
@@ -70,6 +88,7 @@ async def map_queries(
     system: str | None = None,
     max_concurrency: int = 8,
     max_tokens: int | None = None,
+    thinking: str | None = None,
     return_meta: bool = False,
 ) -> list[Any]:
     """Batch independent queries in parallel (auto-chunked in groups of 64); results stay in input order.
@@ -110,7 +129,16 @@ async def map_queries(
             text, data = prompt.format(item, item=item), None
         else:
             text, data = prompt, item
-        requests.append(_request(text, data=data, schema=schema, system=system, max_tokens=max_tokens))
+        requests.append(
+            _request(
+                text,
+                data=data,
+                schema=schema,
+                system=system,
+                max_tokens=max_tokens,
+                thinking=thinking,
+            )
+        )
 
     from . import host_request
 

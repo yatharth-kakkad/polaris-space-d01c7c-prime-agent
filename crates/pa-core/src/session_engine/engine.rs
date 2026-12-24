@@ -796,6 +796,7 @@ pub async fn create_session_for_client(
             stream_fn: std::sync::Arc::clone(&stream_fn),
             usage_store: std::sync::Arc::clone(&wiring.usage_store),
             session_id: session_id.clone(),
+            agent_dir: Some(config.agent_dir.clone()),
         },
         &mut handlers,
     );
