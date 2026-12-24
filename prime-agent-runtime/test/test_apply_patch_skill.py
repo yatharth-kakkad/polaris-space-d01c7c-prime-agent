@@ -583,6 +583,51 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         )
         self.assertIn("context hint 'def missing():' not found", str(error))
 
+    def test_mismatch_shows_actual_lines_near_hint_or_closest_match(self) -> None:
+        content = (
+            "def other():\n    return old_value\n" + "\n" * 5
+            + "def compute_total():\n    return new_value\n"
+        )
+        target = self.write("a.py", content)
+        for header, old in (
+            ("@@ def compute_total():", "old_value"),
+            ("@@", "new_values"),
+            ("@@ def compute_totals():", "old_value"),
+        ):
+            with self.subTest(header=header):
+                error = self.apply_error(
+                    "*** Begin Patch\n*** Update File: a.py\n"
+                    f"{header}\n-    return {old}\n+    return 0\n*** End Patch"
+                )
+                self.assertIn("L8: def compute_total():", str(error))
+                self.assertIn("L9:     return new_value", str(error))
+                self.assertEqual(target.read_text(encoding="utf-8"), content)
+
+    def test_mismatch_prefers_lines_after_prior_hunks_then_falls_back(self) -> None:
+        for last, expected in (
+            ("return subtotal", "L7: return subtotal"),
+            ("xyz", "L1: return total"),
+        ):
+            with self.subTest(last=last):
+                self.write("a.py", f"return total\n\n\n# pivot\n\n\n{last}\n")
+                error = self.apply_error(
+                    "*** Begin Patch\n*** Update File: a.py\n"
+                    "@@\n-# pivot\n+# changed\n"
+                    "@@\n-return total\n+return 0\n*** End Patch"
+                )
+                self.assertIn(expected, str(error))
+
+    def test_large_file_mismatch_skips_numbered_context(self) -> None:
+        self.write("large.py", "def f():\n    return total\n" + "pass\n" * 4999)
+        for header in ("@@", "@@ def f():"):
+            with self.subTest(header=header):
+                error = self.apply_error(
+                    "*** Begin Patch\n*** Update File: large.py\n"
+                    f"{header}\n-    return totals\n+    return 0\n*** End Patch"
+                )
+                self.assertIn("context lines not found", str(error))
+                self.assertNotRegex(str(error), r"(?m)^L\d+:")
+
     def test_parent_component_refused(self) -> None:
         error = self.apply_error(
             "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch"

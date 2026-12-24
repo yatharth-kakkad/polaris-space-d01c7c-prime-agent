@@ -1,0 +1,1 @@
+- Agents are prompted to batch related REPL steps and summarize long output. Failed edits and patches can show nearby lines, and ambiguous edits list matching line numbers.

@@ -477,6 +477,48 @@ def _locate(
     return None
 
 
+def _nearby_lines(
+    lines: list[str], needle: str, *, cursor: int, hint_position: int | None = None
+) -> str:
+    if len(lines) > 5_000:
+        return ""
+    near = hint_position
+    if near is None:
+        from difflib import get_close_matches
+        from heapq import nlargest
+
+        needle = needle.strip()[:160]
+        if not needle:
+            return ""
+        # A one-character change leaves one half intact. Use that to shortlist
+        # candidates, then cap SequenceMatcher at 192 query characters in total.
+        query = needle[:64]
+        mid = len(query) // 2
+        left, right = query[:mid], query[mid:]
+
+        def rank(line: str) -> tuple[int, int]:
+            halves = (left in line) + (right in line)
+            return halves + (line in query or query in line), -abs(len(line) - len(query))
+
+        for start, end in ((cursor, len(lines)), (0, cursor)):
+            stripped = [line.strip()[:160] for line in lines[start:end]]
+            if needle in stripped:
+                near = start + stripped.index(needle)
+                break
+            stripped = [line[:64] for line in stripped]
+            candidates = nlargest(192 // len(query), dict.fromkeys(stripped), key=rank)
+            matches = get_close_matches(query, candidates, n=1, cutoff=0.55)
+            if matches:
+                near = start + stripped.index(matches[0])
+                break
+        if near is None:
+            return ""
+    return "\nNearby lines:\n" + "\n".join(
+        f"L{i + 1}: {lines[i][:160]}"[:160]
+        for i in range(max(0, near - 2), min(len(lines), near + 3))
+    )
+
+
 def _match_chunk(
     file: _FileLines, chunk: _Chunk, start: int, display: str, chunk_index: int
 ) -> tuple[int, int, bool]:
@@ -488,6 +530,7 @@ def _match_chunk(
             raise ValueError(
                 f"{display} hunk {chunk_index}: context hint {chunk.context!r} not found "
                 "in the file"
+                + _nearby_lines(file.texts, chunk.context, cursor=cursor)
             )
         cursor = hint_position + 1
     if not chunk.lines:
@@ -510,11 +553,13 @@ def _match_chunk(
     except ValueError as error:
         raise ValueError(f"{display} hunk {chunk_index}: {error}") from None
     if located is None:
+        first = next((line for line in old if line.strip()), "")
         raise ValueError(
             f"{display} hunk {chunk_index}: context lines not found in the file. "
             "Failing search lines:\n"
             + "\n".join(f"  {i}: {line!r}" for i, line in enumerate(old, start=1))
             + "\nRe-read the file and copy the surrounding lines exactly."
+            + _nearby_lines(file.texts, first, cursor=cursor, hint_position=hint_position)
         )
     return located
 

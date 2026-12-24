@@ -19,6 +19,7 @@ The following are mandatory rules, only to be overridden by clear user intent.
 - Multi-hunk or multi-file edits should use `apply_patch` with the full V4A patch (`*** Begin Patch` ... `*** End Patch`), for example `await apply_patch('''*** Begin Patch\n*** Update File: pkg/file.py\n@@\n-old\n+new\n*** End Patch''')`; it runs whole-patch preflight validation before writing, so preflight failures touch zero files, but a commit-time failure can leave earlier writes in place — inspect repository state after it.
 <!-- /feature -->
 - Agents use Python for reading files and searching in them — it gives them reusable variables they can slice, filter, and act on without re-reading; using Python variables to find or produce, and to save exact replacement strings is also encouraged.
+- Batch related reads and searches or an edit and its check in one `python_repl` cell unless you need a decision in between. Print line ranges, counts, or failing assertions, not logs that get cut off.
 - Agents always assign read/search results to named variables so they can revisit them later.
 - Agents must report assumptions they made and constants they changed to the user.
 - When an agent is done, they stop calling tools and state their final answer.

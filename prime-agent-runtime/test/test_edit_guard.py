@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from rlm import file_guard
 
@@ -43,6 +45,61 @@ class EditReadGuardUnitTest(unittest.TestCase):
     def tearDown(self) -> None:
         file_guard.disable(clear=True)
         self._tmpdir.cleanup()
+
+    def edit_error(self, content: str, old: str) -> str:
+        target = self.tmp / "f.py"
+        target.write_text(content, encoding="utf-8")
+        _ = target.read_text(encoding="utf-8")
+        with self.assertRaises(ValueError) as caught:
+            asyncio.run(self.edit.run(str(target), old, "replacement"))
+        self.assertEqual(target.read_text(encoding="utf-8"), content)
+        return str(caught.exception)
+
+    def test_near_miss_shows_bounded_actual_lines_without_editing(self) -> None:
+        decoys = "".join(f"    return aaa{i:06d}(items)\n" for i in range(7))
+        content = decoys + "\f\n" + "#" * 200 + "\n    return nett_total(items)\n# after\n# end\n"
+        for old in ("\n    return net_total(items)", "        return nett_total(items)"):
+            with self.subTest(old=old):
+                message = self.edit_error(content, old)
+                self.assertIn("string not found in", message)
+                lines = re.findall(r"(?m)^L\d+: .*$", message)
+                self.assertIn("L10:     return nett_total(items)", lines)
+                self.assertRegex(message, r"(?m)^L9: #")
+                self.assertLessEqual(len(lines), 5)
+                self.assertLessEqual(max(map(len, lines)), 160)
+
+    def test_missing_string_omits_unrelated_or_oversized_context(self) -> None:
+        for content in ("xyz\n", "return net_total(items)\n" + "pass\n" * 5000):
+            with self.subTest(size=len(content)):
+                message = self.edit_error(content, "return net_totals(items)")
+                self.assertIn("string not found in", message)
+                self.assertNotRegex(message, r"(?m)^L\d+:")
+
+    def test_ambiguous_edit_lists_first_five_occurrences(self) -> None:
+        message = self.edit_error("start\nhit\n\nhit hit\nhit\nhit\nhit\nhit\n", "hit")
+        self.assertIn("found 7 occurrences in", message)
+        self.assertIn("need exactly 1 — widen the snippet to make it unique", message)
+        self.assertIn("2, 4, 4, 5, 6 (+2 more)", message)
+
+    def test_exact_edit_confirmation_and_diff(self) -> None:
+        target = self.tmp / "f.py"
+        target.write_text("# header\nx = 1\n", encoding="utf-8")
+        _ = target.read_text(encoding="utf-8")
+        with patch("rlm.emit") as emit:
+            result = asyncio.run(self.edit.run(str(target), "x = 1", "x = 2"))
+        path = str(target.resolve())
+        self.assertEqual(result, f"Edited {path}")
+        emit.assert_called_once_with(
+            {
+                "application/vnd.prime-agent.diff+json": {
+                    "path": path,
+                    "old_str": "x = 1",
+                    "new_str": "x = 2",
+                    "start_line": 2,
+                },
+                "text/plain": result,
+            }
+        )
 
     def test_unread_file_is_refused_and_remains_unread(self) -> None:
         target = self.tmp / "unread.txt"
