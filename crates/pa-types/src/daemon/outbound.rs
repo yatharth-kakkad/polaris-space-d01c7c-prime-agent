@@ -315,6 +315,18 @@ pub enum DaemonOutbound {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Broadcast whenever a session's durable verification obligations change.
+    VerificationChanged {
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        #[serde(default)]
+        state: Option<crate::verification::SessionVerificationState>,
+        revision: u64,
+        updated_at: u64,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Coalesced file-write paths, file-read paths, and bash command working directories observed in a session kernel.
     SessionFileActivity {
         active_session_id: String,

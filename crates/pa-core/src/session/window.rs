@@ -281,6 +281,7 @@ impl WindowedSessionStore {
         let mut non_bootstrap = false;
         let mut goal = None;
         let mut plan = None;
+        let mut verification = None;
         // The Anthropic subscription warning's once-per-session-lifecycle
         // gate: set when the walk meets the marked-shown custom row (any
         // position on the active branch hydrates it, exactly like `goal`).
@@ -456,6 +457,9 @@ impl WindowedSessionStore {
                         || (plan.is_none()
                             && meta.custom_type.as_deref()
                                 == Some(pa_types::plan::PLAN_STATE_CUSTOM_TYPE))
+                        || (verification.is_none()
+                            && meta.custom_type.as_deref()
+                                == Some(pa_types::verification::VERIFICATION_STATE_CUSTOM_TYPE))
                         || (!anthropic_warning_shown
                             && meta.custom_type.as_deref()
                                 == Some(crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE))))
@@ -473,6 +477,9 @@ impl WindowedSessionStore {
                 }
                 if plan.is_none() {
                     plan = entry.as_ref().and_then(valid_plan);
+                }
+                if verification.is_none() {
+                    verification = entry.as_ref().and_then(valid_verification);
                 }
                 if !anthropic_warning_shown {
                     anthropic_warning_shown = entry.as_ref().is_some_and(valid_warning_shown);
@@ -601,6 +608,7 @@ impl WindowedSessionStore {
             first_user: first_user_message.clone(),
             goal,
             plan,
+            verification,
             anthropic_warning_shown,
             non_bootstrap,
             retained_whole_file: !window_done,
@@ -777,6 +785,12 @@ impl WindowedSessionStore {
     #[must_use]
     pub fn plan_state(&self) -> Option<&pa_types::plan::PersistedPlanState> {
         self.snapshot.plan.as_ref()
+    }
+    #[must_use]
+    pub fn verification_state(
+        &self,
+    ) -> Option<&pa_types::verification::PersistedVerificationState> {
+        self.snapshot.verification.as_ref()
     }
     /// Whether the active branch already carries the Anthropic subscription
     /// warning's shown marker (the once-per-session-lifecycle gate's
@@ -977,6 +991,19 @@ fn valid_plan(entry: &FileEntry) -> Option<pa_types::plan::PersistedPlanState> {
     crate::plan::parse_persisted_plan_state(data)
 }
 
+fn valid_verification(
+    entry: &FileEntry,
+) -> Option<pa_types::verification::PersistedVerificationState> {
+    let FileEntry::Custom { payload, .. } = entry else {
+        return None;
+    };
+    let data = payload.data.as_ref()?;
+    if payload.custom_type != pa_types::verification::VERIFICATION_STATE_CUSTOM_TYPE {
+        return None;
+    }
+    crate::verification::parse_persisted_verification_state(data)
+}
+
 fn apply_attributions(entries: &mut [FileEntry], metadata: &[String]) {
     for row in metadata {
         if let Ok(FileEntry::ChildUsageAttributed { payload, .. }) = serde_json::from_str(row) {
@@ -1009,6 +1036,9 @@ pub(super) fn update_snapshot(snapshot: &mut Snapshot, entry: &FileEntry) {
     }
     if let Some(plan) = valid_plan(entry) {
         snapshot.plan = Some(plan);
+    }
+    if let Some(verification) = valid_verification(entry) {
+        snapshot.verification = Some(verification);
     }
     // A live append of the warning marker folds into the retained window's
     // snapshot the same way, so the sidecar the next reload serves stays

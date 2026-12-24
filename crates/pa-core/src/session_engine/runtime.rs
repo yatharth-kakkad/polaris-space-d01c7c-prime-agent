@@ -3,6 +3,7 @@
 //! goal/rlm-heartbeat host requests to a live session (the Rust
 //! equivalent of the `AgentSession` host-request controllers).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -29,10 +30,18 @@ pub type QueuedGoalContextPurge = Arc<dyn Fn() + Send + Sync>;
 /// broadcasts `plan_changed`.
 pub type PlanMutationHook = Arc<dyn Fn(pa_types::plan::PersistedPlanState) + Send + Sync>;
 
+/// Invoked after a kernel `verify_*` mutation updates the session verification ledger;
+/// the daemon worker installs the hook that persists the durable JSONL row and
+/// broadcasts `verification_changed`.
+pub type VerificationMutationHook =
+    Arc<dyn Fn(pa_types::verification::PersistedVerificationState) + Send + Sync>;
+
 /// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
     plan_driver: Arc<Mutex<crate::plan::PlanDriver>>,
+    verification_driver: Arc<Mutex<crate::verification::VerificationDriver>>,
+    has_verification_obligations: Arc<AtomicBool>,
     cron_store: Option<Arc<AgentCronJobStore>>,
     active_session_id: String,
     binding: SessionBinding,
@@ -44,6 +53,10 @@ pub struct SessionRuntime {
     cron_mutation_hook: Option<RlmHeartbeatMutationHook>,
     /// Invoked after a kernel `plan_write` / `plan_clear` mutation.
     plan_mutation_hook: Option<PlanMutationHook>,
+    /// Invoked after a kernel `verify_*` mutation (installable post-build by daemon workers).
+    verification_mutation_hook: Arc<std::sync::Mutex<Option<VerificationMutationHook>>>,
+    /// Optional fire-and-forget adoption telemetry client.
+    telemetry_client: Option<pa_telemetry::TelemetryClient>,
     /// Durable session JSONL path when the `SessionManager` is in-memory (e.g. daemon worker).
     session_log_path: Option<std::path::PathBuf>,
 }
@@ -61,18 +74,26 @@ impl SessionRuntime {
         binding: SessionBinding,
     ) -> Self {
         let is_coordinator = session.get_header().and_then(|h| h.rlm_depth).unwrap_or(0) == 0;
+        let verification_driver =
+            crate::verification::VerificationDriver::load_persisted(session, is_coordinator);
+        let has_verification_obligations =
+            Arc::new(AtomicBool::new(verification_driver.has_obligations()));
         Self {
             goal_driver: Arc::new(Mutex::new(GoalDriver::load_persisted(session))),
             plan_driver: Arc::new(Mutex::new(crate::plan::PlanDriver::load_persisted(
                 session,
                 is_coordinator,
             ))),
+            verification_driver: Arc::new(Mutex::new(verification_driver)),
+            has_verification_obligations,
             cron_store,
             active_session_id,
             binding,
             goal_complete_purge: None,
             cron_mutation_hook: None,
             plan_mutation_hook: None,
+            verification_mutation_hook: Arc::new(std::sync::Mutex::new(None)),
+            telemetry_client: None,
             session_log_path: None,
         }
     }
@@ -94,6 +115,19 @@ impl SessionRuntime {
         self.plan_mutation_hook = Some(hook);
     }
 
+    /// Install or replace the verification mutation hook (persist + broadcast `verification_changed`).
+    pub fn set_verification_mutation_hook(&self, hook: VerificationMutationHook) {
+        *self
+            .verification_mutation_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Attach the fire-and-forget adoption telemetry client.
+    pub fn set_telemetry_client(&mut self, client: pa_telemetry::TelemetryClient) {
+        self.telemetry_client = Some(client);
+    }
+
     /// Set the post-completion purge seam (the daemon worker's queue purge).
     pub fn set_goal_complete_purge(&mut self, purge: QueuedGoalContextPurge) {
         self.goal_complete_purge = Some(purge);
@@ -113,6 +147,25 @@ impl SessionRuntime {
     #[must_use]
     pub fn plan_driver(&self) -> &Arc<Mutex<crate::plan::PlanDriver>> {
         &self.plan_driver
+    }
+
+    #[must_use]
+    pub fn verification_driver(&self) -> &Arc<Mutex<crate::verification::VerificationDriver>> {
+        &self.verification_driver
+    }
+
+    /// Zero-overhead atomic flag indicating whether any verification obligations exist.
+    #[must_use]
+    pub fn has_verification_obligations_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.has_verification_obligations)
+    }
+
+    /// Shared verification mutation hook handle (used by file-activity invalidation).
+    #[must_use]
+    pub fn verification_mutation_hook_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<Option<VerificationMutationHook>>> {
+        Arc::clone(&self.verification_mutation_hook)
     }
 
     /// The embedding's cron store; `None` when no scheduler is wired.
@@ -172,8 +225,10 @@ impl SessionRuntime {
                 .then(|| std::path::PathBuf::from(&self.binding.session_file))
         });
         let plan_driver = self.plan_driver.clone();
-        let plan_session = goal_session;
+        let plan_session = goal_session.clone();
         let plan_mutation_hook = self.plan_mutation_hook.clone();
+        let plan_verify_driver = self.verification_driver.clone();
+        let plan_has_verify = Arc::clone(&self.has_verification_obligations);
         for request_type in [
             "plan_get",
             "plan_write",
@@ -186,6 +241,8 @@ impl SessionRuntime {
             let session = plan_session.clone();
             let hook = plan_mutation_hook.clone();
             let log_path = session_log_path.clone();
+            let verify_driver = plan_verify_driver.clone();
+            let has_verify = Arc::clone(&plan_has_verify);
             handlers.register(
                 request_type,
                 host_handler(move |payload| {
@@ -193,6 +250,8 @@ impl SessionRuntime {
                     let session = session.clone();
                     let hook = hook.clone();
                     let log_path = log_path.clone();
+                    let verify_driver = verify_driver.clone();
+                    let has_verify = Arc::clone(&has_verify);
                     Box::pin(async move {
                         if matches!(request_type, "plan_get" | "plan.get") {
                             let is_coordinator = driver.lock().await.is_coordinator();
@@ -212,7 +271,7 @@ impl SessionRuntime {
                                 }
                             }
                         }
-                        let outcome = {
+                        let mut outcome = {
                             let mut driver = driver.lock().await;
                             let mut session = session.lock().await;
                             crate::plan::handle_plan_host_request(
@@ -222,8 +281,119 @@ impl SessionRuntime {
                                 &mut session,
                             )?
                         };
+                        if matches!(request_type, "plan_write" | "plan.write")
+                            && has_verify.load(Ordering::Relaxed)
+                        {
+                            let op = payload.data.get("op").and_then(Value::as_str).unwrap_or("");
+                            if matches!(op, "done" | "advance" | "write" | "set") {
+                                if let Some(warning) =
+                                    verify_driver.lock().await.open_obligation_summary()
+                                {
+                                    if let Some(obj) = outcome.response.as_object_mut() {
+                                        let entry = obj
+                                            .entry("warnings")
+                                            .or_insert_with(|| Value::Array(Vec::new()));
+                                        if let Some(arr) = entry.as_array_mut() {
+                                            arr.push(Value::String(warning));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if let (Some(mutation), Some(hook)) = (outcome.mutation, hook) {
                             hook(mutation);
+                        }
+                        Ok(outcome.response)
+                    })
+                }),
+            );
+        }
+        let verify_driver = self.verification_driver.clone();
+        let verify_session = goal_session;
+        let verify_hook = Arc::clone(&self.verification_mutation_hook);
+        let verify_flag = Arc::clone(&self.has_verification_obligations);
+        let verify_telemetry = self.telemetry_client.clone();
+        for request_type in [
+            "verify_get",
+            "verify_declare",
+            "verify_record",
+            "verify_invalidate",
+            "verify_waive",
+            "verify_challenge_begin",
+            "verify_clear",
+            "verify.get",
+            "verify.declare",
+            "verify.record",
+            "verify.invalidate",
+            "verify.waive",
+            "verify.challenge_begin",
+            "verify.clear",
+        ] {
+            let driver = verify_driver.clone();
+            let session = verify_session.clone();
+            let hook_slot = Arc::clone(&verify_hook);
+            let flag = Arc::clone(&verify_flag);
+            let log_path = session_log_path.clone();
+            let telemetry = verify_telemetry.clone();
+            handlers.register(
+                request_type,
+                host_handler(move |payload| {
+                    let driver = driver.clone();
+                    let session = session.clone();
+                    let hook_slot = Arc::clone(&hook_slot);
+                    let flag = Arc::clone(&flag);
+                    let log_path = log_path.clone();
+                    let telemetry = telemetry.clone();
+                    Box::pin(async move {
+                        if matches!(request_type, "verify_get" | "verify.get") {
+                            let is_coordinator = driver.lock().await.is_coordinator();
+                            if !is_coordinator {
+                                let root_file = {
+                                    let session = session.lock().await;
+                                    resolve_child_root_session_file(&session, log_path.as_deref())
+                                };
+                                if let Some(root_file) = root_file {
+                                    let state =
+                                        crate::verification::read_persisted_verification_from_file(
+                                            &root_file,
+                                        );
+                                    return Ok(match state {
+                                        Some(s) => serde_json::to_value(s)?,
+                                        None => serde_json::json!({
+                                            "schema": pa_types::verification::VERIFICATION_SCHEMA_VERSION,
+                                            "obligations": [],
+                                            "revision": 0,
+                                            "updatedAt": 0,
+                                            "challengeRuns": 0,
+                                            "counts": pa_types::verification::VerificationCounts::default(),
+                                        }),
+                                    });
+                                }
+                            }
+                        }
+                        let outcome = {
+                            let mut driver = driver.lock().await;
+                            let mut session = session.lock().await;
+                            let out = crate::verification::handle_verification_host_request(
+                                request_type,
+                                &payload.data,
+                                &mut driver,
+                                &mut session,
+                            )?;
+                            flag.store(driver.has_obligations(), Ordering::Relaxed);
+                            out
+                        };
+                        if let (Some(tel), Some(client)) = (outcome.telemetry, telemetry) {
+                            tel.track(&client);
+                        }
+                        if let Some(mutation) = outcome.mutation {
+                            let hook = hook_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            if let Some(hook) = hook {
+                                hook(mutation);
+                            }
                         }
                         Ok(outcome.response)
                     })
@@ -676,5 +846,90 @@ mod tests {
                 Value::Null
             );
         }
+    }
+
+    #[tokio::test]
+    async fn plan_done_surfaces_open_verification_warning_and_children_stay_read_only() {
+        let session = Arc::new(Mutex::new(persisted_session()));
+        let runtime = SessionRuntime::new(
+            &*session.lock().await,
+            None,
+            "live-verify".to_string(),
+            SessionBinding {
+                session_id: "session-verify".to_string(),
+                session_file: String::new(),
+                cwd: "/w".to_string(),
+            },
+        );
+        let mut handlers = HostRequestHandlers::default();
+        runtime.register_host_handlers(Arc::clone(&session), &mut handlers);
+
+        // Zero obligations -> plan_write carries no verification warning.
+        let plan_write = handlers.get("plan_write").unwrap().clone();
+        let p1 = plan_write(payload(serde_json::json!({
+            "op": "write",
+            "items": ["Fix bug", "Verify"]
+        })))
+        .await
+        .unwrap();
+        assert!(p1.get("warnings").is_none());
+
+        // Declare a failing obligation -> plan_write(done) surfaces advisory warning.
+        let verify_declare = handlers.get("verify_declare").unwrap().clone();
+        verify_declare(payload(serde_json::json!({
+            "id": "orig_repro",
+            "statement": "ordered values union succeeds"
+        })))
+        .await
+        .unwrap();
+        let verify_record = handlers.get("verify_record").unwrap().clone();
+        verify_record(payload(serde_json::json!({
+            "id": "orig_repro",
+            "passed": false,
+            "observation": "ORDER BY error"
+        })))
+        .await
+        .unwrap();
+
+        let p2 = plan_write(payload(serde_json::json!({
+            "op": "done",
+            "steps": [1]
+        })))
+        .await
+        .unwrap();
+        let warnings = p2["warnings"].as_array().expect("advisory warning present");
+        assert!(warnings.iter().any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("1 failed [orig_repro]"))));
+
+        // Once obligation passes (real scope), warning disappears.
+        verify_record(payload(serde_json::json!({
+            "id": "orig_repro",
+            "passed": true,
+            "scope": "real",
+            "observation": "all queries pass"
+        })))
+        .await
+        .unwrap();
+        let p3 = plan_write(payload(serde_json::json!({
+            "op": "done",
+            "steps": [2]
+        })))
+        .await
+        .unwrap();
+        assert!(p3.get("warnings").is_none());
+
+        // Child sessions cannot mutate obligations.
+        runtime
+            .verification_driver()
+            .lock()
+            .await
+            .set_coordinator(false);
+        assert!(verify_declare(payload(serde_json::json!({
+            "id": "child_hack",
+            "statement": "should fail"
+        })))
+        .await
+        .is_err());
     }
 }

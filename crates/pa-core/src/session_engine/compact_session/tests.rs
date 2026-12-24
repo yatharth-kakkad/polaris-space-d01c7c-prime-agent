@@ -152,3 +152,51 @@ fn active_plan_compaction_line_is_zero_overhead_when_absent_or_terminal_and_list
     assert!(append_active_plan_line(&mut summary2, Some(&terminal_plan)).is_none());
     assert_eq!(summary2, "Done summary");
 }
+
+#[test]
+fn active_verification_compaction_line_is_zero_overhead_when_absent_or_resolved() {
+    let mut summary = "Prior summary".to_string();
+    assert!(append_active_verification_line(&mut summary, None).is_none());
+    assert_eq!(summary, "Prior summary");
+
+    let mut driver = crate::verification::VerificationDriver::new(true);
+    driver
+        .declare(
+            &serde_json::json!({
+                "id": "repro_1",
+                "statement": "distance equals sqrt(5)"
+            }),
+            None,
+        )
+        .unwrap();
+    driver
+        .record(
+            &serde_json::json!({
+                "id": "repro_1",
+                "passed": false,
+                "observation": "returned 1"
+            }),
+            None,
+        )
+        .unwrap();
+    let state = driver.current().unwrap();
+    let suffix = append_active_verification_line(&mut summary, Some(&state))
+        .expect("appended suffix when failed obligation exists");
+    assert!(suffix.contains("1 failed [repro_1]"));
+    assert!(suffix.contains("rlm.verify.status()"));
+
+    driver
+        .record(
+            &serde_json::json!({
+                "id": "repro_1",
+                "passed": true,
+                "scope": "real"
+            }),
+            None,
+        )
+        .unwrap();
+    let resolved = driver.current().unwrap();
+    let mut summary2 = "Clean summary".to_string();
+    assert!(append_active_verification_line(&mut summary2, Some(&resolved)).is_none());
+    assert_eq!(summary2, "Clean summary");
+}

@@ -221,6 +221,9 @@ pub struct AgentSession {
     /// Shared session plan driver (wired by `SessionEngine`) for
     /// zero-overhead compaction continuity when an unfinished plan is active.
     plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
+    /// Shared session verification driver for zero-overhead compaction continuity
+    /// when open verification obligations exist.
+    verification_driver: Option<Arc<tokio::sync::Mutex<crate::verification::VerificationDriver>>>,
     pending_file_shifts: Option<Arc<std::sync::Mutex<file_shifts::PendingFileShifts>>>,
 }
 
@@ -296,6 +299,7 @@ impl AgentSession {
             refinement_cancel: std::sync::Mutex::default(),
             usage_store,
             plan_driver: None,
+            verification_driver: None,
             pending_file_shifts: None,
         };
         this.ensure_harness_digest_context().await?;
@@ -322,6 +326,14 @@ impl AgentSession {
     /// Bind the session's shared plan driver for compaction continuity.
     pub fn set_plan_driver(&mut self, driver: Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>) {
         self.plan_driver = Some(driver);
+    }
+
+    /// Bind the session's shared verification driver for compaction continuity.
+    pub fn set_verification_driver(
+        &mut self,
+        driver: Arc<tokio::sync::Mutex<crate::verification::VerificationDriver>>,
+    ) {
+        self.verification_driver = Some(driver);
     }
 
     /// Bind the session's shared pending cross-session file-shift buffer.

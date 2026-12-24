@@ -935,6 +935,7 @@ impl Supervisor {
                         outbound_type.as_str(),
                         "model_catalog_changed"
                             | "plan_changed"
+                            | "verification_changed"
                             | "subagent_spawned"
                             | "subagent_collected"
                     ) {

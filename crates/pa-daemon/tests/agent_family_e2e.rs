@@ -1297,6 +1297,7 @@ async fn parent_renames_a_child_end_to_end() {
             board_post_hook: None,
             plan_driver: None,
             plan_mutation_hook: None,
+            telemetry_client: None,
         },
         None,
         None,

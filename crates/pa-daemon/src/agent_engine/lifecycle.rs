@@ -230,6 +230,7 @@ impl AgentSessionEngine {
             plan_driver: std::sync::Mutex::new(None),
             pending_file_shifts: std::sync::Mutex::new(None),
             plan_mutation_hook: std::sync::Mutex::new(None),
+            verification_mutation_hook: std::sync::Mutex::new(None),
             file_activity_callback: std::sync::Mutex::new(None),
             roster_push_hook: std::sync::Mutex::new(None),
             model_refusal_telemetry,
@@ -415,6 +416,21 @@ impl AgentSessionEngine {
             .plan_mutation_hook
             .lock()
             .expect("plan mutation hook lock") = Some(hook);
+    }
+
+    /// Installs the worker's verification mutation hook, invoked after kernel `verify_*` updates.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the verification mutation hook slot's mutex is poisoned.
+    pub fn set_verification_mutation_hook(
+        &self,
+        hook: pa_core::session_engine::runtime::VerificationMutationHook,
+    ) {
+        *self
+            .verification_mutation_hook
+            .lock()
+            .expect("verification mutation hook lock") = Some(hook);
     }
 
     /// Installs the worker's file-activity callback, receiving coalesced kernel write/cwd batches.
@@ -1616,6 +1632,14 @@ impl AgentSessionEngine {
                 .clone()
             {
                 engine.turn_boundary.bind_session_model_host(host);
+            }
+            if let Some(hook) = self
+                .verification_mutation_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                engine.set_verification_mutation_hook(hook);
             }
         })
     }

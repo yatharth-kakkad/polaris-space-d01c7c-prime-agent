@@ -34,6 +34,7 @@ from .factory import (
 )
 from .board import board
 from .plan import plan
+from .verify import verify
 from .skills import skills
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
 from .user_question import ask, ask_question
@@ -1357,6 +1358,7 @@ class _RLMNamespace:
     inbox = _RLMInboxNamespace()
     board = board
     plan = plan
+    verify = verify
     bash_watchdog = bash_watchdog
     skills = skills
 
@@ -1419,6 +1421,7 @@ __all__ = [
     "list_subagents",
     "persistent_shells",
     "plan",
+    "verify",
     "progress_note",
     "rename",
     "rlm",

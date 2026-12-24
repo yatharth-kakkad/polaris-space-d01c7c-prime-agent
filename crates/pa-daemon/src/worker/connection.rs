@@ -87,6 +87,14 @@ impl OutboundFrame {
         }
     }
 
+    pub(crate) fn verification_changed(payload: Vec<u8>) -> Self {
+        OutboundFrame {
+            payload,
+            outbound_type: "verification_changed",
+            seq: 0,
+        }
+    }
+
     pub(crate) fn session_file_activity(payload: Vec<u8>) -> Self {
         OutboundFrame {
             payload,
@@ -1124,8 +1132,7 @@ impl Worker {
             .unwrap_or("anonymous")
             .to_string();
         if let Some(token) = payload.get("connectionToken").and_then(Value::as_str) {
-            let final_release =
-                payload.get("finalRelease").and_then(Value::as_bool) == Some(true);
+            let final_release = payload.get("finalRelease").and_then(Value::as_bool) == Some(true);
             self.release_session_attachments(token, final_release);
             let held_elsewhere = self
                 .session_attachments

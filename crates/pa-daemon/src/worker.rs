@@ -56,9 +56,9 @@ use create::{active_session_id_of, worker_server_capabilities};
 pub(crate) use summary::{
     broadcast_custom_row_locked, broadcast_plan_changed, broadcast_session_file_activity,
     broadcast_subagent_lifecycle, compact_action_label, emit_worker_event_locked,
-    emit_worker_event_with, persist_and_broadcast_plan_changed, persist_and_emit_goal_update,
-    persist_custom_row, push_roster_delta, session_snapshot, session_summary, RosterPushContext,
-    SummaryInputs,
+    emit_worker_event_with, persist_and_broadcast_plan_changed,
+    persist_and_broadcast_verification_changed, persist_and_emit_goal_update, persist_custom_row,
+    push_roster_delta, session_snapshot, session_summary, RosterPushContext, SummaryInputs,
 };
 use turn::TurnRunner;
 
@@ -888,6 +888,15 @@ impl Worker {
             let plan_events = Arc::clone(&events);
             concrete.set_plan_mutation_hook(Arc::new(move |persisted| {
                 persist_and_broadcast_plan_changed(&plan_core, &plan_events, &persisted);
+            }));
+            let verify_core = Arc::clone(&core);
+            let verify_events = Arc::clone(&events);
+            concrete.set_verification_mutation_hook(Arc::new(move |persisted| {
+                persist_and_broadcast_verification_changed(
+                    &verify_core,
+                    &verify_events,
+                    &persisted,
+                );
             }));
             concrete.set_usage_store(std::sync::Arc::new(CoreUsageStore {
                 core: Arc::clone(&core),

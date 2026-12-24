@@ -312,6 +312,8 @@ fn assembled_tools_match_host_and_role() {
             ("rlm.plan.show()", [true; 4]),
             ("rlm.plan.write(", [root; 4]),
             ("await rlm.plan.write([...])", [root; 4]),
+            ("rlm.verify.status()", [true; 4]),
+            ("rlm.verify.expect(", [root; 4]),
             ("goal.complete(", [root; 4]),
             ("rlm.ask", interactive),
             ("await rlm.ask(...)", interactive),
@@ -438,6 +440,13 @@ fn prompt_token_for_host_request(request: &str) -> Option<String> {
             "rlm.board.post" | "rlm.board.read" | "rlm.board.claim" | "rlm.board.release"
             | "rlm.board.vote" | "rlm.board.tally" => "rlm.board",
             "plan.get" | "plan.write" | "plan.clear" => "rlm.plan",
+            "verify.get"
+            | "verify.declare"
+            | "verify.record"
+            | "verify.invalidate"
+            | "verify.waive"
+            | "verify.challenge_begin"
+            | "verify.clear" => "rlm.verify",
             other => other,
         }
         .to_string(),

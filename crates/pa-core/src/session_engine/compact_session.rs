@@ -639,6 +639,20 @@ pub(crate) fn append_active_plan_line(
     Some(suffix)
 }
 
+/// Format and append a compact reminder at the end of a compaction summary
+/// when open or mock-only verification obligations exist, returning the appended suffix.
+/// Appends nothing (0 bytes) when no obligations exist or all are passed/waived.
+pub(crate) fn append_active_verification_line(
+    summary: &mut String,
+    state: Option<&pa_types::verification::SessionVerificationState>,
+) -> Option<String> {
+    let warning = crate::verification::open_obligation_summary_for(state)?;
+    let suffix =
+        format!("\n\n{warning} Inspect with rlm.verify.status() and re-verify before finalizing.");
+    summary.push_str(&suffix);
+    Some(suffix)
+}
+
 /// Rebuild the live agent context after compaction. Keep session-only roles
 /// (especially the compaction boundary) until the provider conversion seam.
 #[must_use]

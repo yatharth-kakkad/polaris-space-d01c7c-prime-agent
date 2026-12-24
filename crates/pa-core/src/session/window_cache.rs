@@ -83,6 +83,8 @@ pub(super) struct Snapshot {
     pub goal: Option<crate::goals::GoalState>,
     #[serde(default)]
     pub plan: Option<pa_types::plan::PersistedPlanState>,
+    #[serde(default)]
+    pub verification: Option<pa_types::verification::PersistedVerificationState>,
     /// Whether the active branch already carries an
     /// [`crate::session::ANTHROPIC_WARNING_SHOWN_CUSTOM_TYPE`] row: the
     /// subscription warning's once-per-session-lifecycle gate, hydrated

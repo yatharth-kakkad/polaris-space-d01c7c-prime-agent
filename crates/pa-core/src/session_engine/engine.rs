@@ -220,6 +220,12 @@ pub struct SessionEngine {
     /// The same instance the kernel `goal.*` host handlers reach, so `/goal`
     /// and `goal.complete()` observe one state machine.
     pub goal_driver: std::sync::Arc<tokio::sync::Mutex<super::goal_driver::GoalDriver>>,
+    /// Shared verification obligation ledger reached by kernel `verify_*` host handlers.
+    pub verification_driver:
+        std::sync::Arc<tokio::sync::Mutex<crate::verification::VerificationDriver>>,
+    /// Live-installable post-mutation hook for `verify_*` updates (daemon workers install this
+    /// to persist JSONL rows and broadcast `verification_changed`).
+    verification_runtime: std::sync::Arc<super::runtime::SessionRuntime>,
     /// `/goal` pause/clear/start and the kernel's `goal.complete` withdraw
     /// queued goal-context turns through it; `None` when no queue.
     pub queued_goal_context_purge: Option<super::runtime::QueuedGoalContextPurge>,
@@ -422,6 +428,7 @@ pub async fn create_session_for_client(
             board_post_hook: config.board_post_hook.clone(),
             plan_driver: config.plan_driver.clone(),
             plan_mutation_hook: config.plan_mutation_hook.clone(),
+            telemetry_client: config.telemetry.as_ref().map(|t| t.client.clone()),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
@@ -719,6 +726,62 @@ pub async fn create_session_for_client(
         on_background_cell.as_ref(),
         python_cell_timeout_ms,
     );
+    let verify_file_activity: Option<crate::kernel::shared::FileActivityCallback> = {
+        let upstream = config.on_file_activity.clone();
+        let verify_driver = Arc::clone(wiring.runtime.verification_driver());
+        let verify_flag = wiring.runtime.has_verification_obligations_flag();
+        let verify_hook = wiring.runtime.verification_mutation_hook_handle();
+        let verify_session = Arc::clone(&wiring.session);
+        let verify_telemetry = config.telemetry.as_ref().map(|t| t.client.clone());
+        Some(Arc::new(move |activity| {
+            if !activity.paths.is_empty() && verify_flag.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let paths = activity.paths.clone();
+                let driver = Arc::clone(&verify_driver);
+                let hook_slot = Arc::clone(&verify_hook);
+                let session = Arc::clone(&verify_session);
+                let telemetry = verify_telemetry.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mutation = {
+                            let mut d = driver.lock().await;
+                            let mut s = session.lock().await;
+                            d.invalidate_paths(&paths, Some(&mut s)).ok().flatten()
+                        };
+                        if let Some(persisted) = mutation {
+                            if let Some(client) = telemetry {
+                                if let Some(state) = persisted.state.as_ref() {
+                                    pa_telemetry::VerificationUpdated {
+                                        action: pa_telemetry::VerificationAction::Invalidate,
+                                        status: Some(
+                                            pa_types::verification::ObligationStatus::Stale
+                                                .as_str(),
+                                        ),
+                                        scope: None,
+                                        total_obligations: state.counts.total as u64,
+                                        open_obligations: state.counts.open_count() as u64,
+                                        stale_obligations: state.counts.stale as u64,
+                                        challenge_runs: u64::from(state.challenge_runs),
+                                    }
+                                    .track(&client);
+                                }
+                            }
+                            let hook = hook_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            if let Some(hook) = hook {
+                                hook(persisted);
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some(cb) = &upstream {
+                cb(activity);
+            }
+        }))
+    };
     let provisioner = super::runtime_wiring::kernel_provisioner(
         session_id.clone(),
         handlers,
@@ -738,7 +801,7 @@ pub async fn create_session_for_client(
         on_background_cell,
         on_restore,
         config.on_background_work_settled.clone(),
-        config.on_file_activity.clone(),
+        verify_file_activity,
         on_unavailable_skills,
         on_bootstrap_result,
         config.kernel_ready_gate.clone(),
@@ -1151,6 +1214,7 @@ pub async fn create_session_for_client(
     session.set_agent_dir(config.agent_dir.clone());
     session.set_usage_store(std::sync::Arc::clone(&wiring.usage_store));
     session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
+    session.set_verification_driver(std::sync::Arc::clone(wiring.runtime.verification_driver()));
     if let Some(pending_file_shifts) = pending_file_shifts {
         session.set_pending_file_shifts(pending_file_shifts);
     }
@@ -1309,6 +1373,8 @@ pub async fn create_session_for_client(
         agents_files: resources.agents_files,
         system_prompt_inputs,
         goal_driver,
+        verification_driver: std::sync::Arc::clone(wiring.runtime.verification_driver()),
+        verification_runtime: std::sync::Arc::clone(&wiring.runtime),
         queued_goal_context_purge: config.queued_goal_context_purge.clone(),
         mcp_manager,
         turn_boundary,
@@ -1321,6 +1387,13 @@ pub async fn create_session_for_client(
 }
 
 impl SessionEngine {
+    /// Install or replace the post-mutation hook invoked after `verify_*` kernel requests
+    /// (used by daemon workers to persist JSONL rows and broadcast `verification_changed`).
+    pub fn set_verification_mutation_hook(&self, hook: super::runtime::VerificationMutationHook) {
+        self.verification_runtime
+            .set_verification_mutation_hook(hook);
+    }
+
     /// After a model switch, the `model.info` handler, the usage
     /// estimate's context window, and the system prompt follow the model
     /// the session now runs. The agent loop reads the prompt when a run

@@ -23,6 +23,7 @@ pub mod slash_commands;
 pub mod themes;
 pub mod usage;
 pub mod user_question;
+pub mod verification;
 
 use serde::{Deserialize, Serialize};
 

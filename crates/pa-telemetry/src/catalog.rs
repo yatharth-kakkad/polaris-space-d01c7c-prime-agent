@@ -1257,12 +1257,51 @@ const WEB_SEARCH_PROVIDER_CHANGED: EventRule = EventRule {
     )],
 };
 
+/// Adoption of the native verification obligation & clean-room challenge layer.
+/// Carries only fixed-vocabulary enums and counts (never prompts, statements, or paths).
+const VERIFICATION_UPDATED: EventRule = EventRule {
+    name: "verification updated",
+    since: 2,
+    properties: &[
+        (
+            "action",
+            required(enum_rule(
+                &[
+                    "declare",
+                    "record",
+                    "invalidate",
+                    "waive",
+                    "challenge",
+                    "clear",
+                ],
+                "record",
+            )),
+        ),
+        (
+            "status",
+            optional(enum_rule(
+                &["pending", "passed", "failed", "stale", "waived"],
+                "pending",
+            )),
+        ),
+        (
+            "scope",
+            optional(enum_rule(&["real", "mock", "static"], "real")),
+        ),
+        ("total_obligations", required(count())),
+        ("open_obligations", required(count())),
+        ("stale_obligations", required(count())),
+        ("challenge_runs", required(count())),
+    ],
+};
+
 /// Every catalogued event, flattened.
 #[must_use]
 pub fn catalog() -> Vec<&'static EventRule> {
     let mut all: Vec<&'static EventRule> = vec![
         &HARNESS_REFINEMENTS_CHANGED,
         &WEB_SEARCH_PROVIDER_CHANGED,
+        &VERIFICATION_UPDATED,
         &AGENT_STARTED,
         &AGENT_RUN_COMPLETED,
         &AGENT_SESSION_ENDED,

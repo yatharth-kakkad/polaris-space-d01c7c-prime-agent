@@ -52,6 +52,8 @@ pub struct RlmWiring {
     pub plan_driver: Option<Arc<tokio::sync::Mutex<crate::plan::PlanDriver>>>,
     /// Post-mutation hook invoked after kernel `plan_write` / `plan_clear`.
     pub plan_mutation_hook: Option<super::runtime::PlanMutationHook>,
+    /// Optional fire-and-forget adoption telemetry client.
+    pub telemetry_client: Option<pa_telemetry::TelemetryClient>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -169,6 +171,9 @@ pub fn wire_session_runtime(
     }
     if let Some(plan_hook) = rlm.plan_mutation_hook {
         runtime.set_plan_mutation_hook(plan_hook);
+    }
+    if let Some(client) = rlm.telemetry_client {
+        runtime.set_telemetry_client(client);
     }
     runtime.set_session_log_path(rlm.board_log_path.clone());
     let runtime = Arc::new(runtime);

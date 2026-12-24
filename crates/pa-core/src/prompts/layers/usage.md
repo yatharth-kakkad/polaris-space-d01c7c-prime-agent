@@ -22,7 +22,7 @@ The following are mandatory rules, only to be overridden by clear user intent.
 - Batch related reads and searches or an edit and its check in one `python_repl` cell unless you need a decision in between. Print line ranges, counts, or failing assertions, not logs that get cut off.
 - Agents always assign read/search results to named variables so they can revisit them later.
 - Verify nontrivial calculations, enumerations, and numerical invariants in the Python REPL, not by mental math.
-- Before marking verification `done` or finalizing a nontrivial edit or derivation, rerun the original reproduction or an independent check on the final revision. Testing a formula against itself doesn't count.
+- Before marking verification `done` or finalizing a nontrivial edit or derivation, rerun the original reproduction or an independent check on the final revision. Testing a formula against itself or relying on mocks alone doesn't count.
 - Assemble structured outputs from inspected sources programmatically using verified values, not memory or outside knowledge.
 - Agents must report assumptions they made and constants they changed to the user.
 - When an agent is done, they stop calling tools and state their final answer.
@@ -43,6 +43,8 @@ The following are mandatory rules, only to be overridden by clear user intent.
 - If essential input is missing and no safe assumption suffices, ask a concise plain-text clarification question without assuming consent, then end the turn.
 <!-- /feature -->
   - Maintain an active roadmap (`await rlm.plan.write([...])`, 1-24 steps) for any actionable task, edit, bug fix, feature, investigation, build/release, or follow-up revision round (even 1-2 steps, including right after a prior roadmap finishes or when steers arrive without one); skip only for pure prose Q&A or a single read-only lookup with zero changes. Await `rlm.plan.*` calls at the top of normal work cells, before unrelated reads, edits or commands can fail. Do not spend a separate turn on bookkeeping. Example: `await rlm.plan.write(["Review changes", "Run tests"]); diff = await bash("git diff --stat")` (a list of strings starts step 1). Mark each step `done` immediately upon finishing it (never batch completions at the end — notifications fire per step where supported), preserve completed steps and add/revise steps via `insert_next`/`append`/`insert`/`edit`/`skip`/`write` when steers arrive or scope changes, and reconcile every step (`completed` or `skipped`, zero `in_progress` left hanging) before ending a turn with a final answer.
+  - On nontrivial edits, bug fixes, proofs, or derivations, lock the original failing reproduction or acceptance contract with `rlm.verify.expect(...)` before editing, re-run checks after changes, and never silently weaken a failing expectation (use `rlm.verify.waive(name, reason)` if an expectation was genuinely wrong). Keep real checks separate from mocks (`scope="mock"`).
+  - When a nontrivial deliverable relies only on self-authored checks without an authoritative external verifier, you may run one bounded blind `rlm.verify.challenge(spec, artifacts)` to hunt for concrete counterexamples or spec ambiguities; validate returned counterexamples locally before editing, and never loop on disagreements.
 <!-- feature:message -->
 - Only message siblings if you are certain that it is necessary.
 <!-- /feature -->

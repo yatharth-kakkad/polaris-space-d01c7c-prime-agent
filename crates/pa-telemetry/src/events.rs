@@ -229,6 +229,63 @@ impl UpdateHomebrewRefusal {
     }
 }
 
+/// Fixed action vocabulary for `verification updated` adoption telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationAction {
+    Declare,
+    Record,
+    Invalidate,
+    Waive,
+    Challenge,
+    Clear,
+}
+
+impl VerificationAction {
+    /// Wire vocabulary value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Declare => "declare",
+            Self::Record => "record",
+            Self::Invalidate => "invalidate",
+            Self::Waive => "waive",
+            Self::Challenge => "challenge",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// `verification updated`: adoption metrics for durable verification obligations
+/// and clean-room falsification challenges (primitives only; no user content).
+#[derive(Debug, Clone, Copy)]
+pub struct VerificationUpdated {
+    pub action: VerificationAction,
+    pub status: Option<&'static str>,
+    pub scope: Option<&'static str>,
+    pub total_obligations: u64,
+    pub open_obligations: u64,
+    pub stale_obligations: u64,
+    pub challenge_runs: u64,
+}
+
+impl VerificationUpdated {
+    /// Fire-and-forget emit onto the shared telemetry client.
+    pub fn track(&self, client: &TelemetryClient) {
+        let mut properties = Properties::new();
+        properties.set("action", Value::from(self.action.as_str()));
+        if let Some(status) = self.status {
+            properties.set("status", Value::from(status));
+        }
+        if let Some(scope) = self.scope {
+            properties.set("scope", Value::from(scope));
+        }
+        properties.set("total_obligations", Value::from(self.total_obligations));
+        properties.set("open_obligations", Value::from(self.open_obligations));
+        properties.set("stale_obligations", Value::from(self.stale_obligations));
+        properties.set("challenge_runs", Value::from(self.challenge_runs));
+        client.track("verification updated", properties);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

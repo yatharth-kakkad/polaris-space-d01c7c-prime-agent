@@ -377,6 +377,56 @@ pub(crate) fn broadcast_plan_changed(
     }
 }
 
+/// Persist one durable `session_verification_state` custom row to the session JSONL and
+/// broadcast `verification_changed` daemon-wide when persistence succeeds.
+pub(crate) fn persist_and_broadcast_verification_changed(
+    core: &Arc<Mutex<SessionCore>>,
+    events: &Arc<EventPump>,
+    persisted: &pa_types::verification::PersistedVerificationState,
+) {
+    let payload = {
+        let mut core = core.lock().unwrap();
+        if let Some(store) = core.store.as_mut() {
+            match serde_json::to_value(persisted) {
+                Ok(data) => {
+                    if let Err(error) = store.persist_entry(
+                        "custom",
+                        json!({
+                            "customType": pa_types::verification::VERIFICATION_STATE_CUSTOM_TYPE,
+                            "data": data,
+                        }),
+                    ) {
+                        eprintln!(
+                            "pa-daemon: failed to persist session verification state: {error:#}"
+                        );
+                        return;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("pa-daemon: failed to encode session verification state: {error:#}");
+                    return;
+                }
+            }
+        }
+        let session_id = core
+            .store
+            .as_ref()
+            .map(|store| store.session_id().to_string());
+        let outbound = DaemonOutbound::VerificationChanged {
+            active_session_id: core.active_session_id.clone(),
+            session_id,
+            state: persisted.state.clone(),
+            revision: persisted.revision,
+            updated_at: persisted.updated_at,
+            rest: Map::default(),
+        };
+        serde_json::to_vec(&outbound).unwrap_or_default()
+    };
+    if !payload.is_empty() {
+        events.send(OutboundFrame::verification_changed(payload));
+    }
+}
+
 /// Broadcast coalesced kernel file-write / file-read / cwd activity as `session_file_activity`.
 pub(crate) fn broadcast_session_file_activity(
     core: &Arc<Mutex<SessionCore>>,
