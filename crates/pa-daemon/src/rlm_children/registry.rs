@@ -608,6 +608,7 @@ fn ledger_child_records(
             live_observation: None,
             direct_observation: Arc::new(Mutex::new(())),
             notice_delivered: true,
+            active_collectors: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             factory: edge.factory.is_some(),
             factory_task_busy: None,
             // A reseeded row is settled by construction (its watcher is

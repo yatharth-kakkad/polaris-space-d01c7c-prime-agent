@@ -788,6 +788,17 @@ pub async fn create_session_for_client(
             }
         }))
     };
+    let rlm_query_agent: std::sync::Arc<std::sync::OnceLock<std::sync::Weak<Agent>>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    super::rlm_query::register_rlm_query_host_handlers(
+        super::rlm_query::RlmQueryContext {
+            agent: std::sync::Arc::clone(&rlm_query_agent),
+            stream_fn: std::sync::Arc::clone(&stream_fn),
+            usage_store: std::sync::Arc::clone(&wiring.usage_store),
+            session_id: session_id.clone(),
+        },
+        &mut handlers,
+    );
     let provisioner = super::runtime_wiring::kernel_provisioner(
         session_id.clone(),
         handlers,
@@ -1194,6 +1205,7 @@ pub async fn create_session_for_client(
     });
 
     let agent = Arc::new(agent);
+    let _ = rlm_query_agent.set(Arc::downgrade(&agent));
     {
         let spin_detector = std::sync::Arc::clone(&spin_detector);
         let passive_verify_driver = Arc::clone(wiring.runtime.verification_driver());

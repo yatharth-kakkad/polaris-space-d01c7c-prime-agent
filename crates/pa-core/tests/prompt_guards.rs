@@ -314,7 +314,8 @@ fn assembled_tools_match_host_and_role() {
             ("await rlm.plan.write([...])", [root; 4]),
             ("rlm.verify.status()", [true; 4]),
             ("rlm.verify.expect(", [root; 4]),
-            ("rlm.verify.challenge(", [root; 4]),
+            ("rlm.query(", [true; 4]),
+            ("rlm.map(", [true; 4]),
             ("goal.complete(", [root; 4]),
             ("rlm.ask", interactive),
             ("await rlm.ask(...)", interactive),
@@ -361,34 +362,31 @@ fn assembled_tools_match_host_and_role() {
 }
 
 #[test]
-fn challenge_guidance_covers_optional_early_and_late_reviews() {
+fn streamlined_two_tier_rlm_surface_stays_concise_and_orthogonal() {
     let core = core_base(/*is_child*/ false);
     let verify = core
         .lines()
-        .find(|line| line.contains("rlm.verify.challenge("))
+        .find(|line| line.contains("rlm.verify.status()"))
         .expect("the coordinator's verification API");
-    assert!(verify.contains(
-        r#"rlm.verify.challenge(spec: str, artifacts=None, *, focus=None, obligation=None, mode="auto", wait=True)"#
-    ));
-    for mode in ["`auto`", "`contract`", "`artifact`"] {
-        assert!(verify.contains(mode), "missing challenge mode {mode}");
-    }
-
-    let guidance = usage_base(/*is_child*/ false)
+    assert!(verify.contains("rlm.verify.expect("));
+    assert!(!core.contains("rlm.verify.branch("));
+    let full_core = core_layer(/*is_child*/ false);
+    let spawn_line = full_core
         .lines()
-        .find(|line| line.contains("rlm.verify.challenge("))
-        .expect("the coordinator's challenge guidance");
-    for cue in [
-        "without passing your reasoning",
-        r#"rlm.verify.challenge(spec, plan, mode="contract")"#,
-        "before implementing",
-        r#"rlm.verify.challenge(spec, artifacts, mode="artifact")"#,
-        "before finalizing",
-        "concrete counterexamples",
-        "Validate findings locally",
-    ] {
-        assert!(guidance.contains(cue), "challenge guidance lacks {cue:?}");
-    }
+        .find(|line| line.contains("rlm.spawn("))
+        .expect("spawn API line");
+    assert!(spawn_line.contains("isolate: bool = False"));
+    let query = core
+        .lines()
+        .find(|line| line.contains("rlm.query("))
+        .expect("the coordinator's stateless query/map API");
+    assert!(query.contains("schema=None"));
+    assert!(core.lines().any(|line| line.contains("rlm.map(")));
+
+    let usage = usage_layer(/*is_child*/ false);
+    assert!(usage.contains("isolate=True"));
+    assert!(usage.contains("rlm.query("));
+    assert!(usage.contains("rlm.map("));
 }
 
 #[test]

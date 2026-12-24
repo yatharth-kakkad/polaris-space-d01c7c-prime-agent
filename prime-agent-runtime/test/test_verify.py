@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -297,7 +298,7 @@ class VerifyApiUnitTest(unittest.TestCase):
         try:
             from test_repl import ReplProcess, stream_text, wait_for_host_request
         except ImportError:
-            from test.test_repl import ReplProcess, stream_text, wait_for_host_request
+            from .test_repl import ReplProcess, stream_text, wait_for_host_request
 
         repl = ReplProcess()
         self.addCleanup(repl.close)
@@ -413,3 +414,57 @@ class VerifyApiUnitTest(unittest.TestCase):
         self.assertEqual(out["verdict"], "held")
         self.assertTrue(out["settled"])
         self.assertEqual(out["challenge_runs"], 1)
+
+    def test_unexecuted_examples_cannot_falsify_even_in_a_mixed_verdict(self) -> None:
+        claims = [{"input": 1, "expected": 2, "observed": value}
+                  for value in (None, "", "  NOT RUN ", "untested", "N/A", "none")]
+        claims.append({"input": 0, "expected": 1})
+        body = {"verdict": "falsified", "counterexamples": claims}
+        rejected = parse_challenge_verdict(json.dumps(body))
+        self.assertEqual(rejected["verdict"], "unverified")
+        self.assertEqual(rejected["counterexamples"], [])
+        self.assertEqual(rejected["unverified_claims"], claims)
+        observed = {"input": 0, "expected": 1, "observed": 0}
+        mixed = parse_challenge_verdict(json.dumps({**body, "counterexamples": [*claims, observed]}))
+        self.assertEqual(mixed["verdict"], "falsified")
+        self.assertEqual(mixed["counterexamples"], [observed])
+        self.assertEqual(mixed["unverified_claims"], claims)
+
+    def test_artifact_challenge_rechecks_claim_in_caller_cwd(self) -> None:
+        handle = SimpleNamespace(name="review", rlm_child_id="sub-review")
+        claim = {"input": "value", "expected": 1, "observed": 0}
+        answer = json.dumps({"verdict": "falsified", "counterexamples": [claim]})
+        result = SimpleNamespace(status="done", settled=True, answer_text=answer)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(rlm, "host_request", new=AsyncMock(return_value={"challengeRuns": 1})),
+            patch.object(rlm, "spawn", new=AsyncMock(return_value=handle)) as spawn,
+            patch.object(rlm, "collect", new=AsyncMock(return_value=[result])),
+        ):
+            for value, verdict in [("1", "unverified"), ("0", "falsified")]:
+                (Path(tmp) / "value").write_text(value)
+                out = asyncio.run(rlm.verify.challenge(
+                    "Value must be one.", {"path": "value"}, cwd=tmp,
+                    verify_cmd='test "$(cat value)" = 1',
+                ))
+                self.assertIn("execute", spawn.await_args.args[0])
+                self.assertEqual(out["verdict"], verdict)
+                self.assertEqual(out["counterexamples"], [claim] if value == "0" else [])
+                self.assertEqual(out["verification"]["passed"], value == "1")
+
+    def test_artifact_ambiguity_cannot_substitute_for_execution(self) -> None:
+        handle = SimpleNamespace(name="review", rlm_child_id="sub-review")
+        claim = {"input": "[]", "expected": 1, "observed": "not run"}
+        answer = json.dumps({
+            "verdict": "ambiguous", "counterexamples": [claim], "checks_run": ["not run"],
+        })
+        row = SimpleNamespace(status="done", settled=True, answer_text=answer)
+        with (
+            patch.object(rlm, "host_request", new=AsyncMock(return_value={"challengeRuns": 1})),
+            patch.object(rlm, "spawn", new=AsyncMock(return_value=handle)),
+            patch.object(rlm, "collect", new=AsyncMock(return_value=[row])),
+        ):
+            out = asyncio.run(rlm.verify.challenge("Return 1 for empty input.", "solution.py"))
+            self.assertEqual(out["verdict"], "unverified")
+            self.assertEqual(out["counterexamples"], [])
+            self.assertEqual(out["unverified_claims"], [claim])
