@@ -21,10 +21,17 @@ class QueryTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_query_uses_parsed_value_even_for_an_empty_schema(self) -> None:
         self.host.return_value = {"text": "false", "value": False}
-        result = await query("Check", schema={}, system="Decide.", max_tokens=32)
+        result = await query("Check", schema={}, system="Decide.", max_tokens=32, thinking="low")
         self.assertIs(result, False)
         self.host.assert_awaited_once_with(
-            "rlm.query", {"prompt": "Check", "schema": {}, "system": "Decide.", "maxTokens": 32}
+            "rlm.query",
+            {
+                "prompt": "Check",
+                "schema": {},
+                "system": "Decide.",
+                "maxTokens": 32,
+                "thinking": "low",
+            },
         )
 
     async def test_map_plain_prompt_batches_data_and_preserves_failed_slots(self) -> None:

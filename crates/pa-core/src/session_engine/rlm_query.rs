@@ -1,8 +1,10 @@
 //! Stateless calls on the session's authenticated provider. A batch snapshots the
 //! active model once; neither the agent loop nor its conversation is replayed.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::{Arc, OnceLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use anyhow::{ensure, Context, Result};
 use futures::{stream, StreamExt};
@@ -18,7 +20,7 @@ use serde_json::{json, Value};
 
 use super::compaction_exec::add_assistant_usage;
 use super::model_usage::ModelUsage;
-use super::provider_adapter::json_round_trip;
+use super::provider_adapter::{json_round_trip, map_thinking_level, model_thinking_level};
 use super::usage_store::UsageStore;
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 
@@ -34,14 +36,135 @@ fn is_transient_query_error(message: &str) -> bool {
         || low.contains("timed out")
         || low.contains("timeout")
         || low.contains("reset by peer")
+        || low.contains("broken pipe")
+        || low.contains("unexpected eof")
+        || low.contains("stream closed")
+        || low.contains("dns")
+        || low.contains("408")
         || low.contains("429")
         || low.contains("rate limit")
+        || low.contains("rate_limit")
         || low.contains("500")
         || low.contains("502")
         || low.contains("503")
         || low.contains("504")
+        || low.contains("529")
+        || low.contains("server_error")
         || low.contains("overloaded")
         || low.contains("temporarily unavailable")
+}
+
+/// Whether a provider rejection specifically complains about the thinking/reasoning
+/// level (e.g. a thinking-only model rejecting `thinking='none'` or an unsupported effort).
+fn is_thinking_rejection_error(message: &str) -> bool {
+    let low = message.to_ascii_lowercase();
+    (low.contains("400") || low.contains("invalid_request") || low.contains("unsupported"))
+        && (low.contains("thinking")
+            || low.contains("reasoning")
+            || low.contains("effort")
+            || low.contains("budget_tokens"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum QueryThinkingMode {
+    /// Single `rlm.query` call: inherits the parent session's live thinking level by default.
+    Single,
+    /// Parallel `rlm.map` batch: defaults to the model's lightest supported thinking level.
+    Batch,
+}
+
+fn parse_thinking_override(raw: &str) -> Result<ThinkingLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Ok(ThinkingLevel::Off),
+        "minimal" => Ok(ThinkingLevel::Minimal),
+        "low" => Ok(ThinkingLevel::Low),
+        "medium" => Ok(ThinkingLevel::Medium),
+        "high" => Ok(ThinkingLevel::High),
+        "xhigh" => Ok(ThinkingLevel::Xhigh),
+        "max" => Ok(ThinkingLevel::Max),
+        other => anyhow::bail!(
+            "invalid thinking level \"{other}\"; expected off, minimal, low, medium, high, xhigh, or max"
+        ),
+    }
+}
+
+fn resolve_catalog_model(model: &Model, agent_dir: Option<&Path>) -> Option<pa_types::ai::Model> {
+    if let Some(dir) = agent_dir {
+        let models_path = dir.join("models.json");
+        if models_path.is_file() {
+            let auth = crate::auth::AuthStorage::create(dir);
+            let registry = crate::models::ModelRegistry::create(auth, models_path);
+            if let Some(found) = registry
+                .get_all()
+                .into_iter()
+                .find(|m| m.provider == model.provider && m.id == model.id)
+            {
+                return Some(found.clone());
+            }
+        }
+    }
+    pa_ai::models_generated::get_model(&model.provider, &model.id).cloned()
+}
+
+/// Resolve the effective thinking level uniformly across all providers and model
+/// `thinkingLevelMap` shapes:
+/// - Non-reasoning models always stay `Off`.
+/// - Explicit caller `override_level` is clamped to the model's supported levels.
+/// - `QueryThinkingMode::Single` (`rlm.query`) inherits `session_thinking` (clamped).
+/// - `QueryThinkingMode::Batch` (`rlm.map`) clamps `Off` to the model's lightest supported level
+///   (`Off` when supported, else `Minimal` -> `Low` -> `Medium` -> `High`, etc.).
+fn choose_query_thinking(
+    model: &Model,
+    session_thinking: ThinkingLevel,
+    mode: QueryThinkingMode,
+    override_level: Option<ThinkingLevel>,
+    catalog_model: Option<&pa_types::ai::Model>,
+) -> ThinkingLevel {
+    if !model.reasoning {
+        return ThinkingLevel::Off;
+    }
+    let desired = match (override_level, mode) {
+        (Some(explicit), _) => explicit,
+        (None, QueryThinkingMode::Single) => session_thinking,
+        (None, QueryThinkingMode::Batch) => ThinkingLevel::Off,
+    };
+    if let Some(full) = catalog_model {
+        if mode == QueryThinkingMode::Batch && override_level.is_none() {
+            // Only choose `Off` on a reasoning model when its `thinkingLevelMap` explicitly
+            // maps `off` to a non-null provider value; otherwise pick the lightest supported
+            // non-`Off` level so thinking-only models that omit `off` succeed on attempt 0.
+            let off_explicitly_supported = full
+                .thinking_level_map
+                .as_ref()
+                .and_then(|map| map.get(&pa_types::ai::ModelThinkingLevel::Off))
+                .is_some_and(Option::is_some);
+            if !off_explicitly_supported {
+                let clamped = pa_types::ai::clamp_thinking_level(
+                    full,
+                    pa_types::ai::ModelThinkingLevel::Minimal,
+                );
+                return map_thinking_level(clamped);
+            }
+        }
+        let clamped = pa_types::ai::clamp_thinking_level(full, model_thinking_level(desired));
+        return map_thinking_level(clamped);
+    }
+    desired
+}
+
+fn effective_max_tokens(model: &Model, requested: Option<u32>, reasoning: ThinkingLevel) -> u64 {
+    let model_cap = if model.max_tokens > 0 {
+        model.max_tokens.max(16)
+    } else {
+        65_536
+    };
+    let default_budget: u64 = if reasoning != ThinkingLevel::Off {
+        16_384
+    } else {
+        4_096
+    };
+    let chosen = requested.map_or(default_budget, u64::from);
+    chosen.clamp(16, model_cap)
 }
 
 /// Shared by the two host handlers, which are installed before the agent exists.
@@ -51,6 +174,9 @@ pub struct RlmQueryContext {
     pub stream_fn: StreamFn,
     pub usage_store: Arc<dyn UsageStore>,
     pub session_id: String,
+    /// Optional agent config directory used to resolve `models.json` `thinkingLevelMap`
+    /// entries for arbitrary catalog or custom models.
+    pub agent_dir: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +188,7 @@ struct Query {
     system: Option<String>,
     max_tokens: Option<u32>,
     temperature: Option<f64>,
+    thinking: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -145,22 +272,30 @@ fn prepare_schema(schema: &mut Value) -> Result<()> {
 }
 
 impl RlmQueryContext {
-    async fn active_model(&self) -> Result<Model> {
+    async fn active_model_and_thinking(&self) -> Result<(Model, ThinkingLevel)> {
         let agent = self
             .agent
             .get()
             .and_then(Weak::upgrade)
             .context("rlm.query requires a live session")?;
-        let model = agent.state().await.model;
+        let state = agent.state().await;
+        let model = state.model;
         ensure!(
             model != Model::unknown(),
             "Select a model before calling rlm.query or rlm.map"
         );
-        Ok(model)
+        Ok((model, state.thinking_level))
     }
 
     #[tracing::instrument(skip_all, name = "rlm.query")]
-    async fn call(&self, model: &Model, payload: Value) -> Result<Completion> {
+    async fn call(
+        &self,
+        model: &Model,
+        session_thinking: ThinkingLevel,
+        mode: QueryThinkingMode,
+        thinking_cache: &Mutex<HashMap<(String, String, QueryThinkingMode), ThinkingLevel>>,
+        payload: Value,
+    ) -> Result<Completion> {
         let mut query: Query = serde_json::from_value(payload)
             .map_err(|error| anyhow::anyhow!("invalid rlm.query request: {error}"))?;
         ensure!(
@@ -190,30 +325,61 @@ impl RlmQueryContext {
             })],
             tools: Vec::new(),
         };
-        let default_max_tokens = if model.reasoning { 4096 } else { 2048 };
-        // Thinking-only models (e.g. Fireworks GLM-5.3/5.4) reject `thinking='none'`;
-        // supply the lightest supported reasoning level whenever `model.reasoning` is true.
-        let reasoning = if model.reasoning {
-            ThinkingLevel::Low
+        let explicit_thinking = query
+            .thinking
+            .as_deref()
+            .map(parse_thinking_override)
+            .transpose()?;
+        let cache_key = (model.provider.clone(), model.id.clone(), mode);
+        let reasoning = if let Some(explicit) = explicit_thinking {
+            let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
+            choose_query_thinking(
+                model,
+                session_thinking,
+                mode,
+                Some(explicit),
+                catalog_model.as_ref(),
+            )
         } else {
-            ThinkingLevel::Off
+            let cached = thinking_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+                .copied();
+            match cached {
+                Some(level) => level,
+                None => {
+                    let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
+                    let chosen = choose_query_thinking(
+                        model,
+                        session_thinking,
+                        mode,
+                        None,
+                        catalog_model.as_ref(),
+                    );
+                    // Only cache Batch defaults (Single follows live `session_thinking` which may change).
+                    if mode == QueryThinkingMode::Batch {
+                        thinking_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(cache_key.clone(), chosen);
+                    }
+                    chosen
+                }
+            }
         };
-        let options = StreamRequestOptions {
+        let mut options = StreamRequestOptions {
             temperature: query.temperature,
-            max_tokens: Some(u64::from(
-                query
-                    .max_tokens
-                    .unwrap_or(default_max_tokens)
-                    .clamp(16, 8192),
-            )),
+            max_tokens: Some(effective_max_tokens(model, query.max_tokens, reasoning)),
             reasoning,
             // As for side questions, never take the main session's socket or continuation.
             transport: Some(Transport::Sse),
             session_id: Some(self.session_id.clone()),
             ..Default::default()
         };
-        let mut reply: Option<AssistantMessage> = None;
-        for attempt in 0..MAX_TRANSIENT_ATTEMPTS {
+        let mut tried_session_thinking_fallback = false;
+        let mut transient_attempts = 0usize;
+        let reply = loop {
             let stream_res =
                 (self.stream_fn)(model.clone(), context.clone(), options.clone()).await;
             let msg_res: Result<AssistantMessage> = match stream_res {
@@ -232,32 +398,86 @@ impl RlmQueryContext {
             match msg_res {
                 Ok(msg)
                     if msg.stop_reason == StopReason::Error
-                        && attempt + 1 < MAX_TRANSIENT_ATTEMPTS
+                        && !tried_session_thinking_fallback
+                        && msg
+                            .error_message
+                            .as_deref()
+                            .is_some_and(is_thinking_rejection_error) =>
+                {
+                    // Universal fallback for unlisted/custom models whose provider rejects our
+                    // initial thinking level: retry once using the parent session's live level.
+                    let fallback = if session_thinking != options.reasoning {
+                        session_thinking
+                    } else if options.reasoning == ThinkingLevel::Off {
+                        ThinkingLevel::Low
+                    } else {
+                        ThinkingLevel::Off
+                    };
+                    tried_session_thinking_fallback = true;
+                    options.reasoning = fallback;
+                    if mode == QueryThinkingMode::Batch && explicit_thinking.is_none() {
+                        thinking_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(cache_key.clone(), fallback);
+                    }
+                    if query.max_tokens.is_none() {
+                        options.max_tokens = Some(effective_max_tokens(model, None, fallback));
+                    }
+                    continue;
+                }
+                Ok(msg)
+                    if msg.stop_reason == StopReason::Error
+                        && transient_attempts + 1 < MAX_TRANSIENT_ATTEMPTS
                         && msg
                             .error_message
                             .as_deref()
                             .is_some_and(is_transient_query_error) =>
                 {
-                    let delay_ms = 300_u64 * (1_u64 << attempt);
+                    let delay_ms = 300_u64 * (1_u64 << transient_attempts);
+                    transient_attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     continue;
                 }
                 Ok(msg) => {
-                    reply = Some(msg);
-                    break;
+                    break msg;
                 }
                 Err(err)
-                    if attempt + 1 < MAX_TRANSIENT_ATTEMPTS
+                    if !tried_session_thinking_fallback
+                        && is_thinking_rejection_error(&err.to_string()) =>
+                {
+                    let fallback = if session_thinking != options.reasoning {
+                        session_thinking
+                    } else if options.reasoning == ThinkingLevel::Off {
+                        ThinkingLevel::Low
+                    } else {
+                        ThinkingLevel::Off
+                    };
+                    tried_session_thinking_fallback = true;
+                    options.reasoning = fallback;
+                    if mode == QueryThinkingMode::Batch && explicit_thinking.is_none() {
+                        thinking_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(cache_key.clone(), fallback);
+                    }
+                    if query.max_tokens.is_none() {
+                        options.max_tokens = Some(effective_max_tokens(model, None, fallback));
+                    }
+                    continue;
+                }
+                Err(err)
+                    if transient_attempts + 1 < MAX_TRANSIENT_ATTEMPTS
                         && is_transient_query_error(&err.to_string()) =>
                 {
-                    let delay_ms = 300_u64 * (1_u64 << attempt);
+                    let delay_ms = 300_u64 * (1_u64 << transient_attempts);
+                    transient_attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     continue;
                 }
                 Err(err) => return Err(err),
             }
-        }
-        let reply = reply.context("rlm.query failed after transient retries")?;
+        };
         let usage = json_round_trip(&reply.usage).context("invalid rlm.query provider usage")?;
         if let Some(row) = ModelUsage::new("rlm_query", &model.provider, &model.id, usage) {
             let store = Arc::clone(&self.usage_store);
@@ -344,14 +564,26 @@ impl Completion {
 /// Bind the two stateless query operations to this session's kernel.
 pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut HostRequestHandlers) {
     let ctx = Arc::new(ctx);
+    let thinking_cache: Arc<Mutex<HashMap<(String, String, QueryThinkingMode), ThinkingLevel>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let single = Arc::clone(&ctx);
+    let single_cache = Arc::clone(&thinking_cache);
     handlers.register(
         "rlm.query",
         host_handler(move |payload| {
             let ctx = Arc::clone(&single);
+            let cache = Arc::clone(&single_cache);
             async move {
-                let model = ctx.active_model().await?;
-                ctx.call(&model, payload.data).await?.answer(&model.id)
+                let (model, session_thinking) = ctx.active_model_and_thinking().await?;
+                ctx.call(
+                    &model,
+                    session_thinking,
+                    QueryThinkingMode::Single,
+                    &cache,
+                    payload.data,
+                )
+                .await?
+                .answer(&model.id)
             }
         }),
     );
@@ -359,6 +591,7 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
         "rlm.map",
         host_handler(move |payload| {
             let ctx = Arc::clone(&ctx);
+            let cache = Arc::clone(&thinking_cache);
             async move {
                 let batch: Batch = serde_json::from_value(payload.data)
                     .map_err(|error| anyhow::anyhow!("invalid rlm.map request: {error}"))?;
@@ -367,12 +600,26 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
                     (1..=64).contains(&count),
                     "rlm.map requires 1 to 64 requests"
                 );
-                let model = ctx.active_model().await?;
+                let (model, session_thinking) = ctx.active_model_and_thinking().await?;
                 let concurrency = batch.max_concurrency.unwrap_or(8).clamp(1, 16);
                 let mut calls = stream::iter(batch.requests.into_iter().enumerate())
                     .map(|(index, request)| {
-                        let call = ctx.call(&model, request);
-                        async move { (index, call.await) }
+                        let cache = Arc::clone(&cache);
+                        let ctx = Arc::clone(&ctx);
+                        let model = model.clone();
+                        async move {
+                            (
+                                index,
+                                ctx.call(
+                                    &model,
+                                    session_thinking,
+                                    QueryThinkingMode::Batch,
+                                    &cache,
+                                    request,
+                                )
+                                .await,
+                            )
+                        }
                     })
                     .buffer_unordered(concurrency);
                 let mut results = vec![Value::Null; count];
@@ -453,6 +700,7 @@ mod tests {
                     stream_fn,
                     usage_store: Arc::new(Store(tx)),
                     session_id: "session".into(),
+                    agent_dir: None,
                 },
                 &mut handlers,
             );
@@ -529,7 +777,7 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains("main prompt"));
-            assert_eq!(options.max_tokens, Some(8192));
+            assert_eq!(options.max_tokens, Some(9000));
             stream(active, context, options)
         }));
         let history = session.agent.state().await.messages;
@@ -655,9 +903,85 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_model_sets_low_thinking_and_retries_transient_connection_errors() {
-        let mut reasoning_model = model();
-        reasoning_model.reasoning = true;
-        let provider = Arc::new(ScriptedProvider::new(reasoning_model.clone()));
+        // Catalog model whose thinkingLevelMap disallows `off` and `low`, supporting only
+        // `medium`/`high` (e.g. gpt-5.4-pro): Batch clamps to `Medium`, Single inherits `High`.
+        let pro_catalog: pa_types::ai::Model = serde_json::from_value(json!({
+            "id": "any-thinking-only-pro",
+            "name": "Pro",
+            "api": "openai-responses",
+            "provider": "test",
+            "baseUrl": "http://localhost",
+            "reasoning": true,
+            "input": ["text"],
+            "thinkingLevelMap": {"off": null, "minimal": null, "low": null, "medium": "medium", "high": "high"},
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200_000,
+            "maxTokens": 16_000
+        }))
+        .unwrap();
+        let mut pro_model = model();
+        pro_model.reasoning = true;
+        pro_model.max_tokens = 32_768;
+        assert_eq!(
+            choose_query_thinking(
+                &pro_model,
+                ThinkingLevel::High,
+                QueryThinkingMode::Batch,
+                None,
+                Some(&pro_catalog),
+            ),
+            ThinkingLevel::Medium
+        );
+        assert_eq!(
+            choose_query_thinking(
+                &pro_model,
+                ThinkingLevel::High,
+                QueryThinkingMode::Single,
+                None,
+                Some(&pro_catalog),
+            ),
+            ThinkingLevel::High
+        );
+        // Reasoning model that DOES allow `off` stays fast at `Off` for Batch, inherits for Single.
+        let flex_catalog: pa_types::ai::Model = serde_json::from_value(json!({
+            "id": "any-flex-reasoning",
+            "name": "Flex",
+            "api": "anthropic-messages",
+            "provider": "test",
+            "baseUrl": "http://localhost",
+            "reasoning": true,
+            "input": ["text"],
+            "thinkingLevelMap": {"off": "none", "low": "low", "high": "high"},
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 200_000,
+            "maxTokens": 16_000
+        }))
+        .unwrap();
+        assert_eq!(
+            choose_query_thinking(
+                &pro_model,
+                ThinkingLevel::High,
+                QueryThinkingMode::Batch,
+                None,
+                Some(&flex_catalog),
+            ),
+            ThinkingLevel::Off
+        );
+        assert_eq!(
+            choose_query_thinking(
+                &pro_model,
+                ThinkingLevel::High,
+                QueryThinkingMode::Single,
+                None,
+                Some(&flex_catalog),
+            ),
+            ThinkingLevel::High
+        );
+
+        // Unlisted thinking-only model on Batch (`rlm.map`): starts at Off, provider returns 400
+        // rejecting thinking='none', automatically falls back to session's live thinking level
+        // with 16k headroom, and also retries transient 529 overloaded errors.
+        let provider = Arc::new(ScriptedProvider::new(pro_model.clone()));
         provider.push_turn(priced_turn("OK", 4));
         let inner_stream = provider.stream_fn();
         let seen_reasoning = Arc::new(std::sync::Mutex::new(Vec::<ThinkingLevel>::new()));
@@ -673,26 +997,30 @@ mod tests {
             let inner = Arc::clone(&inner_stream);
             Box::pin(async move {
                 if n == 0 {
-                    anyhow::bail!("connection reset by peer");
+                    anyhow::bail!("Provider rejected (400): thinking='none' is not supported");
+                }
+                if n == 1 {
+                    anyhow::bail!("Provider overloaded (529)");
                 }
                 inner(mdl, ctx, opts).await
             })
         });
         let session = Session::new(stream_fn);
-        session.agent.set_model(reasoning_model).await;
+        session.agent.set_model(pro_model).await;
+        session.agent.set_thinking_level(ThinkingLevel::High).await;
         let out = session
-            .request("rlm.query", json!({"prompt": "Say OK"}))
+            .request("rlm.map", json!({"requests": [{"prompt": "Say OK"}]}))
             .await
-            .expect("transient error should retry and succeed");
-        assert_eq!(out["text"], "OK");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+            .expect("400 thinking fallback + 529 transient retry should succeed");
+        assert_eq!(out["results"][0]["text"], "OK");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(
             *seen_reasoning.lock().unwrap(),
-            vec![ThinkingLevel::Low, ThinkingLevel::Low]
+            vec![ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::High]
         );
         assert_eq!(
             *seen_max_tokens.lock().unwrap(),
-            vec![Some(4096), Some(4096)]
+            vec![Some(4096), Some(16_384), Some(16_384)]
         );
     }
 }
