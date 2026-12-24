@@ -1,0 +1,1 @@
+- Plan steps can have short titles while keeping their full technical details.

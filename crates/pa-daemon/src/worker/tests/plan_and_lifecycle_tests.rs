@@ -121,7 +121,10 @@ async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
         .dispatch(
             "plan_update",
             &json!({
-                "items": ["Inspect protocol", "Implement plan", "Verify tests"],
+                "items": [
+                    {"title": "Inspect", "content": "Inspect protocol", "status": "in_progress"},
+                    "Implement plan", "Verify tests"
+                ],
                 "updatedBy": "agent",
             }),
         )
@@ -129,6 +132,8 @@ async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
     assert!(updated.success, "plan_update failed: {updated:?}");
     let data = updated.data.unwrap();
     assert_eq!(data["revision"], 1);
+    assert_eq!(data["plan"]["items"][0]["title"], "Inspect");
+    assert!(data["plan"]["items"][1].get("title").is_none());
     assert_eq!(data["plan"]["items"][0]["status"], "in_progress");
     assert_eq!(data["plan"]["counts"]["total"], 3);
 
@@ -147,6 +152,7 @@ async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
             assert_eq!(*revision, 1);
             assert_eq!(*updated_by, PlanUpdatedBy::Agent);
             let plan = plan.as_ref().expect("plan present");
+            assert_eq!(serde_json::to_value(plan).unwrap(), data["plan"]);
             assert_eq!(plan.items.len(), 3);
             assert_eq!(plan.items[0].status, PlanStepStatus::InProgress);
         }
@@ -166,6 +172,7 @@ async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
     let fetched = reloaded.dispatch("plan_get", &json!({})).await;
     assert!(fetched.success);
     let fetched_data = fetched.data.unwrap();
+    assert_eq!(fetched_data, data);
     assert_eq!(fetched_data["revision"], 1);
     assert_eq!(
         fetched_data["plan"]["items"][0]["content"],
@@ -180,6 +187,7 @@ async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
     assert!(advanced.success, "advance failed: {advanced:?}");
     let adv_data = advanced.data.unwrap();
     assert_eq!(adv_data["revision"], 2);
+    assert_eq!(adv_data["plan"]["items"][0]["title"], "Inspect");
     assert_eq!(adv_data["plan"]["items"][0]["status"], "completed");
     assert_eq!(adv_data["plan"]["items"][1]["status"], "in_progress");
 

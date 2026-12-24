@@ -15,6 +15,9 @@ pub const PLAN_MAX_STEPS: usize = 24;
 /// Maximum character length of a step's `content`.
 pub const PLAN_MAX_CONTENT: usize = 240;
 
+/// Maximum character length of a step's optional display title.
+pub const PLAN_MAX_TITLE: usize = 80;
+
 /// Maximum character length of a step's `activeForm`.
 pub const PLAN_MAX_ACTIVE_FORM: usize = 240;
 
@@ -80,6 +83,8 @@ impl PlanUpdatedBy {
 #[serde(rename_all = "camelCase")]
 pub struct PlanItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub content: String,
     pub status: PlanStepStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +237,7 @@ mod tests {
     fn persisted_plan_state_roundtrips() {
         let item = PlanItem {
             id: "s1".to_string(),
+            title: Some("Review".to_string()),
             content: "Inspect code".to_string(),
             status: PlanStepStatus::InProgress,
             active_form: Some("Inspecting code".to_string()),
