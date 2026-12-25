@@ -146,6 +146,31 @@ fn looks_mocked(code: &str) -> bool {
     patterns.iter().any(|p| code.contains(p))
 }
 
+/// True when a REPL cell only calls stateless LLM helpers (`rlm.query` / `rlm.map`)
+/// without executing any local assertion, test runner, or shell check. Such prose/LLM
+/// replies must never clear `unverified_files` or certify edited code as checked.
+fn is_llm_only_query_cell(code: &str) -> bool {
+    let uses_llm_query = code.contains("rlm.query(") || code.contains("rlm.map(");
+    if !uses_llm_query {
+        return false;
+    }
+    let exec_markers = [
+        "assert ",
+        "assert(",
+        "pytest",
+        "unittest",
+        "cargo test",
+        "npm test",
+        "go test",
+        "lean ",
+        "lake build",
+        "./ctest",
+        "./brun",
+        "bash(",
+    ];
+    !exec_markers.iter().any(|m| code.contains(m))
+}
+
 fn looks_like_check(code: &str, output: &str) -> bool {
     let code_markers = [
         "assert ",
@@ -1022,6 +1047,9 @@ impl VerificationDriver {
         }
         let failed = is_error || had_kernel_error || output_indicates_failure(output);
         let is_check = looks_like_check(code, output);
+        if !failed && is_llm_only_query_cell(code) {
+            return Ok(None);
+        }
         if !failed && (!is_check || self.mutated_files.is_empty()) {
             return Ok(None);
         }
@@ -1796,6 +1824,43 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(!driver.has_attention_items());
+        assert!(driver.open_obligation_summary().is_none());
+    }
+
+    #[test]
+    fn passive_observer_never_marks_code_checked_from_llm_only_rlm_query_prose() {
+        let mut driver = VerificationDriver::new(true);
+        driver
+            .observe_file_writes(&["/repo/solver.py".to_string()], None)
+            .unwrap();
+        // Pure rlm.query prose saying "passed" must NOT clear unverified_files.
+        assert!(driver
+            .observe_repl_execution(
+                "print(await rlm.query('Review solver.py'))",
+                "All checks passed review.",
+                false,
+                false,
+                None,
+            )
+            .unwrap()
+            .is_none());
+        assert!(driver.has_attention_items());
+        assert!(driver
+            .open_obligation_summary()
+            .unwrap()
+            .contains("Edited files not re-verified since last change: [solver.py]."));
+
+        // Executing real local assertions on rlm.query-generated inputs DOES verify.
+        let verified = driver
+            .observe_repl_execution(
+                "cases = await rlm.query('Edge cases', schema={'cases': {'type': 'array'}})\nassert len(cases['cases']) > 0",
+                "ok",
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(verified.is_some());
         assert!(driver.open_obligation_summary().is_none());
     }
 }
