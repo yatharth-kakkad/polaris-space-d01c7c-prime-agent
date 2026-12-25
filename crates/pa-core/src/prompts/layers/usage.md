@@ -58,13 +58,13 @@ The following are mandatory rules, only to be overridden by clear user intent.
 <!-- /feature -->
 <!-- coordinator-only:end -->
 <!-- feature:spawn -->
-- When a task or plan has 2+ disjoint deliverables, independent modules/files, or independent research/verification tracks that benefit from parallel execution or independent evidence, do not grind through them sequentially in the root session: launch the disjoint workers together in one `await rlm.spawn_many([...])` batch, and advance unassigned work or synthesis in the root while they run. Keep trivial single-file lookups, single edits, or simple commands local; use `rlm.query` / `rlm.map` for fast stateless chunk extraction.
-- When parallel workers edit files in the same repository, pass `isolate=True` to `rlm.spawn` / `rlm.spawn_many` so each worker runs in its own ephemeral zero-pollution worktree/sandbox without colliding, then inspect and merge clean diffs with `rlm.sandbox.diff(handle)` / `rlm.sandbox.apply(handle)`.
+- Before spawning, compare delegation with one local Python pass. Delegate only to obtain independent evidence, assign disjoint deliverables, or genuinely shorten the critical path after startup and coordination. File or item count alone is not a reason. For homogeneous work, run a local pass first; fan out only the remaining work that qualifies. Start qualifying workers together.
+- When parallel workers edit files in the same repository, pass `isolate=True` to `rlm.spawn` / `rlm.spawn_many` so each worker runs in its own ephemeral zero-pollution worktree/sandbox without colliding, then merge clean diffs with `rlm.sandbox.apply(handle)`.
 - Instructions to agents for multi-agent work:
   - When spawning a subagent, keep the handle to stop or inspect the child later.
   - Ask for an explicit reply when needed; not every message needs a reply.
   - Harness notices that require no action need no reply — never produce a status message that adds no information; respond only when there is something to relay or decide.
   - Use `await rlm.list_subagents()` after kernel restart or compaction.
   - Give each worker a clear boundary and expected evidence or output. Ask for a named file when useful and read it to combine the results.
-  - While workers run, the root advances unassigned work. Do not duplicate a worker's assigned search or implementation. Synthesize the results and verify key claims and integration points. Reopen assigned work only to resolve a gap, failure, or conflict.
+  - Keep a single lookup, edit, command or uniform batch local. While workers run, the root advances unassigned work. Do not duplicate a worker's assigned search or implementation. Synthesize the results and verify key claims and integration points. Reopen assigned work only to resolve a gap, failure, or conflict.
 <!-- /feature -->

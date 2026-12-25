@@ -392,6 +392,18 @@ pub(crate) fn gather_delivery_batch(
             }
         }
     }
+    // Drop any leading queued inbox arrival row whose ONLY payload is superseded
+    // `cell-done` completions (e.g. an older auto-backgrounded cell whose completion
+    // arrived while newer `python_repl` cells ran and delivered the final answer).
+    while items.front().is_some_and(is_superseded_cell_done_only_row) {
+        let _ = items.pop_front();
+        if let Some(store) = inbox {
+            let _ = store.read(&pa_core::session_engine::inbox::InboxReadFilter {
+                class: Some(pa_types::inbox_notice::INBOX_CLASS_CELL_DONE.to_string()),
+                ..Default::default()
+            });
+        }
+    }
     let Some(first) = items.front() else {
         return Vec::new();
     };
@@ -972,6 +984,9 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         if bash_coverage.interrupted {
             custom_message["details"]["coversInterruptedBash"] = json!(true);
         }
+        if batch_all_superseded_cell_done(&arrivals) {
+            custom_message["details"]["supersededCellOnly"] = json!(true);
+        }
         // The replacement pattern the scheduler's queue keys use: the
         // fresh row replaces the coalesced one instead of stacking.
         core_guard
@@ -1412,6 +1427,52 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
 }
 
+/// Whether an arrivals batch contains ONLY superseded `cell-done` completions.
+fn batch_all_superseded_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> bool {
+    !batch.is_empty()
+        && batch.iter().all(|message| {
+            message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE
+                && message.meta.get("superseded").and_then(Value::as_bool) == Some(true)
+        })
+}
+
+/// Whether a queued item is a bare `cell-done`-only inbox arrival marked superseded.
+fn is_superseded_cell_done_only_row(item: &QueuedItem) -> bool {
+    let Some(details) = item
+        .custom_message
+        .as_ref()
+        .and_then(|row| row.get("details"))
+    else {
+        return false;
+    };
+    details.get("supersededCellOnly").and_then(Value::as_bool) == Some(true)
+        && details.get("wakesCell").and_then(Value::as_bool) != Some(true)
+        && details.get("coversBashDone").and_then(Value::as_bool) != Some(true)
+        && details.get("deliversAgentMessage").and_then(Value::as_bool) != Some(true)
+}
+
+/// Mark any already-queued bare `cell-done`-only arrival row superseded when a
+/// newer `python_repl` cell starts executing, so a stale cell completion queued
+/// while the agent moved on cannot later overwrite the finished final answer.
+pub(crate) fn mark_queued_cell_done_superseded(core: &mut SessionCore) {
+    for item in core.steering.iter_mut().chain(core.follow_up.iter_mut()) {
+        let Some(details) = item
+            .custom_message
+            .as_mut()
+            .and_then(|row| row.get_mut("details"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let bare_cell_done = details.get("coversCellDone").and_then(Value::as_bool) == Some(true)
+            && details.get("wakesCell").and_then(Value::as_bool) != Some(true)
+            && details.get("coversBashDone").and_then(Value::as_bool) != Some(true)
+            && details.get("deliversAgentMessage").and_then(Value::as_bool) != Some(true);
+        if bare_cell_done {
+            details.insert("supersededCellOnly".to_string(), json!(true));
+        }
+    }
+}
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct BashCoverage {
     done: bool,
