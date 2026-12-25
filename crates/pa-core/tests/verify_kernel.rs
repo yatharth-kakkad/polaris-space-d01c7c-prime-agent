@@ -165,12 +165,14 @@ await rlm.verify.expect("calc_eq_5", "calc.py sets VALUE == 5", check=check_calc
 r1 = await rlm.verify.run("calc_eq_5")
 assert r1["obligations"][0]["status"] == "passed", r1
 
-# Attempt silent probe substitution -> MUST raise
+# Reject a locally known substitution before the replacement has side effects.
+attempted = []
 try:
-    await rlm.verify.run("calc_eq_5", check=lambda: True)
+    await rlm.verify.run("calc_eq_5", check=lambda: attempted.append(True))
     raise AssertionError("substitution should have been refused")
 except Exception as exc:
     assert "Probe hash mismatch" in str(exc), str(exc)
+assert not attempted
 
 # Mutate watched file -> status() detects drift -> stale -> plan.done warns!
 pathlib.Path("calc.py").write_text("VALUE = 99\n")

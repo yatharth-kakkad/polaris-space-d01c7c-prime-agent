@@ -1,0 +1,1 @@
+- Verification ignores trivially successful assertions and protects locked checks. Batched queries reuse model settings and record which attempts returned unusable results.

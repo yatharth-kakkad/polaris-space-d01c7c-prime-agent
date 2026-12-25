@@ -668,6 +668,9 @@ impl VerificationDriver {
         if item.status == ObligationStatus::Waived {
             bail!("Obligation \"{id}\" has been waived and cannot be recorded as passed/failed.");
         }
+        if passed && !had_traceback && item.probe_hash.is_some() && probe_hash.is_none() {
+            bail!("Locked check for {id:?} requires its probe receipt; use await rlm.verify.run(name).");
+        }
         if let (Some(locked), Some(given)) = (&item.probe_hash, &probe_hash) {
             if locked != given {
                 bail!(
@@ -1286,6 +1289,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(hash_err.to_string().contains("Probe hash mismatch"));
+        let locked = driver.current();
+        assert!(driver
+            .record(&json!({"id":"distance_repro", "passed":true}), None)
+            .is_err());
+        assert_eq!(driver.current(), locked);
     }
 
     #[test]

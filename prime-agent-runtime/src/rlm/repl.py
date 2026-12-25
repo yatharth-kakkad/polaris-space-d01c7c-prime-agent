@@ -95,6 +95,52 @@ _TEST_COMMAND = re.compile(
 _DRY_RUN = re.compile(r"(?:^|\s)(?:--(?:no-run|collect-only|dry-run|help|list|version)|-h)(?:\s|$)")
 
 
+def _constant_truth(node: ast.expr) -> bool | None:
+    """Return a known truth value without executing an assertion expression."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        truth = _constant_truth(node.operand)
+        return None if truth is None else not truth
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        if not node.elts:
+            return False
+        return True if any(not isinstance(elt, ast.Starred) for elt in node.elts) else None
+    if isinstance(node, ast.Dict):
+        if not node.keys:
+            return False
+        return True if any(key is not None for key in node.keys) else None
+    if isinstance(node, ast.BoolOp):
+        conjunction = isinstance(node.op, ast.And)
+        unknown = False
+        for value in node.values:
+            truth = _constant_truth(value)
+            if truth is not None and truth != conjunction:
+                return truth
+            unknown |= truth is None
+        return None if unknown else conjunction
+    if isinstance(node, ast.IfExp):
+        condition = _constant_truth(node.test)
+        if condition is not None:
+            return _constant_truth(node.body if condition else node.orelse)
+        body = _constant_truth(node.body)
+        other = _constant_truth(node.orelse)
+        return body if body is not None and body == other else None
+    return None
+
+
+def _constant_expression(node: ast.expr) -> bool:
+    """Identify literal-only expressions, including a statically selected branch."""
+    if isinstance(node, ast.IfExp):
+        condition = _constant_truth(node.test)
+        if condition is not None:
+            return _constant_expression(node.body if condition else node.orelse)
+    if not isinstance(node, (ast.Constant, ast.BoolOp, ast.BinOp, ast.UnaryOp, ast.Compare, ast.IfExp,
+                             ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Subscript, ast.Slice)):
+        return False
+    return all(_constant_expression(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
+
+
 class _CellExecution:
     def __init__(self, *, capture_output: bool = True) -> None:
         self.finished = asyncio.Event()
@@ -109,6 +155,7 @@ class _CellExecution:
         self.stderr_chars = 0
         self.checks: dict[str, tuple[str, int | None]] = {}
         self.assertion: str | None = None
+        self.assertion_can_verify = False
         self.used_inference = False
 
     def check_result(self, status: str) -> dict[str, Any] | None:
@@ -119,7 +166,7 @@ class _CellExecution:
                 return None
             probe = "\n".join(cmd for cmd, _ in self.checks.values())
             passed = all(code == 0 for _, code in self.checks.values())
-        elif self.assertion and not self.used_inference:
+        elif self.assertion and not self.used_inference and (status != "ok" or self.assertion_can_verify):
             probe, passed = self.assertion, True
         else:
             return None
@@ -923,9 +970,12 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     tree = ast.parse(code, filename)
     if __debug__ and (cell := _current_cell_execution.get()) and "assert" in code:
         # Top-level assertions must execute for the cell to return successfully.
-        checks = [ast.dump(stmt.test) for stmt in tree.body if isinstance(stmt, ast.Assert)]
+        checks = [stmt.test for stmt in tree.body if isinstance(stmt, ast.Assert)]
         if checks:
-            cell.assertion = "\n".join(checks)
+            cell.assertion = "\n".join(ast.dump(test) for test in checks)
+            cell.assertion_can_verify = any(
+                _constant_truth(test) is not True and not _constant_expression(test) for test in checks
+            )
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         trailing = ast.Expression(tree.body.pop().value)

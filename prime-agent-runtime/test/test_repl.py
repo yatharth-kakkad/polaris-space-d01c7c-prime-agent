@@ -1318,7 +1318,7 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
 
         self.assertIsNone(evidence("print('pytest: 5 passed')"))
         self.assertIsNone(evidence("if False:\n    assert False"))
-        self.assertTrue(evidence("assert 2 + 2 == 4")["passed"])
+        self.assertTrue(evidence("value = 2\nassert value + 2 == 4")["passed"])
         self.assertFalse(evidence("assert 2 + 2 == 5")["passed"])
         self.repl.execute("setup", "from rlm import bash")
         self.assertIsNone(evidence("await bash('echo pytest passed')"))
@@ -1330,8 +1330,40 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
                 f.write("import unittest\nclass Case(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2+2, 4)\n")
             command = f'cd "{folder}" && python3 -m unittest test_ok'
             self.assertTrue(evidence(f"await bash({command!r})")["passed"])
+            self.assertTrue(evidence(f"assert True\nawait bash({command!r})")["passed"])
         self.assertIsNone(evidence("h = bash('python -m unittest missing_test')"))
         self.assertIsNone(evidence("await h"))  # Old command, potentially different edits.
+
+    def test_verification_rejects_vacuous_assertion_successes(self):
+        vacuous = [
+            "assert True",
+            "assert 2 + 2 == 4",
+            "assert not False",
+            "assert absent == 3 if False else True",
+            "value = 0\nassert value or True",
+            "value = 0\nassert True if value else True",
+            "value = 0\nassert [value == 1]",
+        ]
+        for index, code in enumerate(vacuous):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"vacuous-{index}", code), "done")
+                self.assertEqual(done["status"], "ok")
+                self.assertNotIn("check", done)
+
+        live = [
+            "value = 3\nassert True\nassert value == 3",
+            "value = True\nassert value if True else False",
+            "values = [1]\nassert [*values]",
+        ]
+        for index, code in enumerate(live):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"live-{index}", code), "done")
+                self.assertTrue(done["check"]["passed"])
+        for index, code in enumerate(["assert False", "assert True\nraise ValueError('failure')"]):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"failed-{index}", code), "done")
+                self.assertEqual(done["status"], "error")
+                self.assertFalse(done["check"]["passed"])
 
     def test_verification_does_not_certify_inference(self):
         for call, result in [("query('review')", {"text": "tests passed"}),

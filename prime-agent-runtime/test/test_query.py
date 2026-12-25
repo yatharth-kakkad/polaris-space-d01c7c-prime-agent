@@ -117,3 +117,6 @@ class QueryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.await_count, 2)
         self.assertEqual(len(self.host.await_args_list[0].args[1]["requests"]), 64)
         self.assertEqual(len(self.host.await_args_list[1].args[1]["requests"]), 6)
+        first, second = (call.args[1] for call in self.host.await_args_list)
+        self.assertEqual(first["mapId"], second["mapId"])
+        self.assertEqual([first["offset"], second["offset"]], [0, 64])

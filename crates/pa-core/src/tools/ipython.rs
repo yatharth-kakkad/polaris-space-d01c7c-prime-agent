@@ -431,11 +431,10 @@ fn background_cell_message(detached: &crate::kernel::shared::DetachedCell) -> St
     };
     format!(
         "{cause}; the cell was auto-backgrounded (cell {}) and keeps running — nothing was killed. \
-Answer the incoming message or continue the turn: a new cell can run while it waits at an await \
-point, but not while it runs synchronous code. Read the cell's results only after its completion notice arrives (the inbox carries it, or a full \
-session row when it carries rich output). The user can cancel \
-backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired, which may \
-lose unsnapshotted state.",
+Handle the incoming message or independent work. If only waiting, end this turn; don't schedule \
+sleeps, poll, or relaunch. New cells can run at await points, not during synchronous work. Read \
+results after the completion notice (inbox or a full session row for rich output). Cancelling a \
+cell that ignores interrupts retires the kernel and may lose unsnapshotted state.",
         detached.cell_id
     )
 }

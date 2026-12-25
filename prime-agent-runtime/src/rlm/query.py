@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from string import Formatter
 from typing import Any
+from uuid import uuid4
 
 __all__ = ["query", "map_queries"]
 
@@ -150,9 +151,15 @@ async def map_queries(
 
     out: list[Any] = []
     chunk_size = 64
+    # Single-chunk calls get their ID from the host. Preserve one logical map
+    # and absolute slot numbers across otherwise independent host requests.
+    map_id = uuid4().hex if len(requests) > chunk_size else None
     for start in range(0, len(requests), chunk_size):
         batch = requests[start : start + chunk_size]
-        reply = await host_request("rlm.map", {"requests": batch, "maxConcurrency": max_concurrency})
+        payload = {"requests": batch, "maxConcurrency": max_concurrency}
+        if map_id is not None:
+            payload.update(mapId=map_id, offset=start)
+        reply = await host_request("rlm.map", payload)
         results = reply["results"]
         if not isinstance(results, list) or len(results) != len(batch):
             raise RuntimeError("rlm.map returned the wrong number of results")

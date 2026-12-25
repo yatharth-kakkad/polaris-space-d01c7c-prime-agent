@@ -197,6 +197,8 @@ async def run(
     else:
         active_check = check
         probe_hash = _hash_probe(check)
+        if stored is not None and probe_hash != stored[2]:
+            raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
 
     before = _digest_files(watch_files)
     had_traceback = False
@@ -250,7 +252,7 @@ async def record(
     scope: str | None = None,
     had_traceback: bool = False,
 ) -> dict[str, Any]:
-    """Record a verification outcome observed from an external tool (e.g. Lean, pytest, cargo)."""
+    """Record an external result. Passing a locked probe requires run(), not a manual verdict."""
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
     key = _obligation_name(name)

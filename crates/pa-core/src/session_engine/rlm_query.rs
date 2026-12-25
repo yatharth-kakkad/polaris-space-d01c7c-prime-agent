@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::compaction_exec::add_assistant_usage;
-use super::model_usage::ModelUsage;
+use super::model_usage::{ModelUsage, QueryAttempt};
 use super::provider_adapter::{json_round_trip, map_thinking_level, model_thinking_level};
 use super::usage_store::UsageStore;
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
@@ -287,6 +287,9 @@ struct Batch {
     max_concurrency: Option<usize>,
     #[serde(default)]
     fail_fast: bool,
+    map_id: Option<String>,
+    #[serde(default)]
+    offset: usize,
 }
 
 /// Expand field specs (`{"count":"integer"}`) to required object properties.
@@ -359,8 +362,17 @@ fn prepare_schema(schema: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// One snapshot per host request. Only load the catalog if a slot needs it;
+/// explicit thinking levels still clamp independently against the same model.
+struct ModelSnapshot {
+    model: Model,
+    session_thinking: ThinkingLevel,
+    request_id: uuid::Uuid,
+    catalog: OnceLock<Option<pa_types::ai::Model>>,
+}
+
 impl RlmQueryContext {
-    async fn active_model_and_thinking(&self) -> Result<(Model, ThinkingLevel)> {
+    async fn active_model(&self, map_id: Option<&str>) -> Result<ModelSnapshot> {
         let agent = self
             .agent
             .get()
@@ -372,18 +384,31 @@ impl RlmQueryContext {
             model != Model::unknown(),
             "Select a model before calling rlm.query or rlm.map"
         );
-        Ok((model, state.thinking_level))
+        Ok(ModelSnapshot {
+            model,
+            session_thinking: state.thinking_level,
+            request_id: map_id
+                .map(uuid::Uuid::parse_str)
+                .transpose()?
+                .unwrap_or_else(uuid::Uuid::new_v4),
+            catalog: OnceLock::new(),
+        })
     }
 
     #[tracing::instrument(skip_all, name = "rlm.query")]
     async fn call(
         &self,
-        model: &Model,
-        session_thinking: ThinkingLevel,
-        mode: QueryThinkingMode,
+        active: &ModelSnapshot,
+        slot: Option<usize>,
         thinking_cache: &ThinkingCache,
         payload: Value,
     ) -> Result<Completion> {
+        let model = &active.model;
+        let mode = if slot.is_some() {
+            QueryThinkingMode::Batch
+        } else {
+            QueryThinkingMode::Single
+        };
         let mut query: Query = serde_json::from_value(payload)
             .map_err(|error| anyhow::anyhow!("invalid rlm.query request: {error}"))?;
         ensure!(
@@ -430,7 +455,9 @@ impl RlmQueryContext {
             .then(|| (model.provider.clone(), model.id.clone(), mode));
         let cached = cache_key.as_ref().and_then(|key| cache().get(key).copied());
         let reasoning = cached.unwrap_or_else(|| {
-            let catalog = resolve_catalog_model(model, self.agent_dir.as_deref());
+            let catalog = active
+                .catalog
+                .get_or_init(|| resolve_catalog_model(model, self.agent_dir.as_deref()));
             let chosen = choose_query_thinking(model, explicit_thinking, catalog.as_ref());
             if let Some(key) = &cache_key {
                 cache().insert(key.clone(), chosen);
@@ -454,7 +481,9 @@ impl RlmQueryContext {
         let mut tried_session_thinking_fallback = false;
         let mut transient_attempts = 0usize;
         let mut usage = Usage::default();
-        let reply = loop {
+        let mut attempt = 0;
+        let answer = loop {
+            attempt += 1;
             let stream_res =
                 (self.stream_fn)(model.clone(), context.clone(), options.clone()).await;
             let msg_res: Result<AssistantMessage> = match stream_res {
@@ -470,38 +499,62 @@ impl RlmQueryContext {
                 }
                 Err(err) => Err(err),
             };
-            // A failed attempt can still carry billed usage. Record it before
-            // retrying, and retain it if a later attempt cannot start.
-            if let Ok(msg) = &msg_res {
-                let Some(attempt_usage): Option<Usage> = json_round_trip(&msg.usage) else {
-                    break Err(anyhow::anyhow!("invalid rlm.query provider usage"));
-                };
-                add_assistant_usage(&mut usage, &attempt_usage);
-                if let Some(row) =
-                    ModelUsage::new("rlm_query", &model.provider, &model.id, attempt_usage)
-                {
-                    let store = Arc::clone(&self.usage_store);
-                    let session_id = self.session_id.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = store.append_model_usage(session_id, row).await {
-                            tracing::warn!(%error, "failed to record rlm.query usage");
-                        }
+            // Validate once, before dispatching the existing bill. Never infer a
+            // slot's outcome from transcript order or error text in a sibling.
+            let (result, error) = match msg_res {
+                Err(err) => {
+                    let description = err.to_string();
+                    (Err(err), Some(description))
+                }
+                Ok(msg) => {
+                    let Some(attempt_usage): Option<Usage> = json_round_trip(&msg.usage) else {
+                        break Err(anyhow::anyhow!("invalid rlm.query provider usage"));
+                    };
+                    add_assistant_usage(&mut usage, &attempt_usage);
+                    let stop = msg.stop_reason;
+                    let error = if stop == StopReason::Error {
+                        msg.error_message.clone()
+                    } else {
+                        None
+                    };
+                    let has_text = msg.content.iter().any(|block| {
+                        matches!(block, AssistantContent::Text(part) if !part.text.trim().is_empty())
                     });
+                    let result = Completion::answer(msg, &model.id, query.schema.as_ref(), &usage);
+                    if let Some(mut row) =
+                        ModelUsage::new("rlm_query", &model.provider, &model.id, attempt_usage)
+                    {
+                        let outcome = match stop {
+                            StopReason::Stop if result.is_ok() => "ok",
+                            StopReason::Stop if !has_text => "empty",
+                            StopReason::Stop => "invalid",
+                            StopReason::Length => "length",
+                            StopReason::Error => "error",
+                            StopReason::ToolUse => "toolUse",
+                            StopReason::Aborted => "aborted",
+                        };
+                        row.query = Some(QueryAttempt {
+                            request_id: active.request_id.simple().to_string(),
+                            slot,
+                            attempt,
+                            outcome: outcome.into(),
+                        });
+                        let store = Arc::clone(&self.usage_store);
+                        let session_id = self.session_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = store.append_model_usage(session_id, row).await {
+                                tracing::warn!(%error, "failed to record rlm.query usage");
+                            }
+                        });
+                    }
+                    (result, error)
                 }
-            }
-            // Provider messages and transport failures share the same retry policy.
-            let error = match &msg_res {
-                Ok(msg) if msg.stop_reason == StopReason::Error => {
-                    msg.error_message.as_deref().map(std::borrow::Cow::Borrowed)
-                }
-                Ok(_) => None,
-                Err(err) => Some(std::borrow::Cow::Owned(err.to_string())),
             };
-            let Some(error) = error else { break msg_res };
+            let Some(error) = error else { break result };
             if !tried_session_thinking_fallback && is_thinking_rejection_error(&error) {
                 // Unlisted models may reject the catalog default. Try the session level once.
-                let fallback = if session_thinking != options.reasoning {
-                    session_thinking
+                let fallback = if active.session_thinking != options.reasoning {
+                    active.session_thinking
                 } else if options.reasoning == ThinkingLevel::Off {
                     ThinkingLevel::Low
                 } else {
@@ -522,21 +575,16 @@ impl RlmQueryContext {
                 transient_attempts += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             } else {
-                break msg_res;
+                break result;
             }
         };
-        Ok(Completion {
-            reply,
-            schema: query.schema,
-            usage,
-        })
+        Ok(Completion { answer, usage })
     }
 }
 
 /// Account for the call even if the provider's answer fails validation.
 struct Completion {
-    reply: Result<AssistantMessage>,
-    schema: Option<Value>,
+    answer: Result<Value>,
     usage: Usage,
 }
 
@@ -549,8 +597,12 @@ fn usage_json(usage: &Usage) -> Value {
 }
 
 impl Completion {
-    fn answer(self, model: &str) -> Result<Value> {
-        let reply = self.reply?;
+    fn answer(
+        reply: AssistantMessage,
+        model: &str,
+        schema: Option<&Value>,
+        usage: &Usage,
+    ) -> Result<Value> {
         match reply.stop_reason {
             StopReason::Stop => {}
             StopReason::Length => anyhow::bail!(
@@ -576,13 +628,13 @@ impl Completion {
             })
             .collect();
         ensure!(!text.trim().is_empty(), "rlm.query returned no text");
-        let value = if let Some(schema) = self.schema {
+        let value = if let Some(schema) = schema {
             let value: Value = parse_typed_json(&text)
                 .map_err(|error| anyhow::anyhow!("rlm.query returned invalid JSON: {error}"))?;
             // The tool validator can coerce primitives. Typed replies must match
             // exactly as returned, not merely be convertible to the declared types.
             let checked =
-                pa_agent::validation::validate_tool_arguments("rlm.query", &schema, &value)
+                pa_agent::validation::validate_tool_arguments("rlm.query", schema, &value)
                     .map_err(|error| anyhow::anyhow!("rlm.query schema mismatch: {error}"))?;
             ensure!(
                 checked == value,
@@ -592,7 +644,7 @@ impl Completion {
         } else {
             Value::Null
         };
-        Ok(json!({"text": text, "value": value, "model": model, "usage": usage_json(&self.usage)}))
+        Ok(json!({"text": text, "value": value, "model": model, "usage": usage_json(usage)}))
     }
 }
 
@@ -608,16 +660,10 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
             let ctx = Arc::clone(&single);
             let cache = Arc::clone(&single_cache);
             async move {
-                let (model, session_thinking) = ctx.active_model_and_thinking().await?;
-                ctx.call(
-                    &model,
-                    session_thinking,
-                    QueryThinkingMode::Single,
-                    &cache,
-                    payload.data,
-                )
-                .await?
-                .answer(&model.id)
+                let active = ctx.active_model(/*map_id*/ None).await?;
+                ctx.call(&active, /*slot*/ None, &cache, payload.data)
+                    .await?
+                    .answer
             }
         }),
     );
@@ -634,17 +680,15 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
                     (1..=64).contains(&count),
                     "rlm.map requires 1 to 64 requests"
                 );
-                let (model, session_thinking) = ctx.active_model_and_thinking().await?;
+                ensure!(
+                    batch.offset.checked_add(count).is_some(),
+                    "rlm.map slot offset overflow"
+                );
+                let active = ctx.active_model(batch.map_id.as_deref()).await?;
                 let concurrency = batch.max_concurrency.unwrap_or(8).clamp(1, 16);
                 let mut calls = stream::iter(batch.requests.into_iter().enumerate())
                     .map(|(index, request)| {
-                        let call = ctx.call(
-                            &model,
-                            session_thinking,
-                            QueryThinkingMode::Batch,
-                            &cache,
-                            request,
-                        );
+                        let call = ctx.call(&active, Some(batch.offset + index), &cache, request);
                         async move { (index, call.await) }
                     })
                     .buffer_unordered(concurrency);
@@ -653,7 +697,7 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
                 while let Some((index, completion)) = calls.next().await {
                     let answer = completion.and_then(|reply| {
                         add_assistant_usage(&mut total, &reply.usage);
-                        reply.answer(&model.id)
+                        reply.answer
                     });
                     results[index] = match answer {
                         Ok(answer) => answer,
@@ -719,6 +763,10 @@ mod tests {
 
     impl Session {
         fn new(stream_fn: StreamFn) -> Self {
+            Self::with_agent_dir(stream_fn, /*agent_dir*/ None)
+        }
+
+        fn with_agent_dir(stream_fn: StreamFn, agent_dir: Option<PathBuf>) -> Self {
             let (tx, bills) = mpsc::unbounded_channel();
             let slot = Arc::new(OnceLock::new());
             let mut handlers = HostRequestHandlers::new();
@@ -728,7 +776,7 @@ mod tests {
                     stream_fn,
                     usage_store: Arc::new(Store(tx)),
                     session_id: "session".into(),
-                    agent_dir: None,
+                    agent_dir,
                 },
                 &mut handlers,
             );
@@ -850,17 +898,19 @@ mod tests {
             },
             ..Default::default()
         };
+        let (owner, mut bill) = session.bills.recv().await.unwrap();
+        let attempt = bill.query.take().unwrap();
+        assert!(uuid::Uuid::parse_str(&attempt.request_id).is_ok());
         assert_eq!(
-            session.bills.recv().await,
-            Some((
-                "session".into(),
-                ModelUsage {
-                    source: "rlm_query".into(),
-                    provider: "test".into(),
-                    model_id: "m".into(),
-                    usage,
-                }
-            ))
+            (attempt.slot, attempt.attempt, attempt.outcome.as_str()),
+            (None, 1, "ok")
+        );
+        assert_eq!(
+            (owner, bill),
+            (
+                "session".to_owned(),
+                ModelUsage::new("rlm_query", "test", "m", usage).unwrap()
+            )
         );
         assert!(session.bills.recv().await.is_none());
     }
@@ -955,7 +1005,7 @@ mod tests {
                 "rlm.map",
                 json!({
                     "requests":[
-                        {"prompt":"Empty"},
+                        {"prompt":"Empty", "schema":{}},
                         {"prompt":"Truncated", "schema":{"n":"integer"}},
                         {"prompt":"Malformed", "schema":{}},
                         {"prompt":"Plain"}
@@ -977,12 +1027,22 @@ mod tests {
             result["totalUsage"],
             json!({"input":14,"output":4,"costUsd":1.0})
         );
-        let mut billed_inputs = Vec::new();
+        let mut bills = Vec::new();
         for _ in 0..4 {
-            billed_inputs.push(session.bills.recv().await.unwrap().1.usage.input);
+            let bill = session.bills.recv().await.unwrap().1;
+            let meta = bill.query.unwrap();
+            bills.push((meta.slot.unwrap(), bill.usage.input, meta.outcome));
         }
-        billed_inputs.sort_unstable();
-        assert_eq!(billed_inputs, [2, 3, 4, 5]);
+        bills.sort_unstable();
+        assert_eq!(
+            bills,
+            [
+                (0, 2, "empty".into()),
+                (1, 3, "length".into()),
+                (2, 4, "invalid".into()),
+                (3, 5, "ok".into())
+            ]
+        );
         assert_eq!(provider.calls().len(), 4);
     }
 
@@ -1000,7 +1060,7 @@ mod tests {
                 "rlm.map",
                 json!({
                     "requests":[{"prompt":"Recover"}, {"prompt":"Fail"}, {"prompt":"Last"}],
-                    "maxConcurrency":1
+                    "mapId":"12345678123456781234567812345678", "offset":64, "maxConcurrency":1
                 }),
             )
             .await
@@ -1018,12 +1078,28 @@ mod tests {
             result["totalUsage"],
             json!({"input":14,"output":4,"costUsd":1.0})
         );
-        let mut billed_inputs = Vec::new();
+        let mut billed = Vec::new();
         for _ in 0..4 {
-            billed_inputs.push(session.bills.recv().await.unwrap().1.usage.input);
+            let row = session.bills.recv().await.unwrap().1;
+            let meta = row.query.unwrap();
+            assert_eq!(meta.request_id, "12345678123456781234567812345678");
+            billed.push((
+                meta.slot.unwrap(),
+                meta.attempt,
+                row.usage.input,
+                meta.outcome,
+            ));
         }
-        billed_inputs.sort_unstable();
-        assert_eq!(billed_inputs, [2, 3, 4, 5]);
+        billed.sort_unstable();
+        assert_eq!(
+            billed,
+            [
+                (64, 1, 2, "error".into()),
+                (64, 2, 3, "ok".into()),
+                (65, 1, 4, "error".into()),
+                (66, 1, 5, "ok".into())
+            ]
+        );
         assert_eq!(provider.calls().len(), 5);
     }
 
@@ -1048,6 +1124,57 @@ mod tests {
         let error = session.request("rlm.map", batch).await.unwrap_err();
         assert!(error.to_string().contains("provider failed"), "{error}");
         assert_eq!(provider.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn map_snapshots_the_catalog_but_clamps_each_override_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"test":{
+                "baseUrl":"http://localhost", "api":"openai-completions", "apiKey":"none",
+                "models":[{"id":"m", "reasoning":true, "thinkingLevelMap":{"low":null}}]
+            }}}"#,
+        )
+        .unwrap();
+        let mut active = model();
+        active.reasoning = true;
+        let provider = Arc::new(ScriptedProvider::new(active.clone()));
+        for _ in 0..3 {
+            provider.push_text_turn("OK");
+        }
+        let stream = provider.stream_fn();
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&levels);
+        let session = Session::with_agent_dir(
+            Arc::new(move |model, context, options| {
+                if user_parts(&context) == ["first"] {
+                    std::fs::remove_file(&path).unwrap();
+                }
+                seen.lock().unwrap().push(options.reasoning);
+                stream(model, context, options)
+            }),
+            Some(dir.path().to_owned()),
+        );
+        session.agent.set_model(active).await;
+        let low = json!({"prompt":"second", "thinking":"low"});
+        let batch = json!({
+            "requests":[{"prompt":"first", "thinking":"high"}, low], "maxConcurrency":1
+        });
+        session.request("rlm.map", batch).await.unwrap();
+        session
+            .request("rlm.map", json!({"requests":[low]}))
+            .await
+            .unwrap();
+        assert_eq!(
+            *levels.lock().unwrap(),
+            [
+                ThinkingLevel::High,
+                ThinkingLevel::Medium,
+                ThinkingLevel::Low
+            ]
+        );
     }
 
     #[tokio::test]
