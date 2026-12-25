@@ -1692,63 +1692,41 @@ pub(crate) fn row_wakes_a_cell(item: &QueuedItem) -> bool {
     true
 }
 
-/// Whether one queued row is a cell completion still pending delivery:
-/// a full `[cell-done]` row, or the coalesced inbox arrival row whose
-/// covered batch contains a cell completion (the stored
-/// `details.coversCellDone` bit — a restored row without the bit counts
-/// conservatively, so pending work is never hidden).
-fn is_cell_delivery_row(row: &Value) -> bool {
-    let custom_type = row
-        .get("customType")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if custom_type
-        == pa_core::session_engine::messages::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
-    {
-        return true;
-    }
-    custom_type == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
-        && row.pointer("/details/class").and_then(Value::as_str)
-            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
-        && row
-            .pointer("/details/coversCellDone")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-}
-
-/// The coalesced inbox arrival row whose covered batch contains a bash
-/// completion (the stored `details.coversBashDone` bit — a restored row
-/// without the bit counts conservatively, so pending work is never
-/// hidden).
-fn is_inbox_bash_delivery_row(row: &Value) -> bool {
-    row.get("customType").and_then(Value::as_str)
-        == Some(pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE)
-        && row.pointer("/details/class").and_then(Value::as_str)
-            == Some(pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL)
-        && row
-            .pointer("/details/coversBashDone")
-            .and_then(Value::as_bool)
-            .unwrap_or(true)
-}
-
 /// The completion delivery rows still queued across the steering and
 /// follow-up lanes: full `[bash-done]` notices, full `[cell-done]` rows,
 /// and the coalesced inbox arrival rows covering either — one count per
 /// pending row, never per historical unread inbox entry. A coalesced row
 /// covering both a cell and a bash completion is a single pending
-/// delivery, so it counts once. The headless hold and the
+/// delivery, so it counts once. Missing or invalid coverage bits on a
+/// restored arrival count conservatively. The headless hold and the
 /// outstanding-background counts read it, so awaited work reports until
 /// its row actually delivers.
 pub(crate) fn queued_completion_delivery_rows(core: &SessionCore) -> usize {
+    use pa_core::session_engine::messages::{
+        ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE, ASYNC_BASH_COMPLETION_CUSTOM_TYPE,
+    };
+    use pa_types::inbox_notice::{INBOX_NOTICE_CLASS_ARRIVAL, INBOX_NOTICE_CUSTOM_TYPE};
+
     core.steering
         .iter()
         .chain(core.follow_up.iter())
-        .filter(|item| {
-            item.custom_message.as_ref().is_some_and(|row| {
-                is_bash_completion_row(row)
-                    || is_cell_delivery_row(row)
-                    || is_inbox_bash_delivery_row(row)
-            })
+        .filter_map(|item| item.custom_message.as_ref())
+        .filter(|row| {
+            let custom_type = row["customType"].as_str();
+            if custom_type == Some(INBOX_NOTICE_CUSTOM_TYPE) {
+                let details = &row["details"];
+                return details["class"] == INBOX_NOTICE_CLASS_ARRIVAL
+                    && (["coversCellDone", "coversBashDone"]
+                        .iter()
+                        .any(|key| details[*key].as_bool().unwrap_or(true)));
+            }
+            matches!(
+                custom_type,
+                Some(
+                    ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+                        | ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                )
+            )
         })
         .count()
 }

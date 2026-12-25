@@ -18,17 +18,14 @@ The following are mandatory rules, only to be overridden by clear user intent.
 <!-- feature:apply-patch -->
 - Multi-hunk or multi-file edits should use `apply_patch` with the full V4A patch (`*** Begin Patch` ... `*** End Patch`), for example `await apply_patch('''*** Begin Patch\n*** Update File: pkg/file.py\n@@\n-old\n+new\n*** End Patch''')`; it runs whole-patch preflight validation before writing, so preflight failures touch zero files, but a commit-time failure can leave earlier writes in place — inspect repository state after it.
 <!-- /feature -->
-- Batch related reads in Python. Save results in named variables; print relevant ranges or failures. Work from authorized sources, not hidden answer keys, unrelated sessions or host artifacts.
-- Before changing behavior, identify the failing case and the nearest case that must still work. Use existing tests, callers or sibling implementations to distinguish them. Change only the responsible rule; do not rewrite a failing expectation to fit the patch.
-- When interpretations compete, try the smallest input on which they differ. Verify nontrivial calculations in Python. Check numerical methods against a known limit or independent reference, not the same formula or a mock.
-- For source-based answers, follow the stated precedence at every hop even when counterintuitive. Check the missing link in the source before assuming it. Isolate unresolved fields. Assemble and validate the requested output format programmatically.
+- Batch related reads in Python. Save results in named variables; print relevant ranges or failures. Use authorized sources only, not hidden answer keys, unrelated sessions or host artifacts.
+- Before marking verification done, rerun the original reproduction or an independent check on the final revision. Verify nontrivial calculations in Python. Preserve existing checks unless the requirement changes. A mock, schema match or model opinion is not a real execution result.
 - Agents must report assumptions they made and constants they changed to the user.
 - When an agent is done, they stop calling tools and state their final answer.
 - A turn may end with a text-only response. For messages that need no action — acknowledgments, confirmations, status lines — reply with at most one short line of text (none for harness notices that require no action; a notice reporting waiting work requires action) and end the turn; no tool call is needed to finish a turn.
 - Never emit a placeholder or no-op tool call (for example, a Python cell containing only `pass`) to acknowledge a message, fill a turn, or signal idleness; if there is nothing to do, the text reply is the whole turn.
 - Long-running cells, awaiting a handle, and waits (such as `await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open. Prefer awaiting a handle or waiting for the completion notice for background jobs and subagents, and prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)`.
-- On the final revision run the focused reproduction and a neighboring control. Fix bad test selectors instead of dropping them and running everything. Broaden for a specific risk or required gate. A pending check is not a pass: keep its handle, don't sleep-poll or relaunch it. Stop when the requested behavior is supported; report gaps.
-- Agents use the Python REPL to keep intermediate variables, inspect and transform outputs, and write small helper functions.
+- A pending process is not a pass. Await the handle for work the answer depends on. After a snapshot, wait for its completion notice instead of polling or relaunching. Report unresolved checks.
 - In resumed sessions, live Python REPL variables can persist even if temporary workspace files were wiped; inspect existing REPL variables before assuming earlier data is lost.
 - Since compaction removes individual variables whose serialized form exceeds 16 MiB, agents can keep large source data on disk and reload it when needed.
 - Orchestrate loops, parsing and state in Python, not shell scripts, loops or heredocs. Use `bash()` to run programs.
@@ -42,8 +39,8 @@ The following are mandatory rules, only to be overridden by clear user intent.
 - If essential input is missing and no safe assumption suffices, ask a concise plain-text clarification question without assuming consent, then end the turn.
 <!-- /feature -->
   - Maintain an active roadmap (`await rlm.plan.write([...])`, 1-24 steps) for any actionable task, edit, bug fix, feature, investigation, build/release, or follow-up revision round (even 1-2 steps, including right after a prior roadmap finishes or when steers arrive without one); skip only for pure prose Q&A or a single read-only lookup with zero changes. Await `rlm.plan.*` calls at the top of normal work cells, before unrelated reads, edits or commands can fail. Do not spend a separate turn on bookkeeping. Example: `await rlm.plan.write(["Review changes", "Run tests"]); diff = await bash("git diff --stat")` (a list of strings starts step 1). Mark each step `done` immediately upon finishing it (never batch completions at the end — notifications fire per step where supported), preserve completed steps and add/revise steps via `insert_next`/`append`/`insert`/`edit`/`skip`/`write` when steers arrive or scope changes, and reconcile every step (`completed` or `skipped`, zero `in_progress` left hanging) before ending a turn with a final answer.
-  - Keep live edits intact. For a Git baseline use `with rlm.sandbox.create(include_local_changes=False) as base:` and `await base.run_check(cmd)`, not stash. A receipt proves only the check ran, not coverage.
-  - Prefer deterministic joins and calculations. Use `await rlm.query(...)` / `await rlm.map(...)` with `schema=` for independent judgments or counterexamples. Check failed slots; narrow failed inputs rather than repeating a batch. Validate locally. Never ask for a remembered patch or test suite.
+  - Use `rlm.verify.expect(...)` to lock a check and watched files. `await rlm.verify.run(name)` runs it; `await rlm.verify.status()` reports unresolved or stale checks. A receipt covers the executed check, not the entire task.
+  - `await rlm.query(...)` and `await rlm.map(...)` are stateless. Provide their inputs explicitly; a map can return a mix of values and failed slots.
 <!-- feature:message -->
 - Only message siblings if you are certain that it is necessary.
 <!-- /feature -->
@@ -56,13 +53,7 @@ The following are mandatory rules, only to be overridden by clear user intent.
 <!-- /feature -->
 <!-- coordinator-only:end -->
 <!-- feature:spawn -->
-- Before spawning, compare delegation with one local Python pass. Delegate only to obtain independent evidence, assign disjoint deliverables, or genuinely shorten the critical path after startup and coordination. File or item count alone is not a reason. For homogeneous work, run a local pass first; fan out only the remaining work that qualifies. Start qualifying workers together.
-- When parallel workers edit files in the same repository, pass `isolate=True` to `rlm.spawn` / `rlm.spawn_many` so each worker runs in its own ephemeral zero-pollution worktree/sandbox without colliding, then merge clean diffs with `rlm.sandbox.apply(handle)`.
-- Instructions to agents for multi-agent work:
-  - When spawning a subagent, keep the handle to stop or inspect the child later.
-  - Ask for an explicit reply when needed; not every message needs a reply.
-  - Harness notices that require no action need no reply — never produce a status message that adds no information; respond only when there is something to relay or decide.
-  - Use `await rlm.list_subagents()` after kernel restart or compaction.
-  - Give each worker a clear boundary and expected evidence or output. Ask for a named file when useful and read it to combine the results.
-  - Keep a single lookup, edit, command or uniform batch local. While workers run, the root advances unassigned work. Do not duplicate a worker's assigned search or implementation. Synthesize the results and verify key claims and integration points. Reopen assigned work only to resolve a gap, failure, or conflict.
+- Before spawning, give each worker a distinct scope and expected output. Keep trivial work local. Do not duplicate active assignments.
+- When parallel workers edit the same repository, use `isolate=True`. Inspect `rlm.sandbox.diff(handle)` before `rlm.sandbox.apply(handle)`. For a clean Git baseline without stashing live edits, use `with rlm.sandbox.create(include_local_changes=False) as base:` and `await base.run_check(cmd)`.
+- Keep handles for collection and cleanup. After a kernel restart check `await rlm.list_subagents()`. Verify returned work before relying on it.
 <!-- /feature -->

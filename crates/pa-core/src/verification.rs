@@ -352,29 +352,38 @@ impl VerificationDriver {
         persisted: Option<PersistedVerificationState>,
         is_coordinator: bool,
     ) -> Self {
-        match persisted {
-            Some(mut item) => {
-                if let Some(state) = item.state.as_mut() {
-                    state.counts = VerificationCounts::from_obligations(&state.obligations);
-                }
-                let last_revision = item
-                    .revision
-                    .max(item.state.as_ref().map_or(0, |s| s.revision));
-                Self {
-                    state: item.state,
-                    last_revision,
-                    ..Self::new(is_coordinator)
+        let mut driver = Self::new(is_coordinator);
+        if let Some(persisted) = persisted {
+            driver.last_revision = persisted.revision;
+            driver.state = persisted.state;
+            if let Some(state) = &mut driver.state {
+                driver.last_revision = driver.last_revision.max(state.revision);
+                state.counts = VerificationCounts::from_obligations(&state.obligations);
+                // A resumed check can resolve the same failure without a fresh write.
+                // Never inherit watch paths from the branch we just left.
+                if let Some(last) = state
+                    .obligations
+                    .iter()
+                    .find(|o| o.id == AMBIENT_LAST_CHECK_ID)
+                {
+                    driver.mutated_files.clone_from(&last.watch_files);
+                    if last.status.is_open() {
+                        driver.unverified_files.clone_from(&last.watch_files);
+                    }
                 }
             }
-            None => Self::new(is_coordinator),
         }
+        driver
     }
 
-    /// Adopt a newly loaded state (e.g. after daemon reload or branch switch).
+    /// Adopt the active branch while preserving the embedding's input veto.
     pub fn adopt_persisted(&mut self, persisted: Option<PersistedVerificationState>) {
-        let adopted = Self::from_persisted(persisted, self.is_coordinator);
-        self.state = adopted.state;
-        self.last_revision = self.last_revision.max(adopted.last_revision);
+        let mut adopted = Self::from_persisted(persisted, self.is_coordinator);
+        adopted.last_revision = self.last_revision.max(adopted.last_revision);
+        adopted.pending_input_veto = self.pending_input_veto.take();
+        adopted.stop_gate_sent_this_request = self.stop_gate_sent_this_request;
+        adopted.last_stop_gate_revision = self.last_stop_gate_revision;
+        *self = adopted;
     }
 
     /// Update coordinator permission (depth 0 vs child).
@@ -581,15 +590,19 @@ impl VerificationDriver {
                         );
                     }
                 }
-                if existing.probe_hash.is_none() && probe_hash.is_some() {
+                let mut additions = watch_files;
+                additions.retain(|path| !existing.watch_files.contains(path));
+                if existing.watch_files.len() + additions.len() > VERIFICATION_MAX_WATCH_FILES {
+                    bail!("watch_files may contain at most {VERIFICATION_MAX_WATCH_FILES} entries");
+                }
+                let extended = !additions.is_empty()
+                    || (existing.probe_hash.is_none() && probe_hash.is_some());
+                existing.watch_files.extend(additions);
+                if existing.probe_hash.is_none() {
                     existing.probe_hash = probe_hash;
                 }
-                for path in watch_files {
-                    if !existing.watch_files.contains(&path)
-                        && existing.watch_files.len() < VERIFICATION_MAX_WATCH_FILES
-                    {
-                        existing.watch_files.push(path);
-                    }
+                if extended && existing.status == ObligationStatus::Passed {
+                    existing.status = ObligationStatus::Stale;
                 }
                 existing.updated_at = ts;
                 self.touched_obligations.insert(id);
@@ -948,12 +961,6 @@ impl VerificationDriver {
                 compact_failure_line(output),
             )
         } else {
-            if scope == CheckScope::Real {
-                self.unverified_files.clear();
-                if self.code_edits == CodeEdits::Unchecked {
-                    self.code_edits = CodeEdits::Checked;
-                }
-            }
             (
                 AMBIENT_LAST_CHECK_ID,
                 "Passively observed post-edit check",
@@ -966,11 +973,17 @@ impl VerificationDriver {
         // if something other than the time of observation has changed.
         let state = self.ensure_state_mut(ts);
         let mut changed = false;
+        let mut accepted = false;
         if let Some(item) = state.obligations.iter_mut().find(|o| o.id == id) {
             let new_watches = !watch_snapshot.is_empty()
                 && (item.watch_files.len() != watch_snapshot.len()
                     || watch_snapshot.iter().any(|p| !item.watch_files.contains(p)));
-            if item.status != ObligationStatus::Waived
+            // An unrelated or mock pass must not erase an unresolved real check.
+            accepted = item.status != ObligationStatus::Waived
+                && (failed
+                    || !item.status.is_open()
+                    || (scope == CheckScope::Real && item.probe_hash.as_deref() == Some(probe)));
+            if accepted
                 && (item.status != status
                     || item.scope != scope
                     || item.probe_hash.as_deref() != Some(probe)
@@ -978,6 +991,7 @@ impl VerificationDriver {
                     || new_watches)
             {
                 item.status = status;
+                item.statement = statement.to_owned();
                 item.scope = scope;
                 item.probe_hash = Some(probe.to_owned());
                 item.last_result = Some(observation);
@@ -988,6 +1002,7 @@ impl VerificationDriver {
                 changed = true;
             }
         } else if state.obligations.len() < VERIFICATION_MAX_OBLIGATIONS {
+            accepted = true;
             state.obligations.push(VerificationObligation {
                 id: id.to_string(),
                 statement: statement.to_string(),
@@ -1019,6 +1034,12 @@ impl VerificationDriver {
                 repro.last_result = Some("post-edit real check passed".to_string());
                 repro.updated_at = ts;
                 changed = true;
+            }
+            if accepted {
+                self.unverified_files.clear();
+                if self.code_edits == CodeEdits::Unchecked {
+                    self.code_edits = CodeEdits::Checked;
+                }
             }
         }
         if !changed {
@@ -1124,8 +1145,8 @@ pub(crate) fn telemetry_snapshot(
     }
 }
 
-fn state_response(state: Option<&SessionVerificationState>) -> Result<Value> {
-    let mut response = match state {
+fn state_response(driver: &VerificationDriver) -> Result<Value> {
+    let mut response = match driver.state.as_ref() {
         Some(state) => serde_json::to_value(state)?,
         None => json!({
             "schema": VERIFICATION_SCHEMA_VERSION,
@@ -1136,8 +1157,7 @@ fn state_response(state: Option<&SessionVerificationState>) -> Result<Value> {
             "counts": VerificationCounts::default(),
         }),
     };
-    if let (Some(obj), Some(warn)) = (response.as_object_mut(), open_obligation_summary_for(state))
-    {
+    if let (Some(obj), Some(warn)) = (response.as_object_mut(), driver.open_obligation_summary()) {
         obj.insert("warning".to_string(), Value::String(warn));
     }
     Ok(response)
@@ -1171,7 +1191,7 @@ pub fn handle_verification_host_request(
     let (action, mutation) = match request_type {
         "verify_get" | "verify.get" => {
             return Ok(VerificationHostOutcome {
-                response: state_response(driver.state.as_ref())?,
+                response: state_response(driver)?,
                 mutation: None,
                 telemetry: None,
             });
@@ -1240,7 +1260,7 @@ pub fn handle_verification_host_request(
         )
     });
     Ok(VerificationHostOutcome {
-        response: state_response(state)?,
+        response: state_response(driver)?,
         mutation,
         telemetry,
     })
@@ -1492,6 +1512,83 @@ mod tests {
                 && text.contains("README.md")
                 && !text.contains(AMBIENT_LAST_CHECK_ID)
         );
+    }
+
+    #[test]
+    fn a_different_pass_cannot_erase_a_failed_post_edit_check() {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        driver
+            .observe_file_writes(&["solver.py".into()], None)
+            .unwrap();
+        observe_check(&mut driver, "AssertionError", None);
+        let failure = driver.current();
+        for (code, probe) in [("assert other()", "other"), ("mock.patch('x')", "solve")] {
+            driver
+                .observe_repl_execution(
+                    code,
+                    "ok",
+                    &json!({"passed":true, "probe":probe}),
+                    /*is_error*/ false,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(driver.current(), failure);
+        }
+        assert!(driver.take_stop_gate().is_some());
+        observe_check(&mut driver, "ok", None);
+        assert!(driver.open_obligation_summary().is_none());
+    }
+
+    #[test]
+    fn matching_receipts_resolve_after_reload_and_keep_their_watches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = SessionManager::persisted(dir.path(), dir.path());
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let files = ["src/solver.py".to_string()];
+        driver
+            .observe_file_writes(&files, Some(&mut session))
+            .unwrap();
+        observe_check(&mut driver, "AssertionError", Some(&mut session));
+        session.flush_now().unwrap();
+        let mut reopened =
+            SessionManager::open(dir.path(), dir.path(), session.get_session_file().unwrap());
+        let mut resumed =
+            VerificationDriver::load_persisted(&reopened, /*is_coordinator*/ true);
+        observe_check(&mut resumed, "ok", Some(&mut reopened));
+        assert_eq!(resumed.current().unwrap().counts.passed, 1);
+        resumed
+            .observe_file_writes(&files, Some(&mut reopened))
+            .unwrap();
+        assert_eq!(resumed.current().unwrap().counts.stale, 1);
+    }
+
+    #[test]
+    fn watch_extensions_are_atomic_at_the_limit() {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let files: Vec<_> = (0..VERIFICATION_MAX_WATCH_FILES)
+            .map(|n| format!("src/{n}.rs"))
+            .collect();
+        let lock = json!({"id":"build", "statement":"build completes", "watchFiles":files});
+        driver.declare(&lock, None).unwrap();
+        let original = driver.current();
+        let extra = json!({"id":"build", "statement":"build completes", "probeHash":"new", "watchFiles":["extra.rs"]});
+        assert!(driver.declare(&extra, None).is_err());
+        assert_eq!(driver.current(), original);
+    }
+
+    #[test]
+    fn extending_a_contract_requires_fresh_evidence() {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        let contract = |file: &str| json!({"id":"solve", "statement":"solver is correct", "watchFiles":[file]});
+        driver.declare(&contract("solver.py"), None).unwrap();
+        driver
+            .record(&json!({"id":"solve", "passed":true}), None)
+            .unwrap();
+        driver.declare(&contract("solver.py"), None).unwrap();
+        assert_eq!(driver.current().unwrap().counts.passed, 1);
+        driver.declare(&contract("extra.py"), None).unwrap();
+        assert_eq!(driver.current().unwrap().counts.stale, 1);
+        assert!(driver.take_stop_gate().is_some());
     }
 
     #[test]

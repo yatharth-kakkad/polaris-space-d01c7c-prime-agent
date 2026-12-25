@@ -744,7 +744,7 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     Some(anchor) => {
                         let agent = anchor.agent.upgrade();
                         match agent {
-                            Some(agent) if agent.state().await.is_streaming => {
+                            Some(agent) if agent.run_status().await.is_streaming => {
                                 anchor.recorder.last_turn_request_id()
                             }
                             _ => None,

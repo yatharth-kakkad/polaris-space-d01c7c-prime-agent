@@ -19,7 +19,6 @@ class VerifyApiUnitTest(unittest.TestCase):
     def setUp(self) -> None:
         verify_mod = importlib.import_module("rlm.verify")
         verify_mod._LOCAL_PROBES.clear()
-        verify_mod._LOCAL_WATCH.clear()
 
     def test_expect_run_traceback_and_local_staleness_detection(self) -> None:
         calls: list[tuple[str, dict | None]] = []
@@ -134,8 +133,11 @@ class VerifyApiUnitTest(unittest.TestCase):
                     return handle
 
                 command = f'while [ ! -f "{gate}" ]; do sleep 0.01; done; echo verified'
+                host.return_value = {"obligations": []}
+                await rlm.verify.expect("slow", "check the exit", check=command)
+                host.reset_mock()
                 with patch.object(rlm, "bash", start):
-                    task = asyncio.create_task(rlm.verify.run("slow", check=command))
+                    task = asyncio.create_task(rlm.verify.run("slow"))
                     await asyncio.wait_for(started.wait(), timeout=5)
                     try:
                         # A concurrent ordinary command must still yield normally.

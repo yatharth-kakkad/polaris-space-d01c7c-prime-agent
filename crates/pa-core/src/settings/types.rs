@@ -385,7 +385,7 @@ pub struct SubagentRoutingTiers {
     pub low: Vec<String>,
 }
 
-/// Opt-in task-aware model routing for `rlm.spawn` when no explicit `model` is passed.
+/// Task-aware child model routing. Auto opts in; an unset mode honors `enabled`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SubagentRoutingSettings {

@@ -1583,7 +1583,7 @@ impl AgentSessionEngine {
                         let agent = engine.session.agent();
                         let thinking = match agent.model_override() {
                             Some(route) => route.thinking_level,
-                            None => agent.state().await.thinking_level,
+                            None => agent.run_status().await.thinking_level,
                         };
                         let messages = context
                             .context

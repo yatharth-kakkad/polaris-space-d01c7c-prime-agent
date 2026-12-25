@@ -131,11 +131,13 @@ def _constant_truth(node: ast.expr) -> bool | None:
 
 def _constant_expression(node: ast.expr) -> bool:
     """Identify literal-only expressions, including a statically selected branch."""
+    if isinstance(node, ast.Constant):
+        return True
     if isinstance(node, ast.IfExp):
         condition = _constant_truth(node.test)
         if condition is not None:
             return _constant_expression(node.body if condition else node.orelse)
-    if not isinstance(node, (ast.Constant, ast.BoolOp, ast.BinOp, ast.UnaryOp, ast.Compare, ast.IfExp,
+    if not isinstance(node, (ast.BoolOp, ast.BinOp, ast.UnaryOp, ast.Compare, ast.IfExp,
                              ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Subscript, ast.Slice)):
         return False
     return all(_constant_expression(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
@@ -968,7 +970,7 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     """Compile a cell; a trailing expression compiles separately in eval mode."""
     _record_cell_source(code=code, filename=filename)
     tree = ast.parse(code, filename)
-    if __debug__ and (cell := _current_cell_execution.get()) and "assert" in code:
+    if __debug__ and "assert" in code and (cell := _current_cell_execution.get()):
         # Top-level assertions must execute for the cell to return successfully.
         checks = [stmt.test for stmt in tree.body if isinstance(stmt, ast.Assert)]
         if checks:

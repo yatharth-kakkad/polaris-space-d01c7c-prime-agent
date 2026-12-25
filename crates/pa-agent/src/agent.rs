@@ -69,6 +69,14 @@ impl AgentContinueError {
     }
 }
 
+/// Session settings and stream status read under one lock, without cloning history.
+#[derive(Debug, Clone)]
+pub struct AgentRunStatus {
+    pub model: Model,
+    pub thinking_level: ThinkingLevel,
+    pub is_streaming: bool,
+}
+
 #[derive(Clone)]
 pub struct AgentStateSnapshot {
     pub system_prompt: String,
@@ -949,6 +957,17 @@ impl Agent {
         self.inner.session_id.as_deref()
     }
 
+    /// The same configured model and effort as `state`, without the transcript,
+    /// tools, or partial response. Per-run overrides remain separate.
+    pub async fn run_status(&self) -> AgentRunStatus {
+        let shared = self.inner.shared.lock().await;
+        AgentRunStatus {
+            model: shared.state.model.clone(),
+            thinking_level: shared.state.thinking_level,
+            is_streaming: shared.state.is_streaming,
+        }
+    }
+
     pub async fn state(&self) -> AgentStateSnapshot {
         let shared = self.inner.shared.lock().await;
         AgentStateSnapshot {
@@ -1769,7 +1788,7 @@ mod tests {
             let mut mixed = 0u64;
             let mut samples = 0u64;
             while samples < 20_000 {
-                let state = reader.state().await;
+                let state = reader.run_status().await;
                 let mixed_state = (state.model.id == "model-a"
                     && state.thinking_level != crate::types::ThinkingLevel::High)
                     || (state.model.id == "model-b"

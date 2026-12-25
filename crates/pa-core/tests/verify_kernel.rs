@@ -165,14 +165,29 @@ await rlm.verify.expect("calc_eq_5", "calc.py sets VALUE == 5", check=check_calc
 r1 = await rlm.verify.run("calc_eq_5")
 assert r1["obligations"][0]["status"] == "passed", r1
 
-# Reject a locally known substitution before the replacement has side effects.
-attempted = []
-try:
-    await rlm.verify.run("calc_eq_5", check=lambda: attempted.append(True))
-    raise AssertionError("substitution should have been refused")
-except Exception as exc:
-    assert "Probe hash mismatch" in str(exc), str(exc)
-assert not attempted
+# The host lock must protect a replacement even after losing the kernel cache.
+import importlib
+verify_module = importlib.import_module("rlm.verify")
+for cold in (False, True):
+    if cold:
+        verify_module._LOCAL_PROBES.clear()
+    attempted = []
+    try:
+        await rlm.verify.run("calc_eq_5", check=lambda: attempted.append(True))
+        raise AssertionError("substitution should have been refused")
+    except Exception as exc:
+        assert "Probe hash mismatch" in str(exc), str(exc)
+    assert not attempted
+
+rebound = await rlm.verify.run("calc_eq_5", check=check_calc)
+assert rebound["obligations"][0]["artifactDigest"] == r1["obligations"][0]["artifactDigest"]
+
+# Extending the contract invalidates the earlier pass and retains both paths.
+expanded = await rlm.verify.expect("calc_eq_5", "calc.py sets VALUE == 5", watch=["second.py"])
+assert expanded["obligations"][0]["status"] == "stale", expanded
+rechecked = await rlm.verify.run("calc_eq_5")
+assert rechecked["obligations"][0]["watchFiles"] == ["calc.py", "second.py"]
+assert (await rlm.verify.status())["obligations"][0]["status"] == "passed"
 
 # Mutate watched file -> status() detects drift -> stale -> plan.done warns!
 pathlib.Path("calc.py").write_text("VALUE = 99\n")
@@ -265,18 +280,22 @@ print("VERIFY_KERNEL_E2E_OK")
         .expect("prompt");
     assert_eq!(outcome, pa_core::session_engine::PromptOutcome::Prompt);
 
-    let serialized = {
-        let entries = engine.session.entries().await;
-        serde_json::to_string(&entries).expect("entries json")
-    };
-    assert!(
-        serialized.contains("VERIFY_KERNEL_E2E_OK"),
-        "kernel verification script must succeed end-to-end: {serialized}"
-    );
-    assert!(
-        serialized.contains("session_verification_state"),
-        "durable verification custom entries must be persisted in session: {serialized}"
-    );
+    let entries = serde_json::to_value(engine.session.entries().await).unwrap();
+    let rows = entries.as_array().unwrap();
+    let result = rows
+        .iter()
+        .map(|entry| &entry["message"])
+        .find(|message| message["role"] == "toolResult" && message["toolCallId"] == "call-verify-1")
+        .expect("kernel result");
+    assert_eq!(result["details"]["status"], "ok", "{}", result["content"]);
+    assert!(result["details"]["stdout"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .any(|line| line == "VERIFY_KERNEL_E2E_OK"));
+    assert!(rows
+        .iter()
+        .any(|entry| entry["customType"] == "session_verification_state"));
     let final_state = engine
         .verification_driver
         .lock()

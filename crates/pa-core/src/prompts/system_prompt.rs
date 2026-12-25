@@ -777,14 +777,10 @@ mod tests {
         options.host = HostCapabilities::headless_print();
         let prompt = build_system_prompt(&options);
         for rule in [
-            "one local Python pass",
-            "File or item count alone is not a reason",
-            "For homogeneous work, run a local pass first",
+            "Before spawning",
             "isolate=True",
-            "the root advances unassigned work",
-            "Do not duplicate a worker's assigned search or implementation",
-            "verify key claims and integration points",
-            "only to resolve a gap, failure, or conflict",
+            "rlm.sandbox.diff(handle)",
+            "rlm.sandbox.apply(handle)",
         ] {
             assert!(prompt.contains(rule), "missing delegation rule: {rule}");
         }

@@ -1,18 +1,11 @@
-//! Opt-in task-aware model routing for `rlm.spawn` when no explicit `model` is
-//! passed.
+//! Task-aware model selection for ordinary subagents in Auto mode. An unset
+//! mode honors `subagentRouting.enabled`; fixed selectors and Inherit bypass
+//! routing. Spawn callers do not supply a model.
 //!
-//! When `subagentRouting.enabled` is `true`, the router loads an optional
-//! stat-cached benchmark snapshot (`<agent_dir>/model-benchmarks.json`),
-//! filters configured tier candidates against authenticated catalog models and
-//! `allowedModels`, and selects a candidate via either:
-//! - TypeSafe AI's Jev `/v1/systemone` decision endpoint (when `routerModel`
-//!   starts with `"typesafe/"`, or when `routerModel` is unset and a
-//!   `"typesafe"` API key is configured), or
-//! - a fast one-shot `pa_ai::complete_simple` SSE call.
-//!
-//! Fail-open guarantee: any timeout, auth issue, provider/HTTP error, or
-//! invalid response returns `None` so `rlm.spawn` falls back cleanly to
-//! inheriting the parent model.
+//! Authenticated candidates are filtered by `allowedModels` and can include
+//! scores from the stat-cached `model-benchmarks.json`. Selection uses direct
+//! Jev, OpenRouter Decisions, or the configured SSE router. No decision means
+//! the caller can fall back to the parent subject to the same allowlist.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;

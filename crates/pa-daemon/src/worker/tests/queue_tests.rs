@@ -19,6 +19,50 @@ fn priority_test_item(message: &str, policy: TurnPolicy) -> QueuedItem {
 }
 
 #[test]
+fn completion_arrivals_count_once_and_missing_coverage_is_conservative() {
+    use pa_types::inbox_notice::{
+        INBOX_NOTICE_CLASS_ARRIVAL, INBOX_NOTICE_CLASS_REMINDER, INBOX_NOTICE_CUSTOM_TYPE,
+    };
+
+    let mut core = SessionCore::test_core(None, "/tmp".to_string());
+    for (details, expected) in [
+        (
+            json!({"class": INBOX_NOTICE_CLASS_ARRIVAL, "coversCellDone": true, "coversBashDone": true}),
+            1,
+        ),
+        (
+            json!({"class": INBOX_NOTICE_CLASS_ARRIVAL, "coversCellDone": false, "coversBashDone": false}),
+            0,
+        ),
+        (
+            json!({"class": INBOX_NOTICE_CLASS_ARRIVAL, "coversCellDone": false}),
+            1,
+        ),
+        (
+            json!({"class": INBOX_NOTICE_CLASS_ARRIVAL, "coversBashDone": false}),
+            1,
+        ),
+        (
+            json!({"class": INBOX_NOTICE_CLASS_ARRIVAL, "coversCellDone": false, "coversBashDone": "invalid"}),
+            1,
+        ),
+        (
+            json!({"class": INBOX_NOTICE_CLASS_REMINDER, "coversCellDone": true, "coversBashDone": true}),
+            0,
+        ),
+    ] {
+        let mut item = priority_test_item("arrival", TurnPolicy::Queued);
+        item.custom_message = Some(json!({
+            "customType": INBOX_NOTICE_CUSTOM_TYPE,
+            "details": details,
+        }));
+        core.steering.push_back(item);
+        assert_eq!(queued_completion_delivery_rows(&core), expected);
+        core.steering.clear();
+    }
+}
+
+#[test]
 fn queue_priority_interleaves_lanes_fifo_and_preserves_explicit_order() {
     let mut core = SessionCore::test_core(None, "/tmp".to_string());
     core.steering_mode = "one-at-a-time".to_string();

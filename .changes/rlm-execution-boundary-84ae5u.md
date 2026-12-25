@@ -1,0 +1,1 @@
+- Verification keeps failed checks and watched files across restarts, rejects incomplete watch updates, and marks expanded checks stale. RLM status reads no longer copy the full conversation.

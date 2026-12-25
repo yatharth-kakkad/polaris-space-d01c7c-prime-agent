@@ -1,19 +1,12 @@
-"""Native durable verification obligations and clean-room challenge API (`rlm.verify`).
+"""Verification contracts and opt-in clean-room challenges (``rlm.verify``).
 
-Backed by the Prime Agent host's `verify_*` host requests, which persist
-tamper-evident obligation ledgers (`session_verification_state`) durably across
-compaction and broadcast `verification_changed` daemon events.
+``expect`` declares a durable obligation. ``run`` executes the registered
+probe, or accepts the same probe again after a kernel restart. The host stores
+the probe identity and watches, not executable Python. ``record`` cannot pass
+a locked check. ``status`` checks watched digests; ``waive`` records a reason.
 
-Two composable primitives:
-1. Immutable acceptance contracts (`expect`, `run`, `record`, `waive`, `status`):
-   lock requirements and probes before editing, catch silent test weakening,
-   separate real-runtime checks from mocks, and invalidate passing checks when
-   watched files change.
-2. Single-shot blind clean-room challenge (`challenge`):
-   spawns a fresh child given the raw spec and either a proposed test contract
-   or candidate artifact(s), without the author's reasoning, to find concrete
-   counterexamples or spec ambiguities. Challenges are bounded per
-   obligation/session so agents never get stuck in ping-pong loops.
+``challenge`` starts a bounded independent review only when explicitly called.
+A review is not a passing execution receipt.
 """
 
 from __future__ import annotations
@@ -34,10 +27,22 @@ _in_probe = ContextVar("rlm_in_probe", default=False)
 
 CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
 
-# Session-local probe registry: obligation_id -> (check_callable_or_cmd, watch_files, probe_hash)
-_LOCAL_PROBES: dict[str, tuple[Any, list[str], str]] = {}
-# Session-local watch paths for obligations declared without an inline check
-_LOCAL_WATCH: dict[str, list[str]] = {}
+# The host owns the contract. Only its executable must stay local to Python.
+_Probe = tuple[str | CheckFn | None, list[str], str | None]
+_LOCAL_PROBES: dict[str, _Probe] = {}
+
+
+async def _probe(key: str) -> _Probe:
+    from . import host_request
+
+    if key in _LOCAL_PROBES:
+        return _LOCAL_PROBES[key]
+    # A restarted kernel has lost its executable, not the host's lock or watches.
+    state = await host_request("verify_get", {})
+    for item in state["obligations"]:
+        if item["id"] == key and item["status"] != "waived":
+            return None, item.get("watchFiles", []), item.get("probeHash")
+    raise ValueError(f"No active verification obligation {key!r}.")
 
 
 def _obligation_name(name: str) -> str:
@@ -136,6 +141,8 @@ async def expect(
     key = _obligation_name(name)
     if not isinstance(statement, str) or not statement.strip():
         raise ValueError("statement must be a non-empty string.")
+    if run_now and check is None:
+        raise ValueError("run_now=True requires check to be provided.")
     watch_files = _normalize_watch(watch)
     probe_hash = _hash_probe(check) if check is not None else None
     payload: dict[str, Any] = {
@@ -147,13 +154,13 @@ async def expect(
     if probe_hash is not None:
         payload["probeHash"] = probe_hash
     state = await host_request("verify_declare", payload)
-    if check is not None and probe_hash is not None:
-        _LOCAL_PROBES[key] = (check, watch_files, probe_hash)
-    if watch_files:
-        _LOCAL_WATCH[key] = watch_files
+    # Re-declaration can extend the watch set. Use the merged list, not just
+    # the last caller's paths, for both execution and subsequent drift checks.
+    item = next((o for o in state.get("obligations", []) if o["id"] == key), payload)
+    if check is None and key in _LOCAL_PROBES:
+        check = _LOCAL_PROBES[key][0]
+    _LOCAL_PROBES[key] = (check, item.get("watchFiles", []), item.get("probeHash"))
     if run_now:
-        if check is None:
-            raise ValueError("run_now=True requires check to be provided.")
         return await run(key, scope=scope)
     return state
 
@@ -188,19 +195,13 @@ async def run(
     from . import bash as rlm_bash
 
     key = _obligation_name(name)
-    stored = _LOCAL_PROBES.get(key)
-    watch_files = list(stored[1] if stored is not None else _LOCAL_WATCH.get(key, ()))
-    if check is None:
-        if stored is None:
-            raise ValueError(
-                f"No check registered in this kernel for obligation '{key}'; pass check=..."
-            )
-        active_check, _, probe_hash = stored
-    else:
-        active_check = check
-        probe_hash = _hash_probe(check)
-        if stored is not None and probe_hash != stored[2]:
-            raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
+    registered, watch_files, locked = await _probe(key)
+    active_check = registered if check is None else check
+    if active_check is None:
+        raise ValueError(f"No check registered in this kernel for obligation '{key}'; pass check=...")
+    probe_hash = locked if check is None and locked else _hash_probe(active_check)
+    if locked and probe_hash != locked:
+        raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
 
     before = _digest_files(watch_files)
     had_traceback = False
@@ -237,8 +238,8 @@ async def run(
         key, passed=passed, observation=observation, had_traceback=had_traceback,
         scope=scope, digest=digest, probe_hash=probe_hash,
     )
-    # A rejected check must never replace the locally locked probe.
-    _LOCAL_PROBES.setdefault(key, (active_check, watch_files, probe_hash))
+    # Cache only a probe the host accepted.
+    _LOCAL_PROBES[key] = (active_check, watch_files, probe_hash)
     return state
 
 
@@ -254,9 +255,7 @@ async def record(
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
     key = _obligation_name(name)
-    watch_files = _LOCAL_WATCH.get(key) or (
-        _LOCAL_PROBES[key][1] if key in _LOCAL_PROBES else []
-    )
+    _, watch_files, _ = await _probe(key)
     return await _submit_receipt(
         key, passed=passed, observation=str(observation or ""), had_traceback=bool(had_traceback),
         scope=scope, digest=_digest_files(watch_files),
@@ -267,7 +266,10 @@ async def waive(name: str, reason: str) -> dict[str, Any]:
     """Explicitly waive an obligation with an audited reason (cannot silently delete/weaken)."""
     from . import host_request
 
-    return await host_request("verify_waive", {"id": name.strip(), "reason": reason.strip()})
+    key = _obligation_name(name)
+    state = await host_request("verify_waive", {"id": key, "reason": reason.strip()})
+    _LOCAL_PROBES.pop(key, None)
+    return state
 
 
 async def invalidate(*paths: str) -> dict[str, Any]:
@@ -301,9 +303,9 @@ async def clear() -> dict[str, Any]:
     """Clear all verification obligations when starting a fresh unrelated task."""
     from . import host_request
 
+    state = await host_request("verify_clear", {})
     _LOCAL_PROBES.clear()
-    _LOCAL_WATCH.clear()
-    return await host_request("verify_clear", {})
+    return state
 
 
 _ChallengeArtifacts = (

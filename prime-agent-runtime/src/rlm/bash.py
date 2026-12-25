@@ -2502,7 +2502,7 @@ def bash(
         route = (
             "launch the command (bash() returns immediately and "
             "auto-backgrounds it) and end the turn; a [bash-done] "
-            "notification resumes you. An await always yields after 1 second."
+            "notification resumes you. An await may return a snapshot while the command runs."
             if _completion_notices_wired
             else "launch the command (bash() returns immediately) and read "
             "the handle in a later cell; this session has no [bash-done] "

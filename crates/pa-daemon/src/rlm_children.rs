@@ -450,8 +450,8 @@ struct SupervisorChildSessionsInner {
     /// Active `session`-mode skill triggers marked `inheritChildren: true`, forwarded
     /// into spawned children (`depth > 0`) via `DaemonCommand::Create`.
     inheritable_skill_triggers: std::sync::Mutex<Vec<pa_types::skill_triggers::SkillTriggerSpec>>,
-    /// Optional session-level subagent model override (`provider/id`); used
-    /// when `rlm.spawn` omits `model=`, falling back to `identity.model` when `None`.
+    /// Session selection for ordinary children: fixed model, Inherit, Auto, or
+    /// unset (use the routing settings). The child resolver enforces the allowlist.
     subagent_model: std::sync::Mutex<Option<String>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent

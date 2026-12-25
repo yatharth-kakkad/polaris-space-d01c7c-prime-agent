@@ -1338,6 +1338,7 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
         vacuous = [
             "assert True",
             "assert 2 + 2 == 4",
+            "assert (1, 'x', None) == (1, 'x', None)",
             "assert not False",
             "assert absent == 3 if False else True",
             "value = 0\nassert value or True",
@@ -1352,6 +1353,7 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
 
         live = [
             "value = 3\nassert True\nassert value == 3",
+            "value = (1, 'x', None)\nassert (1, 'x', None) == value",
             "value = True\nassert value if True else False",
             "values = [1]\nassert [*values]",
         ]

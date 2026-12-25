@@ -41,15 +41,15 @@ impl AgentSession {
         // The prior episode never outlives this admission (TS `_clearModelOverrideWhenIdle`): an
         // explicit selection wins over routing lingering from the last dispatched turn, and the
         // settle runs only while no run streams.
-        if !self.agent.state().await.is_streaming {
+        let status = self.agent.run_status().await;
+        if !status.is_streaming {
             (router.swap_target)(None);
             self.agent.set_model_override(None);
         }
         // The live thinking level (the agent state's, matching `request_output_budget`'s
         // read) rides the decision: a mid-run `/effort` or model switch must not
         // route with the build-time level.
-        let live_level =
-            provider_adapter::model_thinking_level(self.agent.state().await.thinking_level);
+        let live_level = provider_adapter::model_thinking_level(status.thinking_level);
         let route = (router.decide)(carries_images, live_level).map_err(anyhow::Error::msg)?;
         let Some(resolved) = route.as_ref() else {
             (router.swap_target)(None);
