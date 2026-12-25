@@ -615,9 +615,8 @@ impl SupervisorChildSessionsInner {
         false
     }
 
-    /// Watch one admitted child until its run settles, then deliver the parent's terminal notice
-    /// (the failure row or the no-reply notice) when the child has not replied since its task;
-    /// the watcher stops as soon as the record is removed.
+    /// Watch one admitted child until its run settles, then deliver a failure
+    /// or a successful exit without a reply. Removing the record stops the watcher.
     pub(super) async fn watch_child_settle(&self, record: &Arc<Mutex<ChildRecord>>) {
         let _waiter_guard = super::WaiterGuard::enter(&self.active_waiters);
         let mut unreachable_polls: u32 = 0;
@@ -824,52 +823,51 @@ impl SupervisorChildSessionsInner {
         recorder.record_child_cancelled(&child_session_id, reason);
     }
 
-    /// Deliver the settled child's terminal notice when it has not replied
-    /// since its task: the failure row for a run whose final turn ended in
-    /// an error, else the no-reply notice. A child that already replied
-    /// gets neither (its answer is the parent's notice; the roster and
-    /// collect still report the error). Exactly-once: the record's notice claim collapses the races between
-    /// the watcher, a natural settle during `delete_subagent`, and the
-    /// delete path itself.
+    /// A reply can be a progress update: it suppresses only the no-reply
+    /// notice, never a later failure. Claim the notice under the record lock
+    /// so the watcher, collect and delete paths cannot deliver it twice.
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
+            if record.notice_delivered {
+                return;
+            }
             // A refinement child's end reaches its parent engine even when
             // it messaged the parent: its final message is the proposal.
             let already_collected = !record.refine_child
-                && (record
-                    .run
-                    .collected_settled
-                    .load(std::sync::atomic::Ordering::SeqCst)
+                && (record.settlement_collected()
                     || record
                         .active_collectors
                         .load(std::sync::atomic::Ordering::SeqCst)
                         > 0);
-            if record.notice_delivered
-                || (record.replied_since_task && !record.refine_child)
-                || already_collected
-            {
-                if already_collected {
-                    record.notice_delivered = true;
-                }
+            if already_collected {
+                record.notice_delivered = true;
                 return;
             }
-            record.notice_delivered = true;
-            if let Some(RunVerdict::Error(Some(error))) = record.run.verdict() {
-                create_rlm_child_failure_message(
+            let message = match record.run.verdict() {
+                Some(RunVerdict::Error(error)) => create_rlm_child_failure_message(
                     &record.rlm_child_id,
                     &record.session_name,
-                    error,
+                    error
+                        .as_deref()
+                        .unwrap_or("Child failed without an error message."),
                     now_ms(),
-                )
-            } else {
-                let notice = RlmChildTerminalNotice::CompletedWithoutReply {
-                    child_id: record.rlm_child_id.clone(),
-                    session_name: record.session_name.clone(),
-                    last_assistant_text_preview: record.answer_preview.clone(),
-                };
-                create_rlm_child_terminal_notice(&notice, now_ms())
-            }
+                ),
+                Some(RunVerdict::Done) => {
+                    if record.replied_since_task && !record.refine_child {
+                        return;
+                    }
+                    let notice = RlmChildTerminalNotice::CompletedWithoutReply {
+                        child_id: record.rlm_child_id.clone(),
+                        session_name: record.session_name.clone(),
+                        last_assistant_text_preview: record.answer_preview.clone(),
+                    };
+                    create_rlm_child_terminal_notice(&notice, now_ms())
+                }
+                Some(RunVerdict::Cancelled(_)) | None => return,
+            };
+            record.notice_delivered = true;
+            message
         };
         self.deliver_terminal_notice(record, message).await;
     }

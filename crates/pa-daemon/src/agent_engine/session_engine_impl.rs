@@ -23,10 +23,9 @@ impl SessionEngine for AgentSessionEngine {
         }
     }
 
-    /// The whole-worker idle passivation gate: the settled gates, no unread
-    /// durable `agent_inbox` items, no active in-memory `skill_triggers`, and no
-    /// active collect/watch waiters on `SupervisorChildSessions` (settled children
-    /// are rediscovered from the spawn ledger on revival).
+    /// The shared settled gates block running children. A whole-worker stop
+    /// also requires no unread inbox items, active triggers, collect/watch
+    /// waiters or child failures still owed to the parent.
     fn can_passivate_worker(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
@@ -40,8 +39,10 @@ impl SessionEngine for AgentSessionEngine {
             if !self.list_skill_triggers().is_empty() {
                 return false;
             }
-            match self.children.clone() {
-                Some(children) => !children.has_active_waiters(),
+            match &self.children {
+                Some(children) => {
+                    !children.has_unnoticed_failure().await && !children.has_active_waiters()
+                }
                 None => true,
             }
         })
