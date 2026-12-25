@@ -87,12 +87,38 @@ class VerifyApiUnitTest(unittest.TestCase):
         req_types = [c[0] for c in calls]
         self.assertEqual(
             req_types,
-            ["verify_declare", "verify_record", "verify_get", "verify_invalidate", "verify_record"],
+            [
+                "verify_declare",
+                "verify_get",
+                "verify_record",
+                "verify_get",
+                "verify_invalidate",
+                "verify_get",
+                "verify_record",
+            ],
         )
 
     def test_callable_requires_local_evidence_on_unchanged_inputs(self) -> None:
         async def exercise(watched):
-            host = AsyncMock(return_value={"value": True})
+            obligations: list[dict] = []
+
+            async def fake_host(request_type: str, payload: dict | None = None):
+                payload = payload or {}
+                if request_type == "verify_declare":
+                    obligations[:] = [
+                        o for o in obligations if o["id"] != payload["id"]
+                    ] + [{
+                        "id": payload["id"],
+                        "status": "pending",
+                        "probeHash": payload.get("probeHash"),
+                        "watchFiles": list(payload.get("watchFiles", [])),
+                    }]
+                    return {"obligations": list(obligations)}
+                if request_type in ("verify_get", "verify_record"):
+                    return {"obligations": list(obligations)}
+                return {"value": True}
+
+            host = AsyncMock(side_effect=fake_host)
 
             def changing_check():
                 watched.write_text("changed", encoding="utf-8")
@@ -133,7 +159,20 @@ class VerifyApiUnitTest(unittest.TestCase):
                     return handle
 
                 command = f'while [ ! -f "{gate}" ]; do sleep 0.01; done; echo verified'
-                host.return_value = {"obligations": []}
+                obligations: list[dict] = []
+
+                async def fake_host(request_type: str, payload: dict | None = None):
+                    payload = payload or {}
+                    if request_type == "verify_declare":
+                        obligations[:] = [{
+                            "id": payload["id"],
+                            "status": "pending",
+                            "probeHash": payload.get("probeHash"),
+                            "watchFiles": list(payload.get("watchFiles", [])),
+                        }]
+                    return {"obligations": list(obligations)}
+
+                host.side_effect = fake_host
                 await rlm.verify.expect("slow", "check the exit", check=command)
                 host.reset_mock()
                 with patch.object(rlm, "bash", start):
@@ -147,19 +186,28 @@ class VerifyApiUnitTest(unittest.TestCase):
                         gate.touch()
                     await asyncio.wait_for(task, timeout=5)
                     await asyncio.wait_for(ordinary.handle._wait(), timeout=5)
-                host.assert_awaited_once()
-                receipt = host.await_args.args[1]
+                self.assertEqual([c.args[0] for c in host.await_args_list], ["verify_get", "verify_record"])
+                receipt = host.await_args_list[-1].args[1]
                 self.assertEqual((receipt["passed"], receipt["observation"]), (True, "exit 0: verified"))
 
         asyncio.run(exercise())
 
     def test_shell_probe_wraps_with_pipefail_and_captures_nonzero_exit(self) -> None:
         recorded: list[dict] = []
+        obligations: list[dict] = []
 
         async def fake_host(request_type: str, payload: dict | None = None):
+            payload = payload or {}
+            if request_type == "verify_declare":
+                obligations[:] = [{
+                    "id": payload["id"],
+                    "status": "pending",
+                    "probeHash": payload.get("probeHash"),
+                    "watchFiles": list(payload.get("watchFiles", [])),
+                }]
             if request_type == "verify_record":
-                recorded.append(payload or {})
-            return {"obligations": [], "revision": 1}
+                recorded.append(payload)
+            return {"obligations": list(obligations), "revision": 1}
 
         async def fake_bash(cmd: str):
             self.assertIn("set -o pipefail", cmd)
@@ -181,6 +229,110 @@ class VerifyApiUnitTest(unittest.TestCase):
         self.assertEqual(len(recorded), 1)
         self.assertFalse(recorded[0]["passed"])
         self.assertIn("exit 127", recorded[0]["observation"])
+
+    def test_warm_branch_switch_binds_execution_to_active_host_contract(self) -> None:
+        executed: list[str] = []
+        active: dict[str, list[dict]] = {"obligations": []}
+
+        async def fake_host(request_type: str, payload: dict | None = None):
+            payload = payload or {}
+            if request_type == "verify_get":
+                return {"obligations": [dict(o) for o in active["obligations"]], "revision": 1}
+            if request_type == "verify_declare":
+                for item in active["obligations"]:
+                    if item["id"] == payload["id"]:
+                        merged = list(dict.fromkeys([*item.get("watchFiles", []), *payload.get("watchFiles", [])]))
+                        item["watchFiles"] = merged
+                        if payload.get("probeHash") and not item.get("probeHash"):
+                            item["probeHash"] = payload["probeHash"]
+                        return {"obligations": [dict(o) for o in active["obligations"]], "revision": 2}
+                active["obligations"].append({
+                    "id": payload["id"],
+                    "statement": payload["statement"],
+                    "status": "pending",
+                    "scope": payload.get("scope", "real"),
+                    "probeHash": payload.get("probeHash"),
+                    "watchFiles": list(payload.get("watchFiles", [])),
+                    "artifactDigest": None,
+                })
+                return {"obligations": [dict(o) for o in active["obligations"]], "revision": 2}
+            if request_type == "verify_record":
+                for item in active["obligations"]:
+                    if item["id"] == payload["id"]:
+                        item["status"] = "passed" if payload["passed"] else "failed"
+                        item["artifactDigest"] = payload.get("artifactDigest")
+                return {"obligations": [dict(o) for o in active["obligations"]], "revision": 3}
+            return {"obligations": [dict(o) for o in active["obligations"]], "revision": 1}
+
+        async def fake_bash(cmd: str):
+            executed.append(cmd)
+            return SimpleNamespace(exit_code=0, output="ok")
+
+        verify_mod = importlib.import_module("rlm.verify")
+        cmd_a = "echo branch-a"
+        cmd_b = "echo branch-b"
+        hash_a = verify_mod._hash_probe(cmd_a)
+
+        async def exercise() -> None:
+            with (
+                patch.object(rlm, "host_request", new=AsyncMock(side_effect=fake_host)),
+                patch.object(rlm, "bash", new=AsyncMock(side_effect=fake_bash)),
+            ):
+                # Branch B caches cmd_b under "shared".
+                await rlm.verify.expect("shared", "branch B", check=cmd_b, watch=["second"])
+
+                # Switch host to Branch A where "shared" is locked to cmd_a (not cached yet).
+                branch_a = {
+                    "id": "shared",
+                    "statement": "branch A",
+                    "status": "failed",
+                    "scope": "real",
+                    "probeHash": hash_a,
+                    "watchFiles": ["first"],
+                    "artifactDigest": None,
+                }
+                active["obligations"] = [dict(branch_a)]
+                with self.assertRaisesRegex(ValueError, "No check registered"):
+                    await rlm.verify.run("shared")
+                self.assertEqual(executed, [])
+
+                # Redeclaring without check must not pair Branch B's executable with Branch A's lock.
+                await rlm.verify.expect("shared", "branch A", watch=["first"])
+                with self.assertRaisesRegex(ValueError, "No check registered"):
+                    await rlm.verify.run("shared")
+                self.assertEqual(executed, [])
+
+                # Passing Branch B's command explicitly is rejected before execution.
+                with self.assertRaisesRegex(ValueError, "Probe hash mismatch"):
+                    await rlm.verify.run("shared", check=cmd_b)
+                self.assertEqual(executed, [])
+
+                # Missing, waived, or unlocked contracts on the active branch never execute Branch B's check.
+                for state in (
+                    [],
+                    [{**branch_a, "status": "waived"}],
+                    [{**branch_a, "probeHash": None}],
+                ):
+                    active["obligations"] = state
+                    with self.assertRaises(ValueError):
+                        await rlm.verify.run("shared")
+                    self.assertEqual(executed, [])
+
+                # Supplying Branch A's genuine check runs it, then same-kernel A -> B -> A runs cmd_a, not cmd_b.
+                active["obligations"] = [dict(branch_a)]
+                await rlm.verify.run("shared", check=cmd_a)
+                self.assertEqual(len(executed), 1)
+                self.assertIn(cmd_a, executed[-1])
+
+                active["obligations"] = []
+                await rlm.verify.expect("shared", "branch B", check=cmd_b, watch=["second"])
+                active["obligations"] = [dict(branch_a)]
+                await rlm.verify.run("shared")
+                self.assertEqual(len(executed), 2)
+                self.assertIn(cmd_a, executed[-1])
+                self.assertNotIn(cmd_b, executed[-1])
+
+        asyncio.run(exercise())
 
     def test_clean_room_challenge_prompt_and_verdict_parsing(self) -> None:
         prompt = build_clean_room_prompt(

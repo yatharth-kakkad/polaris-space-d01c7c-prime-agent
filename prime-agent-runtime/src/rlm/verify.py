@@ -27,21 +27,24 @@ _in_probe = ContextVar("rlm_in_probe", default=False)
 
 CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
 
-# The host owns the contract. Only its executable must stay local to Python.
-_Probe = tuple[str | CheckFn | None, list[str], str | None]
-_LOCAL_PROBES: dict[str, _Probe] = {}
+# The host owns the active contract (existence, watches, probeHash).
+# Python caches only local executables keyed by obligation id and probeHash.
+_LOCAL_PROBES: dict[str, dict[str, str | CheckFn]] = {}
 
 
-async def _probe(key: str) -> _Probe:
+def _cache_probe(key: str, probe_hash: str | None, check: str | CheckFn | None) -> None:
+    if check is not None and probe_hash:
+        _LOCAL_PROBES.setdefault(key, {})[probe_hash] = check
+
+
+async def _contract(key: str) -> tuple[list[str], str | None]:
+    """Read the active, non-waived obligation contract from the host."""
     from . import host_request
 
-    if key in _LOCAL_PROBES:
-        return _LOCAL_PROBES[key]
-    # A restarted kernel has lost its executable, not the host's lock or watches.
     state = await host_request("verify_get", {})
-    for item in state["obligations"]:
-        if item["id"] == key and item["status"] != "waived":
-            return None, item.get("watchFiles", []), item.get("probeHash")
+    for item in state.get("obligations", ()):
+        if item.get("id") == key and item.get("status") != "waived":
+            return list(item.get("watchFiles", [])), item.get("probeHash")
     raise ValueError(f"No active verification obligation {key!r}.")
 
 
@@ -154,12 +157,7 @@ async def expect(
     if probe_hash is not None:
         payload["probeHash"] = probe_hash
     state = await host_request("verify_declare", payload)
-    # Re-declaration can extend the watch set. Use the merged list, not just
-    # the last caller's paths, for both execution and subsequent drift checks.
-    item = next((o for o in state.get("obligations", []) if o["id"] == key), payload)
-    if check is None and key in _LOCAL_PROBES:
-        check = _LOCAL_PROBES[key][0]
-    _LOCAL_PROBES[key] = (check, item.get("watchFiles", []), item.get("probeHash"))
+    _cache_probe(key, probe_hash, check)
     if run_now:
         return await run(key, scope=scope)
     return state
@@ -195,11 +193,12 @@ async def run(
     from . import bash as rlm_bash
 
     key = _obligation_name(name)
-    registered, watch_files, locked = await _probe(key)
+    watch_files, locked = await _contract(key)
+    registered = _LOCAL_PROBES.get(key, {}).get(locked) if locked else None
     active_check = registered if check is None else check
     if active_check is None:
         raise ValueError(f"No check registered in this kernel for obligation '{key}'; pass check=...")
-    probe_hash = locked if check is None and locked else _hash_probe(active_check)
+    probe_hash = _hash_probe(active_check)
     if locked and probe_hash != locked:
         raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
 
@@ -239,7 +238,7 @@ async def run(
         scope=scope, digest=digest, probe_hash=probe_hash,
     )
     # Cache only a probe the host accepted.
-    _LOCAL_PROBES[key] = (active_check, watch_files, probe_hash)
+    _cache_probe(key, probe_hash, active_check)
     return state
 
 
@@ -255,7 +254,7 @@ async def record(
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
     key = _obligation_name(name)
-    _, watch_files, _ = await _probe(key)
+    watch_files, _ = await _contract(key)
     return await _submit_receipt(
         key, passed=passed, observation=str(observation or ""), had_traceback=bool(had_traceback),
         scope=scope, digest=_digest_files(watch_files),
@@ -268,7 +267,15 @@ async def waive(name: str, reason: str) -> dict[str, Any]:
 
     key = _obligation_name(name)
     state = await host_request("verify_waive", {"id": key, "reason": reason.strip()})
-    _LOCAL_PROBES.pop(key, None)
+    item = next((o for o in state.get("obligations", ()) if o.get("id") == key), None)
+    if item and item.get("probeHash"):
+        entries = _LOCAL_PROBES.get(key)
+        if entries is not None:
+            entries.pop(item["probeHash"], None)
+            if not entries:
+                _LOCAL_PROBES.pop(key, None)
+    else:
+        _LOCAL_PROBES.pop(key, None)
     return state
 
 
