@@ -420,6 +420,12 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     );
 
     let outcome = background_outcome(&run.outcomes).await;
+    assert!(outcome.superseded, "the newer foreground cell succeeded");
+    let detached = run.entries.as_array().unwrap().iter().find_map(|row| {
+        let message = &row["message"];
+        (message["toolCallId"] == "call-2").then(|| &message["details"]["detachedCellId"])
+    });
+    assert_eq!(detached, Some(&json!(outcome.cell_id)));
     let notice =
         pa_core::session_engine::bash_notices::KernelNotice::background_cell_completion(&outcome);
     let text = serde_json::to_value(&notice.row.content).expect("notice content");

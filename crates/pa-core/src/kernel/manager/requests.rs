@@ -310,6 +310,20 @@ impl ReplKernelManager {
         if let Some(signal) = &timeout_signal {
             signal.abort();
         }
+        // Only a settled foreground result can replace an older wake. Reading
+        // a notice acknowledges that item, not a different pending cell.
+        if admission == Admission::BesideDetached
+            && result.as_ref().is_ok_and(|r| {
+                r.result.status == ExecuteStatus::Ok
+                    && r.result.detached.is_none()
+                    && r.result.inbox_messages.is_none()
+                    && !r.result.ended_turn
+            })
+        {
+            self.inner
+                .foreground_successes
+                .fetch_add(1, Ordering::SeqCst);
+        }
         result
     }
 
@@ -393,16 +407,6 @@ impl ReplKernelManager {
         lock(&self.inner.guarded)
             .active_executions
             .push(execution.clone());
-        let start_cell_seq = if execution.opts.internal {
-            self.inner
-                .cell_exec_seq
-                .load(std::sync::atomic::Ordering::SeqCst)
-        } else {
-            self.inner
-                .cell_exec_seq
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1
-        };
 
         // The stop watcher and the wait clocks. The wait budget's deadline
         // and the session wake's subscription arm BEFORE the request goes on
@@ -708,6 +712,7 @@ impl ReplKernelManager {
                     };
                     let cell_id = execution.request_id.clone();
                     let shown = (stdout.len(), stderr.len());
+                    let at_detach = self.inner.foreground_successes.load(Ordering::SeqCst);
                     let completion = execution.opts.on_background_cell.clone();
                     let detached_execution = Arc::clone(&execution);
                     let inner = Arc::downgrade(&self.inner);
@@ -808,8 +813,7 @@ impl ReplKernelManager {
                         if let Some(callback) = completion.filter(|_| !acknowledged) {
                             let superseded = !detached_execution.opts.internal
                                 && inner.upgrade().is_some_and(|i| {
-                                    i.cell_exec_seq.load(std::sync::atomic::Ordering::SeqCst)
-                                        > start_cell_seq
+                                    i.foreground_successes.load(Ordering::SeqCst) != at_detach
                                 });
                             callback(crate::kernel::shared::BackgroundCellOutcome {
                                 cell_id: detached_execution.request_id.clone(),

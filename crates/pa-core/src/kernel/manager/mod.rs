@@ -497,9 +497,8 @@ pub(crate) struct Inner {
     /// Serializes `execute()` calls. A call that detached has released it, so
     /// a user cell can run beside the backgrounded one.
     execution_queue: tokio::sync::Mutex<()>,
-    /// Monotonic counter incremented when each non-internal user cell begins.
-    /// Used to tag late auto-backgrounded completions whose turn was superseded.
-    cell_exec_seq: std::sync::atomic::AtomicU64,
+    /// Successful foreground user cells, sampled when a cell detaches.
+    foreground_successes: std::sync::atomic::AtomicU64,
     shutdown_memo: Mutex<Option<Arc<MemoSlot>>>,
     rebootstrap_memo: Mutex<Option<Arc<MemoSlot>>>,
     flush_memo: Mutex<Option<Arc<MemoSlot>>>,
@@ -685,7 +684,7 @@ impl ReplKernelManager {
             child: Mutex::new(None),
             busy_notify: Notify::new(),
             execution_queue: tokio::sync::Mutex::new(()),
-            cell_exec_seq: std::sync::atomic::AtomicU64::new(0),
+            foreground_successes: std::sync::atomic::AtomicU64::new(0),
             shutdown_memo: Mutex::new(None),
             rebootstrap_memo: Mutex::new(None),
             flush_memo: Mutex::new(None),

@@ -115,6 +115,42 @@ class VerifyApiUnitTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             asyncio.run(exercise(Path(directory) / "watched"))
 
+    def test_shell_probe_records_the_exit_not_the_await_snapshot(self) -> None:
+        shell = importlib.import_module("rlm.bash")
+
+        async def exercise():
+            with tempfile.TemporaryDirectory() as tmp, patch.object(
+                shell, "_completion_notices_wired", True
+            ), patch.object(shell, "_effective_yield_after_seconds", return_value=0), patch.object(
+                rlm, "host_request", new_callable=AsyncMock
+            ) as host:
+                gate = Path(tmp) / "release"
+                started = asyncio.Event()
+                launch = rlm.bash
+
+                def start(command):
+                    handle = launch(command)
+                    started.set()
+                    return handle
+
+                command = f'while [ ! -f "{gate}" ]; do sleep 0.01; done; echo verified'
+                with patch.object(rlm, "bash", start):
+                    task = asyncio.create_task(rlm.verify.run("slow", check=command))
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    try:
+                        # A concurrent ordinary command must still yield normally.
+                        ordinary = await launch(command)
+                        self.assertIsInstance(ordinary, rlm.BashSnapshot)
+                    finally:
+                        gate.touch()
+                    await asyncio.wait_for(task, timeout=5)
+                    await asyncio.wait_for(ordinary.handle._wait(), timeout=5)
+                host.assert_awaited_once()
+                receipt = host.await_args.args[1]
+                self.assertEqual((receipt["passed"], receipt["observation"]), (True, "exit 0: verified"))
+
+        asyncio.run(exercise())
+
     def test_shell_probe_wraps_with_pipefail_and_captures_nonzero_exit(self) -> None:
         recorded: list[dict] = []
 

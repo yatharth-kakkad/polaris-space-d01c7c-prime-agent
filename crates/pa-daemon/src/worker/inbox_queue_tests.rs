@@ -3636,15 +3636,21 @@ async fn supersession_only_suppresses_successful_cell_notices() {
 
     let (worker, inbox, dir) = faux_worker_with_inbox();
     worker.dispatch("clear_queue", &json!({})).await;
-    worker.core.lock().unwrap().turn_completed = true;
     let engine = worker.agent_engine.as_ref().unwrap();
     let sink = engine.kernel_notice_sink.lock().unwrap().clone().unwrap();
     for (id, status) in [
         ("old", "ok"),
+        ("handoff", "ok"),
         ("failed", "error"),
         ("stopped", "aborted"),
         ("live", "ok"),
     ] {
+        // A tool-boundary handoff also completed, but owes the late wake.
+        worker.core.lock().unwrap().turn_end = Some(if id == "handoff" {
+            super::DeliveryEnd::Handoff
+        } else {
+            super::DeliveryEnd::Answer
+        });
         let mut row = messages::create_background_cell_completion_message(
             id,
             status,
@@ -3668,7 +3674,7 @@ async fn supersession_only_suppresses_successful_cell_notices() {
             .iter()
             .filter_map(pa_core::session_engine::inbox::InboxMessage::key)
             .collect::<Vec<_>>(),
-        ["failed", "stopped", "live"]
+        ["handoff", "failed", "stopped", "live"]
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

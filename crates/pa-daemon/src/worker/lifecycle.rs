@@ -32,10 +32,7 @@ impl Worker {
 
     /// Under-fence idle passivation confirmation: verifies all idle gates and
     /// optional expected idle generation before entering eviction-pending state.
-    pub(super) async fn handle_prepare_idle_passivation(
-        &self,
-        payload: &Value,
-    ) -> DaemonResponse {
+    pub(super) async fn handle_prepare_idle_passivation(&self, payload: &Value) -> DaemonResponse {
         if !self.engine.can_passivate_worker().await {
             return response_failure(
                 None,
@@ -160,7 +157,7 @@ impl Worker {
         let interrupted_turn = {
             let mut core = self.core.lock().unwrap();
             // Every explicit cancellation also sets `abort_requested`.
-            let interrupted_turn = core.busy && !core.abort_requested && !core.turn_completed;
+            let interrupted_turn = core.busy && !core.abort_requested && core.turn_end.is_none();
             // The shutdown gate closes FIRST: a racing execute_bash must see the
             // stop before the abort runs — a claim that slipped in after the
             // abort would register a controller nothing later cancels, and the
@@ -195,7 +192,7 @@ impl Worker {
         // continuation prompt so the next boot resumes the turn.
         let continue_turn = daemon_wide && interrupted_turn && {
             let mut core = self.core.lock().unwrap();
-            let still_interrupted = !core.turn_cancelled && !core.turn_completed;
+            let still_interrupted = !core.turn_cancelled && core.turn_end.is_none();
             if still_interrupted {
                 core.steering.push_front(QueuedItem {
                     priority: QueuePriority::Human,

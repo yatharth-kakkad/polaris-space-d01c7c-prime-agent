@@ -1,0 +1,1 @@
+- Kept pending results live through busy cells and handoffs, made verification wait for command exits, and clarified step numbers in reordered plans.

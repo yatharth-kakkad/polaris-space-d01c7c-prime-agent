@@ -610,6 +610,9 @@ pub async fn execute_ipython(
         "status": status,
         "kernelRestarted": kernel_restarted,
     });
+    if let Some(detached) = &r.detached {
+        details["detachedCellId"] = json!(detached.cell_id);
+    }
     if let Some(duration) = r.duration_ms {
         details["durationMs"] = json!(duration);
     }

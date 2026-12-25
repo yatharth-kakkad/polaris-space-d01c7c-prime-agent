@@ -8,6 +8,13 @@ use serde_json::Value;
 use crate::session_store::SessionFile;
 use crate::types::SessionActionSnapshot;
 
+/// A terminal delivery can hand off work without answering the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeliveryEnd {
+    Handoff,
+    Answer,
+}
+
 /// The live session: store, queue, sequencing; shared by the connection
 /// tasks, the runner, and the compaction manager via the core mutex.
 pub(crate) struct SessionCore {
@@ -27,8 +34,8 @@ pub(crate) struct SessionCore {
     pub(crate) abort_requested: bool,
     /// Explicit cancellation of this picked delivery; graceful shutdown is excluded.
     pub(crate) turn_cancelled: bool,
-    /// A successful terminal Done was observed for this picked delivery.
-    pub(crate) turn_completed: bool,
+    /// Set only on Done(Ok); only an answer can retire late results.
+    pub(crate) turn_end: Option<DeliveryEnd>,
     /// The terminal error of the most recent delivery when it failed (`Done(Err)`).
     pub(crate) last_turn_error: Option<String>,
     pub(crate) last_user_refine_error: Option<String>,
@@ -201,7 +208,7 @@ impl SessionCore {
             eviction_blocking_client_ids: std::collections::HashSet::new(),
             abort_requested: false,
             turn_cancelled: false,
-            turn_completed: false,
+            turn_end: None,
             last_turn_error: None,
             last_user_refine_error: None,
             suppress_aborted_row: false,

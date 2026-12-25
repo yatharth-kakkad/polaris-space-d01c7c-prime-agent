@@ -397,7 +397,7 @@ pub(crate) fn gather_delivery_batch(
     // Only a real pickup starts a new delivery. Empty or parked lanes retain
     // the prior delivery's cancellation and successful completion facts.
     core.turn_cancelled = false;
-    core.turn_completed = false;
+    core.turn_end = None;
     core.last_turn_error = None;
     core.last_user_refine_error = None;
     // The armed set forces "all" only when the front item is armed; an un-armed

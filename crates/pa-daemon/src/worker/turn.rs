@@ -853,10 +853,14 @@ impl TurnRunner {
                         is_error,
                     } => {
                         core.running_tool_calls.remove(tool_call_id);
-                        if let Some(ids) = pending_cells
-                            .remove(tool_call_id)
-                            .filter(|_| !*is_error && result["details"]["status"] == "ok")
-                        {
+                        // Scheduling work or reading an inbox item does not replace a pending result.
+                        let details = &result["details"];
+                        if let Some(ids) = pending_cells.remove(tool_call_id).filter(|_| {
+                            !*is_error
+                                && details["status"] == "ok"
+                                && details.get("detachedCellId").is_none()
+                                && details.get("inboxMessages").is_none()
+                        }) {
                             superseded_cells.extend(ids);
                         }
                     }
@@ -938,16 +942,20 @@ impl TurnRunner {
                     EngineEvent::Done(result) => {
                         match result {
                             Ok(()) => {
-                                core.turn_completed = true;
+                                let answered =
+                                    answered && !core.turn_cancelled && !core.abort_requested;
+                                core.turn_end = Some(if answered {
+                                    super::DeliveryEnd::Answer
+                                } else {
+                                    super::DeliveryEnd::Handoff
+                                });
                                 core.last_turn_error = None;
                                 // A tool-boundary handoff (including end_turn) is
                                 // not a final answer. Never drain a whole class.
-                                if let Some(inbox) = inbox.as_ref().filter(|store| {
-                                    answered
-                                        && !core.turn_cancelled
-                                        && !core.abort_requested
-                                        && engine.inbox_is_live(store)
-                                }) {
+                                if let Some(inbox) = inbox
+                                    .as_ref()
+                                    .filter(|store| answered && engine.inbox_is_live(store))
+                                {
                                     let stale = super::queue::queued_successful_cells(
                                         &core,
                                         &inbox_arrivals,

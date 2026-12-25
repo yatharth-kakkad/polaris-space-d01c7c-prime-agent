@@ -275,13 +275,9 @@ impl SessionRuntime {
                                     resolve_child_root_session_file(&session, log_path.as_deref())
                                 };
                                 if let Some(root_file) = root_file {
-                                    let response = match crate::plan::read_persisted_plan_from_file(
-                                        &root_file,
-                                    ) {
-                                        Some(plan) => serde_json::to_value(plan)?,
-                                        None => Value::Null,
-                                    };
-                                    return Ok(response);
+                                    let plan =
+                                        crate::plan::read_persisted_plan_from_file(&root_file);
+                                    return crate::plan::plan_tool_view(plan.as_ref());
                                 }
                             }
                         }

@@ -29,6 +29,7 @@ from typing import Any, NoReturn, cast
 
 from . import _winjob
 from .inbox_lifecycle import NoticeLifecycle
+from .verify import _in_probe
 
 _IS_POSIX = os.name == "posix"
 
@@ -2054,7 +2055,9 @@ class BashHandle:
         cancelled = False
         self._begin_await()
         try:
-            if _completion_notices_wired and self._result is None:
+            # A verification probe owns the verdict. Its outer REPL cell can
+            # detach normally while this await waits for a terminal exit.
+            if _completion_notices_wired and self._result is None and not _in_probe.get():
                 try:
                     bound: float | None = yield from _effective_yield_after_seconds(
                         exclude=self

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextvars import ContextVar
 from string import Formatter
 from typing import Any
 from uuid import uuid4
 
-__all__ = ["query", "map_queries"]
+from .verify import _in_probe
 
-# Local checks must not delegate their verdict back to a model.
-_in_probe = ContextVar("rlm_in_probe", default=False)
+__all__ = ["query", "map_queries"]
 
 
 def _request(

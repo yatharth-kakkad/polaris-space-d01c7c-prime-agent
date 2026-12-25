@@ -73,6 +73,7 @@ pub use env::{
     WORKER_TELEMETRY_DISABLED_ENV, WORKER_TOKEN_ENV,
 };
 use serde_json::Map;
+use session_core::DeliveryEnd;
 pub(crate) use session_core::SessionCore;
 use std::collections::VecDeque;
 // PathBuf is read only by this facade's in-file test modules (via `use super::*`).
@@ -330,7 +331,7 @@ impl Worker {
             eviction_blocking_client_ids: std::collections::HashSet::new(),
             abort_requested: false,
             turn_cancelled: false,
-            turn_completed: false,
+            turn_end: None,
             last_turn_error: None,
             last_user_refine_error: None,
             suppress_aborted_row: false,
@@ -781,7 +782,10 @@ impl Worker {
                         })
                     {
                         let core = notice_core.lock().unwrap();
-                        if !core.busy && core.turn_completed && !core.turn_cancelled {
+                        if !core.busy
+                            && core.turn_end == Some(DeliveryEnd::Answer)
+                            && !core.turn_cancelled
+                        {
                             return;
                         }
                     }

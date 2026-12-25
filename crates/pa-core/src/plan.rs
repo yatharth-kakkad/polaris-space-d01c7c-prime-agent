@@ -1143,6 +1143,28 @@ pub struct PlanHostOutcome {
     pub mutation: Option<PersistedPlanState>,
 }
 
+/// Mutation arguments are positions, not stable IDs. Only disambiguate plans
+/// where the two diverge, and never persist presentation fields in the ledger.
+pub(crate) fn plan_tool_view(plan: Option<&SessionPlan>) -> Result<Value> {
+    let Some(plan) = plan else {
+        return Ok(Value::Null);
+    };
+    let mut view = serde_json::to_value(plan)?;
+    if plan.items.iter().enumerate().any(|(i, item)| {
+        item.id
+            .strip_prefix('s')
+            .and_then(|s| s.parse::<usize>().ok())
+            != Some(i + 1)
+    }) {
+        if let Some(items) = view["items"].as_array_mut() {
+            for (i, item) in items.iter_mut().enumerate() {
+                item["step"] = json!(i + 1);
+            }
+        }
+    }
+    Ok(view)
+}
+
 /// Handle a kernel `plan_get` / `plan_write` / `plan_clear` host request.
 ///
 /// Coordinator sessions (depth 0) may read and write; child sessions may read
@@ -1159,17 +1181,10 @@ pub fn handle_plan_host_request(
     session: &mut SessionManager,
 ) -> Result<PlanHostOutcome> {
     match request_type {
-        "plan_get" | "plan.get" => {
-            let plan = driver.current();
-            let response = match plan {
-                Some(plan) => serde_json::to_value(plan)?,
-                None => Value::Null,
-            };
-            Ok(PlanHostOutcome {
-                response,
-                mutation: None,
-            })
-        }
+        "plan_get" | "plan.get" => Ok(PlanHostOutcome {
+            response: plan_tool_view(driver.current().as_ref())?,
+            mutation: None,
+        }),
         "plan_write" | "plan.write" => {
             if !driver.is_coordinator() {
                 bail!(
@@ -1177,12 +1192,8 @@ pub fn handle_plan_host_request(
                 );
             }
             let persisted = driver.apply(payload, PlanUpdatedBy::Agent, Some(session))?;
-            let response = match &persisted.plan {
-                Some(plan) => serde_json::to_value(plan)?,
-                None => Value::Null,
-            };
             Ok(PlanHostOutcome {
-                response,
+                response: plan_tool_view(persisted.plan.as_ref())?,
                 mutation: Some(persisted),
             })
         }
@@ -1620,6 +1631,33 @@ mod tests {
             assert_eq!(driver.current().as_ref(), Some(&before));
             assert_eq!(driver.revision(), before.revision);
         }
+    }
+
+    #[test]
+    fn reordered_plan_exposes_positions_without_changing_stable_ids() {
+        let dir = tempdir().unwrap();
+        let mut session = SessionManager::in_memory(dir.path());
+        let mut driver = PlanDriver::new(/*is_coordinator*/ true);
+        apply_plan(&mut driver, &json!({"items":["Inspect","Check"]}));
+        let inserted = handle_plan_host_request(
+            "plan_write",
+            &json!({"op":"insert_next", "items":["Patch"]}),
+            &mut driver,
+            &mut session,
+        )
+        .unwrap();
+        let view =
+            handle_plan_host_request("plan_get", &json!({}), &mut driver, &mut session).unwrap();
+        assert_eq!(inserted.response, view.response);
+        let step = &view.response["items"][2];
+        assert_eq!(step["id"], "s2");
+        assert_eq!(step["step"], 3);
+        let after = apply_plan(&mut driver, &json!({"op":"done", "steps":[step["step"]]}));
+        assert_eq!(after.items[2].status, PlanStepStatus::Completed);
+        assert_eq!(after.items[1].status, PlanStepStatus::Pending);
+        assert!(serde_json::to_value(after).unwrap()["items"][2]
+            .get("step")
+            .is_none());
     }
 
     #[test]

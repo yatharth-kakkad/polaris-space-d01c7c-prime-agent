@@ -25,10 +25,12 @@ import os
 import re
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from .query import _in_probe
+# Task-local: probes wait for actual command exits and cannot delegate a verdict.
+_in_probe = ContextVar("rlm_in_probe", default=False)
 
 CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
 
@@ -202,34 +204,30 @@ async def run(
 
     before = _digest_files(watch_files)
     had_traceback = False
-    if isinstance(active_check, str):
-        res = await rlm_bash(_wrap_shell_command(active_check))
-        exit_code = getattr(res, "exit_code", None)
-        tail = str(getattr(res, "output", "") or "").strip()[-200:]
-        passed = exit_code == 0
-        if exit_code is None:
-            observation = f"command still running / timed out: {tail}"
+    token = _in_probe.set(True)
+    try:
+        if isinstance(active_check, str):
+            res = await rlm_bash(_wrap_shell_command(active_check))
+            tail = res.output.strip()[-200:]
+            passed = res.exit_code == 0
+            observation = f"exit {res.exit_code}{(': ' + tail) if tail else ''}"
+        elif callable(active_check):
+            try:
+                result = active_check()
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is not None and not isinstance(result, bool):
+                    raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
+                passed = result is not False
+                observation = "ok" if passed else "check returned False"
+            except Exception as exc:
+                passed = False
+                had_traceback = True
+                observation = traceback.format_exception_only(type(exc), exc)[-1].strip()[:220]
         else:
-            observation = f"exit {exit_code}{(': ' + tail) if tail else ''}"
-    elif callable(active_check):
-        token = _in_probe.set(True)
-        try:
-            result = active_check()
-            if inspect.isawaitable(result):
-                result = await result
-            if result is not None and not isinstance(result, bool):
-                raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
-            passed = result is not False
-            observation = "ok" if passed else "check returned False"
-        except Exception as exc:
-            passed = False
-            had_traceback = True
-            tb_last = traceback.format_exception_only(type(exc), exc)[-1].strip()
-            observation = tb_last[:220]
-        finally:
-            _in_probe.reset(token)
-    else:
-        raise TypeError("check must be a shell command string or a zero-argument callable.")
+            raise TypeError("check must be a shell command string or a zero-argument callable.")
+    finally:
+        _in_probe.reset(token)
 
     digest = _digest_files(watch_files)
     if passed and before != digest:

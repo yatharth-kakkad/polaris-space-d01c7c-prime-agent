@@ -355,7 +355,7 @@ async fn exit_orphaned(worker: &Worker, absent_since: tokio::time::Instant, forc
     let interrupted_turn = if forced_busy {
         let interrupted = {
             let mut core = worker.core.lock().unwrap();
-            let interrupted = core.busy && !core.abort_requested && !core.turn_completed;
+            let interrupted = core.busy && !core.abort_requested && core.turn_end.is_none();
             core.shutdown_requested = true;
             core.abort_requested = true;
             interrupted

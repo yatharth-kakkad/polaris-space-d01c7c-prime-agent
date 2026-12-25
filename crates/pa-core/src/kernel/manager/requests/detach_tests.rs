@@ -349,6 +349,120 @@ fn collect_manager(
 }
 
 #[tokio::test]
+async fn refused_cell_does_not_supersede_the_only_completion() {
+    use super::*;
+    use crate::kernel::shared::host_handler;
+
+    let dir = tempfile::tempdir().unwrap();
+    let manager = collect_manager(dir.path(), host_handler(|_| async { Ok(json!({})) }));
+    let release = dir.path().join("release");
+    let wake = Arc::new(crate::kernel::cell_wake::CellWake::new());
+    let signal = Arc::clone(&wake);
+    let (outcomes, callback) = background_cell_outcomes();
+    // The synchronous cell owns the loop until the test releases it. Trigger
+    // detach on observable output, not a guessed scheduling delay.
+    let cell = format!(
+        r#"import time, pathlib
+from rlm import repl
+repl._SYNC_CELL_ADMISSION_WAIT_S = 0.05
+print('holding')
+while not pathlib.Path({release:?}).exists():
+    time.sleep(0.01)
+print('finished')"#
+    );
+    let running = manager.execute(
+        &cell,
+        ExecuteOptions {
+            wake: Some(wake),
+            on_stream: Some(Arc::new(move |chunk, _| {
+                if chunk.contains("holding") {
+                    signal.request();
+                }
+            })),
+            on_background_cell: Some(callback),
+            ..Default::default()
+        },
+    );
+    let detached = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = detached.detached.unwrap().cell_id;
+    let refused = manager
+        .execute("print('not run')", ExecuteOptions::default())
+        .await
+        .unwrap();
+    std::fs::write(release, "").unwrap();
+    wait_until(Duration::from_secs(5), "missing completion", || {
+        !outcomes.lock().unwrap().is_empty()
+    })
+    .await;
+    manager.kill();
+    assert_eq!(refused.error.unwrap().ename, "KernelBusy");
+    let outcome = outcomes.lock().unwrap().pop().unwrap();
+    assert_eq!(outcome.cell_id, id);
+    assert_eq!(outcome.result.status, ExecuteStatus::Ok);
+    assert!(!outcome.superseded, "a refusal cannot consume the result");
+}
+
+#[tokio::test]
+async fn consuming_an_unrelated_notice_keeps_the_detached_result_live() {
+    use super::*;
+    use crate::kernel::shared::host_handler;
+
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let manager = collect_manager(
+        dir.path(),
+        host_handler({
+            let release = Arc::clone(&release);
+            move |_| {
+                let release = Arc::clone(&release);
+                async move {
+                    release.notified().await;
+                    Ok(json!({"results": []}))
+                }
+            }
+        }),
+    );
+    let wake = Arc::new(crate::kernel::cell_wake::CellWake::new());
+    let signal = Arc::clone(&wake);
+    let (outcomes, callback) = background_cell_outcomes();
+    let first = manager
+        .execute(
+            "import rlm\nprint('ready')\nawait rlm.collect([])",
+            ExecuteOptions {
+                wake: Some(wake),
+                on_stream: Some(Arc::new(move |text, _| {
+                    if text.contains("ready") {
+                        signal.request();
+                    }
+                })),
+                on_background_cell: Some(callback),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(first.detached.is_some());
+    let read = manager.execute(
+        "from rlm import repl\nrepl.emit({'application/vnd.prime-agent.inbox-message+json': {'class': 'bash-done'}})",
+        ExecuteOptions::default(),
+    ).await.unwrap();
+    assert_eq!(read.status, ExecuteStatus::Ok);
+    assert!(read.inbox_messages.is_some());
+    release.notify_one();
+    wait_until(Duration::from_secs(5), "missing completion", || {
+        !outcomes.lock().unwrap().is_empty()
+    })
+    .await;
+    manager.kill();
+    let result = outcomes.lock().unwrap().pop().unwrap();
+    assert_eq!(result.result.status, ExecuteStatus::Ok);
+    assert!(!result.superseded);
+}
+
+#[tokio::test]
 async fn completed_empty_collect_does_not_extend_the_next_wait() {
     use super::*;
     use crate::kernel::shared::{host_handler, DetachReason};

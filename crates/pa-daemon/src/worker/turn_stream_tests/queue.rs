@@ -180,6 +180,29 @@ fn delivered_rows(events: &[Value]) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_batch() {
+    assert_cell_queue_after_result(
+        json!({"status": "ok"}),
+        &["previous-batch", "failed", "unread", "late"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_detached_or_refused_call_keeps_the_queued_cell_result() {
+    for details in [
+        json!({"status": "ok", "detachedCellId": "new"}),
+        json!({"status": "ok", "inboxMessages": [{"class": "bash-done"}]}),
+        json!({"status": "error", "errorEname": "KernelBusy"}),
+    ] {
+        assert_cell_queue_after_result(
+            details,
+            &["previous-batch", "old", "failed", "unread", "late"],
+        )
+        .await;
+    }
+}
+
+async fn assert_cell_queue_after_result(details: Value, expected: &[&str]) {
     use crate::worker::inbox_queue_tests::{bash_done_notice, cell_done_notice};
     use pa_core::session_engine::inbox::{InboxMessage, SessionInbox};
 
@@ -196,7 +219,7 @@ async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_ba
             },
             EngineEvent::ToolExecutionEnd {
                 tool_call_id: "new".to_string(),
-                result: json!({"details": {"status": "ok"}}),
+                result: json!({"details": details}),
                 is_error: false,
             },
             EngineEvent::TurnEnd {
@@ -258,7 +281,7 @@ async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_ba
             .iter()
             .filter_map(InboxMessage::key)
             .collect::<Vec<_>>(),
-        ["previous-batch", "failed", "unread", "late"]
+        expected
     );
     assert_eq!(
         runner.inbox_arrivals.lock().unwrap().as_slice(),
@@ -272,7 +295,8 @@ async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_ba
         .custom_message
         .as_ref()
         .unwrap();
-    assert_eq!(row["details"]["count"], 3);
+    // The previous batch is unread but not part of this delivery.
+    assert_eq!(row["details"]["count"], expected.len() - 1);
 }
 
 #[tokio::test]
