@@ -703,15 +703,8 @@ impl ReplKernelManager {
                     // the terminal outcome is admitted, the cell is live
                     // background work the passivation gates must see.
                     let hold = self.inner.pending_detached_completions.acquire();
-                    let (stdout, stderr) = {
-                        let buffers = lock(&execution.buffers);
-                        (
-                            buffers.stdout.snapshot(max_chars),
-                            buffers.stderr.snapshot(max_chars),
-                        )
-                    };
-                    let cell_id = execution.request_id.clone();
-                    let shown = (stdout.len(), stderr.len());
+                    let early = InternalExecuteResult::detached(&execution, reason);
+                    let shown = (early.result.stdout.len(), early.result.stderr.len());
                     let at_detach = self.inner.foreground_successes.load(Ordering::SeqCst);
                     let completion = execution.opts.on_background_cell.clone();
                     let detached_execution = Arc::clone(&execution);
@@ -831,9 +824,7 @@ impl ReplKernelManager {
                             inner.notify_background_work_settled();
                         }
                     });
-                    Ok(InternalExecuteResult::detached(
-                        started, reason, cell_id, stdout, stderr,
-                    ))
+                    Ok(early)
                 }
             }
         }

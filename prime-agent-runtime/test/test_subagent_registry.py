@@ -424,6 +424,7 @@ class RlmSubagentExtrasTest(unittest.TestCase):
 
         self.assertEqual(len(subagents), 1)
         entry = subagents[0]
+        self.assertEqual(entry.name, "worker-a")
         self.assertEqual(entry.activity.kind, "executing")
         self.assertEqual(entry.activity.tool_name, "ipython")
         self.assertEqual(entry.tool_use_count, 3)
@@ -504,6 +505,7 @@ class RlmCollectTest(unittest.TestCase):
                         "status": "done",
                         "settled": True,
                         "answer_preview": "task finished cleanly",
+                        "answer_text": "task finished cleanly; full details",
                         "error": None,
                         "duration_ms": 4321,
                         "tool_uses": 3,
@@ -530,6 +532,9 @@ class RlmCollectTest(unittest.TestCase):
 
         self.assertEqual(len(results), 2)
         done = results[0]
+        self.assertEqual(
+            (done.name, done.answer), ("worker-a", "task finished cleanly; full details")
+        )
         self.assertEqual(done.rlm_child_id, "sub-a1b2c3d4")
         self.assertEqual(done.session_name, "worker-a")
         self.assertEqual(done.session_dir, Path("/tmp/parent/sub-a1b2c3d4"))
@@ -547,6 +552,7 @@ class RlmCollectTest(unittest.TestCase):
         running = results[1]
         self.assertEqual(running.status, "running")
         self.assertFalse(running.settled)
+        self.assertIsNone(running.answer)
         self.assertIsNone(running.answer_preview)
         host_request.assert_awaited_once_with("rlm.collect", {"targets": [], "timeout_ms": 0})
 

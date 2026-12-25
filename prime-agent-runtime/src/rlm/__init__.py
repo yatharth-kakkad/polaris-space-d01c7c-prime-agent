@@ -100,6 +100,10 @@ class RLMSubagent:
     last_activity_at: float | None = None
     activity_stale_ms: float | None = None
 
+    @property
+    def name(self) -> str:
+        return self.session_name
+
 
 @dataclass(frozen=True)
 class RLMProgressNoteResult:
@@ -154,6 +158,15 @@ class RLMChildResult:
     board_posts: int | None = None
     replied_since_task: bool | None = None
     factory_task_busy: bool | None = None
+
+    @property
+    def name(self) -> str | None:
+        return self.session_name
+
+    @property
+    def answer(self) -> str | None:
+        """The settled answer, never a truncated roster preview."""
+        return self.answer_text
 
 
 @dataclass(frozen=True)
@@ -275,7 +288,7 @@ def emit(data: dict[str, Any]) -> None:
 
 
 async def end_turn() -> dict[str, Any]:
-    """End the turn: the sanctioned terminal programmatic call.
+    """Hand back control without submitting an answer. Cell output stays tool output.
 
     The host marks the calling cell (a task the cell started counts as that
     cell, also when another cell runs beside it), the cell's tool result

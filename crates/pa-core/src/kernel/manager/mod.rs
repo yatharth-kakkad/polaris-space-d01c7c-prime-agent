@@ -213,19 +213,14 @@ impl InternalExecuteResult {
         }
     }
 
-    /// The early return of a detached call: the cell keeps running; the
-    /// result carries the partial output so far and the detach marker.
-    fn detached(
-        started: Instant,
-        reason: crate::kernel::shared::DetachReason,
-        cell_id: String,
-        stdout: String,
-        stderr: String,
-    ) -> Self {
+    /// Snapshot the foreground result after closing end-turn admission. An
+    /// already accepted handoff belongs to this batch, not a later wake.
+    fn detached(execution: &ActiveExecution, reason: crate::kernel::shared::DetachReason) -> Self {
+        let buffers = lock(&execution.buffers);
         Self {
             result: ExecuteResult {
-                stdout,
-                stderr,
+                stdout: buffers.stdout.snapshot(execution.max_chars),
+                stderr: buffers.stderr.snapshot(execution.max_chars),
                 stdout_truncated: false,
                 stderr_truncated: false,
                 result: None,
@@ -236,11 +231,14 @@ impl InternalExecuteResult {
                 transcript_reads: None,
                 inbox_messages: None,
                 background_output: None,
-                ended_turn: false,
+                ended_turn: buffers.ended_turn,
                 status: ExecuteStatus::Ok,
                 error: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-                detached: Some(crate::kernel::shared::DetachedCell { reason, cell_id }),
+                duration_ms: execution.started.elapsed().as_millis() as u64,
+                detached: Some(crate::kernel::shared::DetachedCell {
+                    reason,
+                    cell_id: execution.request_id.clone(),
+                }),
             },
             done_fields: None,
         }

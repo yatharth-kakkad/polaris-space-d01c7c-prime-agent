@@ -1,0 +1,1 @@
+- Child handles, roster entries and collected results now share `name`; collected results expose `answer` separately from the preview. An accepted `rlm.end_turn()` still ends the turn if the cell moves to the background.
