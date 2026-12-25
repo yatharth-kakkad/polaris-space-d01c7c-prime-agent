@@ -777,8 +777,9 @@ mod tests {
         options.host = HostCapabilities::headless_print();
         let prompt = build_system_prompt(&options);
         for rule in [
-            "2+ disjoint deliverables",
-            "do not grind through them sequentially in the root session",
+            "one local Python pass",
+            "File or item count alone is not a reason",
+            "For homogeneous work, run a local pass first",
             "isolate=True",
             "the root advances unassigned work",
             "Do not duplicate a worker's assigned search or implementation",
@@ -798,7 +799,7 @@ mod tests {
         for unavailable in [refinement, build_system_prompt(&options)] {
             assert!(!unavailable.contains("rlm.spawn"));
             assert!(!unavailable.contains("# Subagent effort"));
-            assert!(!unavailable.contains("2+ disjoint deliverables"));
+            assert!(!unavailable.contains("Before spawning"));
         }
     }
 

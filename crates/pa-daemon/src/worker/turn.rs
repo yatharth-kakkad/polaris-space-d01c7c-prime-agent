@@ -819,9 +819,16 @@ impl TurnRunner {
                     // half-applied transition. The session's tool counter bumps
                     // with the same set, so the summary a roster push composes
                     // from this event already carries it.
-                    EngineEvent::ToolExecutionStart { tool_call_id, .. } => {
+                    EngineEvent::ToolExecutionStart {
+                        tool_call_id,
+                        tool_name,
+                        ..
+                    } => {
                         core.running_tool_calls.insert(tool_call_id.clone());
                         core.tool_use_count += 1;
+                        if tool_name == "python_repl" {
+                            super::queue::mark_queued_cell_done_superseded(&mut core);
+                        }
                     }
                     EngineEvent::ToolExecutionEnd { tool_call_id, .. } => {
                         core.running_tool_calls.remove(tool_call_id);

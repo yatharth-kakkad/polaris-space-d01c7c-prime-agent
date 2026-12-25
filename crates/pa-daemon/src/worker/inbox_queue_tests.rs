@@ -3626,3 +3626,91 @@ async fn queued_bash_completion_notices_tracks_inbox_routed_bash_done_rows() {
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
+
+/// Regression test for R12 (`astra/oolong_val_00`, `ds/audit_5doc_02`, `glm/audit_5doc_05`):
+/// a bare `cell-done` queued while the worker is busy — either already tagged `superseded`
+/// at admission OR superseded once a newer `python_repl` cell starts — must be dropped at
+/// dequeue time instead of launching a post-answer turn that overwrites the final answer.
+#[tokio::test]
+async fn dequeue_drops_superseded_cell_done_rows_while_delivering_live_cell_done() {
+    let worker = worker_with_journal();
+    let inbox = Arc::new(SessionInbox::in_memory());
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let notify = Arc::new(crate::worker::WorkNotify::new(Arc::default()));
+    worker.core.lock().unwrap().busy = true;
+
+    // Case 1: cell-done already flagged `superseded: true` arrives while busy -> dropped at dequeue.
+    let mut superseded_notice = cell_done_notice("cell-old-1");
+    superseded_notice
+        .meta
+        .insert("superseded".to_string(), json!(true));
+    let _ = admit_inbox_notice(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        &arrivals,
+        superseded_notice,
+        Lane::Steering,
+        || false,
+        None,
+    );
+    {
+        let mut core = worker.core.lock().unwrap();
+        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
+        assert!(
+            popped.is_empty(),
+            "superseded cell-done-only row must be dropped at dequeue"
+        );
+    }
+    assert_eq!(
+        inbox.count().0,
+        0,
+        "superseded cell-done drained from inbox"
+    );
+
+    // Case 2: non-superseded cell-done arrives while busy, then newer python_repl starts -> dropped.
+    let _ = admit_inbox_notice(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        &arrivals,
+        cell_done_notice("cell-old-2"),
+        Lane::Steering,
+        || false,
+        None,
+    );
+    {
+        let mut core = worker.core.lock().unwrap();
+        super::queue::mark_queued_cell_done_superseded(&mut core);
+        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
+        assert!(
+            popped.is_empty(),
+            "cell-done superseded by newer python_repl must be dropped at dequeue"
+        );
+    }
+
+    // Case 3: legitimate live cell-done (not superseded, no newer python_repl) -> still delivers!
+    let _ = admit_inbox_notice(
+        &worker.recovery,
+        &worker.core,
+        &notify,
+        &inbox,
+        &arrivals,
+        cell_done_notice("cell-live-3"),
+        Lane::Steering,
+        || false,
+        None,
+    );
+    {
+        let mut core = worker.core.lock().unwrap();
+        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
+        assert_eq!(
+            popped.len(),
+            1,
+            "legitimate live cell-done must still deliver"
+        );
+    }
+    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
