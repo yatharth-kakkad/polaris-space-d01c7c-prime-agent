@@ -1,0 +1,1 @@
+- Plan step guidance now asks for short, plain, conversational names that are easy to scan.
