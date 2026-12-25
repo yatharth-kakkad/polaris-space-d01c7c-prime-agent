@@ -281,16 +281,7 @@ fn release_settled_child_kernel_defers_to_scheduled_jobs_and_fires_the_release_p
     assert_eq!(fired.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-/// The whole-worker idle passivation gate accepts when the shared settled
-/// gates pass, no active collect/watch waiters hold the child registry, no
-/// unread durable `agent_inbox` items remain, and no active in-memory
-/// `skill_triggers` exist. Settled children do not block root passivation
-/// (they are rediscovered from the spawn ledger on revival).
-#[test]
-fn can_passivate_worker_enforces_settled_waiter_inbox_and_trigger_gates() {
-    let _faux = FAUX_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn passivation_engine() -> (Arc<AgentSessionEngine>, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().unwrap();
     let engine = std::sync::Arc::new(
         AgentSessionEngine::new(AgentEngineConfig {
@@ -317,6 +308,51 @@ fn can_passivate_worker_enforces_settled_waiter_inbox_and_trigger_gates() {
     engine
         .ensure_core_session(&engine.resolve_model().expect("faux model"))
         .expect("session build");
+    (engine, dir)
+}
+
+#[test]
+fn can_passivate_worker_waits_for_an_unnoticed_child_failure_to_be_collected() {
+    use pa_core::session_engine::rlm_host::RlmSubagentHost;
+
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (engine, _dir) = passivation_engine();
+    let children = engine.children.as_ref().expect("children registry");
+    engine.runtime.block_on(async {
+        children
+            .push_test_child(crate::rlm_children::RlmChildIdentity {
+                rlm_child_id: "child-1".to_string(),
+                active_session_id: "child-session".to_string(),
+                session_id: None,
+                session_name: "worker-1".to_string(),
+            })
+            .await;
+        children.mark_replied("child-session").await;
+        // Finish the run without the watcher's terminal notice.
+        children
+            .settle_test_child_failed("child-session", "request timed out".to_string())
+            .await;
+        assert!(!children.any_running().await && !children.has_active_waiters());
+        assert!(!engine.can_passivate_worker().await);
+
+        let results = children
+            .collect(vec!["child-1".to_string()], 0, /*wait_any*/ false)
+            .await
+            .expect("collect failed child");
+        assert_eq!(results[0].error.as_deref(), Some("request timed out"));
+        assert!(engine.can_passivate_worker().await);
+    });
+}
+
+/// Successfully settled children are rediscovered on revival and do not block passivation.
+#[test]
+fn can_passivate_worker_enforces_settled_waiter_inbox_and_trigger_gates() {
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (engine, dir) = passivation_engine();
     let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let probe_fired = std::sync::Arc::clone(&fired);
     engine.set_test_probes(

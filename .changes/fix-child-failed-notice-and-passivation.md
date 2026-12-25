@@ -1,0 +1,1 @@
+- Fixed parent sessions missing a subagent failure after a progress message and shutting down before the failure was reported or collected.

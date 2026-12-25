@@ -2127,27 +2127,58 @@ async fn a_child_whose_final_turn_failed_settles_as_an_error() {
     assert!(extra.is_err(), "no second notice may arrive");
 }
 
-/// A child that replied before its final model call failed (the cleanup
-/// call after the reply, #3366) sends the parent no failure row on top of
-/// its answer; the roster still reports the error.
+/// A reply can be a progress update, not the outcome of the run.
 #[tokio::test]
-async fn a_replied_child_whose_final_turn_failed_sends_no_failure_row() {
+async fn a_replied_child_whose_final_turn_failed_still_delivers_the_failure_row() {
     let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
-    let (sessions, _kill_rx) = sessions_with_fake_supervisor(
+    let work = Arc::new(FakeChildSubagents {
+        running: AtomicBool::new(true),
+        ..FakeChildSubagents::default()
+    });
+    let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
-        250,
+        0,
         FakeKill::Success,
         FakeChild::FinalTurnFails,
+        Arc::clone(&work),
     )
     .await;
-    spawn_child(&sessions).await;
-    sessions.mark_replied("child-live").await;
+    let settled = sessions.settle_notified();
+    let handle = spawn_child(&sessions).await;
     sessions.notify_turn_done();
+    wait_for_quiescent_wait(&work).await;
+    sessions.mark_replied("child-live").await;
+    work.running.store(false, Ordering::SeqCst);
 
-    let extra = tokio::time::timeout(Duration::from_secs(2), follow_up_rx.recv()).await;
-    assert!(extra.is_err(), "a replied child must not deliver a notice");
-    let entries = sessions.list_subagents().await.expect("child roster");
-    assert_eq!(entries[0].status, "error");
+    tokio::time::timeout(Duration::from_secs(10), settled)
+        .await
+        .expect("the failed child settles");
+    let follow_up = follow_up_rx.try_recv().expect("failure after a reply");
+    assert_failure_row(
+        &follow_up,
+        &handle.rlm_child_id,
+        "⚠ Error: Retry failed after 3 attempts: 429 Provider returned error",
+    );
+    assert!(follow_up_rx.try_recv().is_err(), "only one notice is owed");
+    assert!(!sessions.has_unnoticed_failure().await);
+}
+
+#[tokio::test]
+async fn a_child_failure_without_error_text_is_not_a_successful_exit() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) =
+        sessions_with_fake_supervisor(follow_up_tx, 0, FakeKill::Success, FakeChild::Healthy).await;
+    push_flagged_child(&sessions, "f20-worker", "child-live").await;
+    let record = Arc::clone(&sessions.inner.children.lock().await[0]);
+    record.lock().await.run = RunState::reseeded(RunVerdict::Error(None));
+    sessions.inner.watch_child_settle(&record).await;
+
+    let follow_up = follow_up_rx.try_recv().expect("failure without text");
+    assert_failure_row(
+        &follow_up,
+        "f20-worker",
+        "Child failed without an error message.",
+    );
 }
 
 /// Route the registry's refinement-child terminal outcomes into a channel

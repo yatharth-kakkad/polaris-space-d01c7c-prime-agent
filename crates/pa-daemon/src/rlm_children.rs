@@ -289,6 +289,12 @@ impl ChildRecord {
         }
     }
 
+    fn settlement_collected(&self) -> bool {
+        self.run
+            .collected_settled
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn matches(&self, target: &str) -> bool {
         self.matches_id(target) || self.session_name == target
     }
@@ -868,6 +874,23 @@ impl SupervisorChildSessions {
     /// not fired).
     pub async fn any_running(&self) -> bool {
         self.inner.any_running().await
+    }
+
+    /// A settled run no longer holds the quiescence barrier, but the parent
+    /// must stay resident if neither a notice nor a collect claimed its failure.
+    pub(crate) async fn has_unnoticed_failure(&self) -> bool {
+        let children = self.inner.children.lock().await;
+        for record in children.iter() {
+            let record = record.lock().await;
+            if matches!(record.run.verdict(), Some(RunVerdict::Error(_)))
+                && !record.retirement.closed_by_parent()
+                && !record.notice_delivered
+                && !record.settlement_collected()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The last [`Self::any_running`] verdict, without awaiting the
