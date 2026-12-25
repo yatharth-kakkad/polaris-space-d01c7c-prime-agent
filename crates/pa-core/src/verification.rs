@@ -40,12 +40,25 @@ fn now_ms() -> u64 {
 }
 
 fn normalize_text(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        trimmed.chars().take(max_chars).collect()
+    raw.trim().chars().take(max_chars).collect()
+}
+
+fn obligation_id(payload: &Value) -> Result<&str> {
+    let id = payload["id"].as_str().unwrap_or_default().trim();
+    if id.is_empty() {
+        bail!("obligation id must be a non-empty string");
     }
+    Ok(id)
+}
+
+fn digest_field(payload: &Value, name: &str, alias: &str) -> Option<String> {
+    payload
+        .get(name)
+        .or_else(|| payload.get(alias))?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_text(s, 64))
 }
 
 fn normalize_path_str(raw: &str) -> String {
@@ -268,6 +281,7 @@ enum CodeEdits {
 }
 
 /// Stateful controller for one session's durable verification obligations.
+#[derive(Clone)]
 pub struct VerificationDriver {
     state: Option<SessionVerificationState>,
     last_revision: u64,
@@ -294,23 +308,6 @@ impl std::fmt::Debug for VerificationDriver {
             .field("is_coordinator", &self.is_coordinator)
             .field("code_edits", &self.code_edits)
             .finish_non_exhaustive()
-    }
-}
-
-impl Clone for VerificationDriver {
-    fn clone(&self) -> Self {
-        Self {
-            state: self.state.clone(),
-            last_revision: self.last_revision,
-            is_coordinator: self.is_coordinator,
-            last_stop_gate_revision: self.last_stop_gate_revision,
-            stop_gate_sent_this_request: self.stop_gate_sent_this_request,
-            code_edits: self.code_edits,
-            mutated_files: self.mutated_files.clone(),
-            unverified_files: self.unverified_files.clone(),
-            touched_obligations: self.touched_obligations.clone(),
-            pending_input_veto: self.pending_input_veto.clone(),
-        }
     }
 }
 
@@ -427,19 +424,18 @@ impl VerificationDriver {
             ) {
                 continue;
             }
-            if matches!(
+            let ambient = matches!(
                 item.id.as_str(),
                 AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
-            ) && (self.code_edits == CodeEdits::None
-                || (item.status == ObligationStatus::Stale
-                    && self.code_edits == CodeEdits::Checked))
-            {
-                continue;
-            }
-            if !matches!(
-                item.id.as_str(),
-                AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
-            ) && self.code_edits == CodeEdits::None
+            );
+            if ambient {
+                if self.code_edits == CodeEdits::None
+                    || (item.status == ObligationStatus::Stale
+                        && self.code_edits == CodeEdits::Checked)
+                {
+                    continue;
+                }
+            } else if self.code_edits == CodeEdits::None
                 && !self.touched_obligations.contains(&item.id)
             {
                 continue;
@@ -551,15 +547,7 @@ impl VerificationDriver {
         payload: &Value,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
-        let raw_id = payload
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if raw_id.is_empty() {
-            bail!("obligation id must be a non-empty string");
-        }
-        let id = normalize_text(raw_id, VERIFICATION_MAX_ID);
+        let id = normalize_text(obligation_id(payload)?, VERIFICATION_MAX_ID);
         let raw_stmt = payload
             .get("statement")
             .and_then(Value::as_str)
@@ -570,13 +558,7 @@ impl VerificationDriver {
         }
         let statement = normalize_text(raw_stmt, VERIFICATION_MAX_STATEMENT);
         let scope = parse_scope(payload.get("scope").and_then(Value::as_str))?;
-        let probe_hash = payload
-            .get("probeHash")
-            .or_else(|| payload.get("probe_hash"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| normalize_text(s, 64));
+        let probe_hash = digest_field(payload, "probeHash", "probe_hash");
         let watch_files = parse_watch_files(
             payload
                 .get("watchFiles")
@@ -655,14 +637,7 @@ impl VerificationDriver {
         payload: &Value,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
-        let id = payload
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if id.is_empty() {
-            bail!("obligation id must be a non-empty string");
-        }
+        let id = obligation_id(payload)?;
         let Some(passed) = payload.get("passed").and_then(Value::as_bool) else {
             bail!("record requires boolean field `passed`");
         };
@@ -671,25 +646,12 @@ impl VerificationDriver {
             .or_else(|| payload.get("had_traceback"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let scope_override = payload.get("scope").and_then(Value::as_str);
-        let parsed_scope = match scope_override {
-            Some(raw) => Some(parse_scope(Some(raw))?),
-            None => None,
-        };
-        let probe_hash = payload
-            .get("probeHash")
-            .or_else(|| payload.get("probe_hash"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| normalize_text(s, 64));
-        let artifact_digest = payload
-            .get("artifactDigest")
-            .or_else(|| payload.get("artifact_digest"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| normalize_text(s, 64));
+        let parsed_scope = payload["scope"]
+            .as_str()
+            .map(|raw| parse_scope(Some(raw)))
+            .transpose()?;
+        let probe_hash = digest_field(payload, "probeHash", "probe_hash");
+        let artifact_digest = digest_field(payload, "artifactDigest", "artifact_digest");
         let observation = payload
             .get("observation")
             .and_then(Value::as_str)
@@ -725,13 +687,7 @@ impl VerificationDriver {
         } else {
             ObligationStatus::Failed
         };
-        let watched_for_clear = if effective_passed && item.scope == CheckScope::Real {
-            Some(item.watch_files.clone())
-        } else {
-            None
-        };
         item.artifact_digest = artifact_digest;
-        let touched_id = item.id.clone();
         item.last_result = if had_traceback && passed {
             Some(match observation {
                 Some(obs) => normalize_text(
@@ -744,8 +700,9 @@ impl VerificationDriver {
             observation
         };
         item.updated_at = ts;
-        self.touched_obligations.insert(touched_id);
-        if let Some(watched) = watched_for_clear {
+        self.touched_obligations.insert(item.id.clone());
+        if effective_passed && item.scope == CheckScope::Real {
+            let watched = &item.watch_files;
             if watched.is_empty() {
                 self.unverified_files.clear();
             } else {
@@ -767,14 +724,7 @@ impl VerificationDriver {
         payload: &Value,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
-        let id = payload
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if id.is_empty() {
-            bail!("obligation id must be a non-empty string");
-        }
+        let id = obligation_id(payload)?;
         let reason = normalize_text(
             payload.get("reason").and_then(Value::as_str).unwrap_or(""),
             VERIFICATION_MAX_REASON,
@@ -814,7 +764,6 @@ impl VerificationDriver {
         };
         let ts = now_ms();
         let mut changed = false;
-        let mut invalidated_ids = Vec::new();
         for item in &mut state.obligations {
             if item.status != ObligationStatus::Passed || item.watch_files.is_empty() {
                 continue;
@@ -826,14 +775,13 @@ impl VerificationDriver {
             if touched {
                 item.status = ObligationStatus::Stale;
                 item.updated_at = ts;
-                invalidated_ids.push(item.id.clone());
+                self.touched_obligations.insert(item.id.clone());
                 changed = true;
             }
         }
         if !changed {
             return Ok(None);
         }
-        self.touched_obligations.extend(invalidated_ids);
         Ok(Some(self.finalize_mutation(ts, session)?))
     }
 
@@ -928,20 +876,14 @@ impl VerificationDriver {
             if is_code_file(&norm) {
                 self.code_edits = CodeEdits::Unchecked;
             }
-            if !self.mutated_files.iter().any(|p| paths_match(p, &norm))
-                && self.mutated_files.len() < MAX_TRACKED_MUTATED_FILES
-            {
-                self.mutated_files.push(norm.clone());
-            }
-            if !self.unverified_files.iter().any(|p| paths_match(p, &norm))
-                && self.unverified_files.len() < MAX_TRACKED_MUTATED_FILES
-            {
-                self.unverified_files.push(norm.clone());
+            for tracked in [&mut self.mutated_files, &mut self.unverified_files] {
+                if tracked.len() < MAX_TRACKED_MUTATED_FILES
+                    && !tracked.iter().any(|p| paths_match(p, &norm))
+                {
+                    tracked.push(norm.clone());
+                }
             }
             workspace_writes.push(norm);
-        }
-        if workspace_writes.is_empty() {
-            return Ok(None);
         }
         self.invalidate_paths(&workspace_writes, session)
     }
@@ -972,8 +914,7 @@ impl VerificationDriver {
         }
 
         let ts = now_ms();
-        let mocked = looks_mocked(code);
-        let scope = if mocked {
+        let scope = if looks_mocked(code) {
             CheckScope::Mock
         } else {
             CheckScope::Real
@@ -1112,58 +1053,30 @@ impl VerificationDriver {
 #[must_use]
 pub fn open_obligation_summary_for(state: Option<&SessionVerificationState>) -> Option<String> {
     let state = state?;
-    if state.obligations.is_empty() {
-        return None;
+    let mut failed = Vec::new();
+    let mut stale = Vec::new();
+    let mut pending = Vec::new();
+    let mut mock_only = Vec::new();
+    for item in &state.obligations {
+        let group = match item.status {
+            ObligationStatus::Failed => &mut failed,
+            ObligationStatus::Stale => &mut stale,
+            ObligationStatus::Pending => &mut pending,
+            ObligationStatus::Passed if item.scope == CheckScope::Mock => &mut mock_only,
+            ObligationStatus::Passed | ObligationStatus::Waived => continue,
+        };
+        group.push(item.id.as_str());
     }
-    let failed: Vec<&str> = state
-        .obligations
-        .iter()
-        .filter(|o| o.status == ObligationStatus::Failed)
-        .map(|o| o.id.as_str())
-        .collect();
-    let stale_ids: Vec<&str> = state
-        .obligations
-        .iter()
-        .filter(|o| o.status == ObligationStatus::Stale)
-        .map(|o| o.id.as_str())
-        .collect();
-    let pending: Vec<&str> = state
-        .obligations
-        .iter()
-        .filter(|o| o.status == ObligationStatus::Pending)
-        .map(|o| o.id.as_str())
-        .collect();
-    let mock_only: Vec<&str> = state
-        .obligations
-        .iter()
-        .filter(|o| o.status == ObligationStatus::Passed && o.scope == CheckScope::Mock)
-        .map(|o| o.id.as_str())
-        .collect();
-
     let mut parts = Vec::new();
-    if !failed.is_empty() {
-        parts.push(format!("{} failed [{}]", failed.len(), failed.join(", ")));
-    }
-    if !stale_ids.is_empty() {
-        parts.push(format!(
-            "{} stale [{}]",
-            stale_ids.len(),
-            stale_ids.join(", ")
-        ));
-    }
-    if !pending.is_empty() {
-        parts.push(format!(
-            "{} pending [{}]",
-            pending.len(),
-            pending.join(", ")
-        ));
-    }
-    if !mock_only.is_empty() {
-        parts.push(format!(
-            "{} mock-only [{}]",
-            mock_only.len(),
-            mock_only.join(", ")
-        ));
+    for (label, ids) in [
+        ("failed", failed),
+        ("stale", stale),
+        ("pending", pending),
+        ("mock-only", mock_only),
+    ] {
+        if !ids.is_empty() {
+            parts.push(format!("{} {label} [{}]", ids.len(), ids.join(", ")));
+        }
     }
     if parts.is_empty() {
         return None;
@@ -1182,7 +1095,7 @@ pub struct VerificationHostOutcome {
     pub telemetry: Option<pa_telemetry::VerificationUpdated>,
 }
 
-fn telemetry_snapshot(
+pub(crate) fn telemetry_snapshot(
     action: pa_telemetry::VerificationAction,
     status: Option<&'static str>,
     scope: Option<&'static str>,
@@ -1242,130 +1155,92 @@ pub fn handle_verification_host_request(
     driver: &mut VerificationDriver,
     session: &mut SessionManager,
 ) -> Result<VerificationHostOutcome> {
-    match request_type {
+    use pa_telemetry::VerificationAction;
+
+    let require_coordinator = |operation: &str| -> Result<()> {
+        if !driver.is_coordinator() {
+            bail!("Only the coordinator session can {operation}.");
+        }
+        Ok(())
+    };
+    let mut status = None;
+    let mut scope = None;
+    let (action, mutation) = match request_type {
         "verify_get" | "verify.get" => {
-            let current = driver.current();
-            Ok(VerificationHostOutcome {
-                response: state_response(current.as_ref())?,
+            return Ok(VerificationHostOutcome {
+                response: state_response(driver.state.as_ref())?,
                 mutation: None,
                 telemetry: None,
-            })
+            });
         }
         "verify_declare" | "verify.declare" => {
-            if !driver.is_coordinator() {
-                bail!("Only the coordinator session can mutate verification obligations.");
-            }
+            require_coordinator("mutate verification obligations")?;
             let persisted = driver.declare(payload, Some(session))?;
-            let scope = payload
-                .get("scope")
-                .and_then(Value::as_str)
-                .and_then(|s| parse_scope(Some(s)).ok())
-                .unwrap_or_default();
-            let tel = telemetry_snapshot(
-                pa_telemetry::VerificationAction::Declare,
-                Some(ObligationStatus::Pending.as_str()),
-                Some(scope.as_str()),
-                persisted.state.as_ref(),
-            );
-            Ok(VerificationHostOutcome {
-                response: state_response(persisted.state.as_ref())?,
-                mutation: Some(persisted),
-                telemetry: Some(tel),
-            })
+            status = Some(ObligationStatus::Pending);
+            scope = Some(parse_scope(payload["scope"].as_str())?);
+            (VerificationAction::Declare, Some(persisted))
         }
         "verify_record" | "verify.record" => {
-            if !driver.is_coordinator() {
-                bail!("Only the coordinator session can mutate verification obligations.");
-            }
+            require_coordinator("mutate verification obligations")?;
             let persisted = driver.record(payload, Some(session))?;
-            let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-            let recorded = persisted
+            let id = payload["id"].as_str().unwrap_or_default();
+            if let Some(item) = persisted
                 .state
                 .as_ref()
-                .and_then(|s| s.obligations.iter().find(|o| o.id == id));
-            let tel = telemetry_snapshot(
-                pa_telemetry::VerificationAction::Record,
-                recorded.map(|o| o.status.as_str()),
-                recorded.map(|o| o.scope.as_str()),
-                persisted.state.as_ref(),
-            );
-            Ok(VerificationHostOutcome {
-                response: state_response(persisted.state.as_ref())?,
-                mutation: Some(persisted),
-                telemetry: Some(tel),
-            })
+                .and_then(|s| s.obligations.iter().find(|o| o.id == id))
+            {
+                status = Some(item.status);
+                scope = Some(item.scope);
+            }
+            (VerificationAction::Record, Some(persisted))
         }
         "verify_invalidate" | "verify.invalidate" => {
-            if !driver.is_coordinator() {
-                bail!("Only the coordinator session can mutate verification obligations.");
-            }
+            require_coordinator("mutate verification obligations")?;
             let paths = parse_watch_files(payload.get("paths"))?;
-            let mutation = driver.invalidate_paths(&paths, Some(session))?;
-            let tel = mutation.as_ref().map(|p| {
-                telemetry_snapshot(
-                    pa_telemetry::VerificationAction::Invalidate,
-                    Some(ObligationStatus::Stale.as_str()),
-                    None,
-                    p.state.as_ref(),
-                )
-            });
-            let current = driver.current();
-            Ok(VerificationHostOutcome {
-                response: state_response(current.as_ref())?,
-                mutation,
-                telemetry: tel,
-            })
+            status = Some(ObligationStatus::Stale);
+            (
+                VerificationAction::Invalidate,
+                driver.invalidate_paths(&paths, Some(session))?,
+            )
         }
         "verify_waive" | "verify.waive" => {
-            if !driver.is_coordinator() {
-                bail!("Only the coordinator session can mutate verification obligations.");
-            }
-            let persisted = driver.waive(payload, Some(session))?;
-            let tel = telemetry_snapshot(
-                pa_telemetry::VerificationAction::Waive,
-                Some(ObligationStatus::Waived.as_str()),
-                None,
-                persisted.state.as_ref(),
-            );
-            Ok(VerificationHostOutcome {
-                response: state_response(persisted.state.as_ref())?,
-                mutation: Some(persisted),
-                telemetry: Some(tel),
-            })
+            require_coordinator("mutate verification obligations")?;
+            status = Some(ObligationStatus::Waived);
+            (
+                VerificationAction::Waive,
+                Some(driver.waive(payload, Some(session))?),
+            )
         }
         "verify_challenge_begin" | "verify.challenge_begin" => {
-            if !driver.is_coordinator() {
-                bail!(
-                    "Only the coordinator session can launch clean-room verification challenges."
-                );
-            }
-            let persisted = driver.challenge_begin(payload, Some(session))?;
-            let tel = telemetry_snapshot(
-                pa_telemetry::VerificationAction::Challenge,
-                None,
-                None,
-                persisted.state.as_ref(),
-            );
-            Ok(VerificationHostOutcome {
-                response: state_response(persisted.state.as_ref())?,
-                mutation: Some(persisted),
-                telemetry: Some(tel),
-            })
+            require_coordinator("launch clean-room verification challenges")?;
+            (
+                VerificationAction::Challenge,
+                Some(driver.challenge_begin(payload, Some(session))?),
+            )
         }
         "verify_clear" | "verify.clear" => {
-            if !driver.is_coordinator() {
-                bail!("Only the coordinator session can clear verification obligations.");
-            }
-            let persisted = driver.clear(Some(session))?;
-            let tel = telemetry_snapshot(pa_telemetry::VerificationAction::Clear, None, None, None);
-            Ok(VerificationHostOutcome {
-                response: state_response(None)?,
-                mutation: Some(persisted),
-                telemetry: Some(tel),
-            })
+            require_coordinator("clear verification obligations")?;
+            (
+                VerificationAction::Clear,
+                Some(driver.clear(Some(session))?),
+            )
         }
         _ => bail!("unknown verification request type \"{request_type}\""),
-    }
+    };
+    let state = driver.state.as_ref();
+    let telemetry = mutation.as_ref().map(|_| {
+        telemetry_snapshot(
+            action,
+            status.map(ObligationStatus::as_str),
+            scope.map(CheckScope::as_str),
+            state,
+        )
+    });
+    Ok(VerificationHostOutcome {
+        response: state_response(state)?,
+        mutation,
+        telemetry,
+    })
 }
 
 #[cfg(test)]

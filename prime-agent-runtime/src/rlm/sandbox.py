@@ -343,19 +343,18 @@ def _checkout(repo: Path, work: Path, *, include_local_changes: bool) -> None:
     state = work.parent
     (state / "repo_root").write_bytes(os.fsencode(repo))
     _git(repo, "worktree", "add", "--detach", "--quiet", str(work), "HEAD")
-    changed: list[str] = []
-    added: list[str] = []
+    baseline_paths: list[str] = []
     if include_local_changes:
-        changed, patch = _git_delta(repo)
+        baseline_paths, patch = _git_delta(repo)
         if patch:
             _git(work, "apply", "--whitespace=nowarn", data=patch)
-        added = _untracked(repo)
-        for name in added:
+        for name in _untracked(repo):
             target = work / name
             if target.parent.resolve() != target.parent or target.is_symlink():
                 raise RuntimeError(f"Unsafe overlay path: {name}")
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(repo / name, target)
+            baseline_paths.append(name)
 
     # Never git-add the caller's dirty files to the shared object database or
     # to the child's index. The scratch index is the exact pre-child baseline.
@@ -365,8 +364,8 @@ def _checkout(repo: Path, work: Path, *, include_local_changes: bool) -> None:
     (info / "alternates").write_bytes(objects)
     index = state / "index"
     _git(work, "read-tree", "HEAD", index=index)
-    if changed or added:
-        paths = b"".join(os.fsencode(name) + b"\0" for name in changed + added)
+    if baseline_paths:
+        paths = b"".join(os.fsencode(name) + b"\0" for name in baseline_paths)
         _git(work, "update-index", "--add", "--remove", "-z", "--stdin", data=paths, index=index)
 
 

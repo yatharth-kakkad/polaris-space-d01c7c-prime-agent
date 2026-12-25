@@ -36,6 +36,20 @@ pub type PlanMutationHook = Arc<dyn Fn(pa_types::plan::PersistedPlanState) + Sen
 pub type VerificationMutationHook =
     Arc<dyn Fn(pa_types::verification::PersistedVerificationState) + Send + Sync>;
 
+pub(super) fn notify_verification_mutation(
+    slot: &std::sync::Mutex<Option<VerificationMutationHook>>,
+    mutation: pa_types::verification::PersistedVerificationState,
+) {
+    // Hooks can re-enter the runtime; release the slot before invoking one.
+    let hook = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(mutation);
+    }
+}
+
 /// Session-scoped runtime state the kernel bridge reaches.
 pub struct SessionRuntime {
     goal_driver: Arc<Mutex<GoalDriver>>,
@@ -387,13 +401,7 @@ impl SessionRuntime {
                             tel.track(&client);
                         }
                         if let Some(mutation) = outcome.mutation {
-                            let hook = hook_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            if let Some(hook) = hook {
-                                hook(mutation);
-                            }
+                            notify_verification_mutation(&hook_slot, mutation);
                         }
                         Ok(outcome.response)
                     })

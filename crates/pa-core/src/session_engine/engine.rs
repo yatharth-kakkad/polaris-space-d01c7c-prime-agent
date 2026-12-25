@@ -759,30 +759,18 @@ pub async fn create_session_for_client(
                             res
                         };
                         if let Some(persisted) = mutation {
-                            if let Some(client) = telemetry {
-                                if let Some(state) = persisted.state.as_ref() {
-                                    pa_telemetry::VerificationUpdated {
-                                        action: pa_telemetry::VerificationAction::Invalidate,
-                                        status: Some(
-                                            pa_types::verification::ObligationStatus::Stale
-                                                .as_str(),
-                                        ),
-                                        scope: None,
-                                        total_obligations: state.counts.total as u64,
-                                        open_obligations: state.counts.open_count() as u64,
-                                        stale_obligations: state.counts.stale as u64,
-                                        challenge_runs: u64::from(state.challenge_runs),
-                                    }
-                                    .track(&client);
-                                }
+                            if let (Some(client), Some(state)) =
+                                (telemetry, persisted.state.as_ref())
+                            {
+                                crate::verification::telemetry_snapshot(
+                                    pa_telemetry::VerificationAction::Invalidate,
+                                    Some(pa_types::verification::ObligationStatus::Stale.as_str()),
+                                    /*scope*/ None,
+                                    Some(state),
+                                )
+                                .track(&client);
                             }
-                            let hook = hook_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            if let Some(hook) = hook {
-                                hook(persisted);
-                            }
+                            super::runtime::notify_verification_mutation(&hook_slot, persisted);
                         }
                     });
                 }
@@ -1326,13 +1314,10 @@ pub async fn create_session_for_client(
                                 res
                             };
                             if let Some(persisted) = mutation {
-                                let hook = verify_hook
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone();
-                                if let Some(hook) = hook {
-                                    hook(persisted);
-                                }
+                                super::runtime::notify_verification_mutation(
+                                    &verify_hook,
+                                    persisted,
+                                );
                             }
                         }
                         _ => {}

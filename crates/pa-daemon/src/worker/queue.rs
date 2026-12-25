@@ -890,22 +890,17 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         let mut arrivals = arrivals.lock().unwrap();
         // A queued notice row covers its arrivals until it delivers; no
         // row means the last notice already delivered (or was cleared).
-        let coalescing = core_guard
+        let replaced = core_guard
             .steering
             .iter()
             .chain(core_guard.follow_up.iter())
-            .any(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
+            .find(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
+        let coalescing = replaced.is_some();
         // The replaced row's own delivery bit: a coalescing arrival
         // keeps surfacing an agent message the earlier batch held while
         // it still waits (a restart restores the row without its batch,
         // so the carryover keeps the recovered classification alive).
-        let replaced_delivers = coalescing
-            && core_guard
-                .steering
-                .iter()
-                .chain(core_guard.follow_up.iter())
-                .find(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
-                .is_some_and(arrival_delivers_agent_message);
+        let replaced_delivers = replaced.is_some_and(arrival_delivers_agent_message);
         if !coalescing {
             arrivals.clear();
             core_guard.inbox_batch_allow_inline = true;
@@ -1123,7 +1118,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
 
 /// Deliver the inbox arrival row the runner just picked: the row
 /// re-renders over the live batch, counting the items it shows
-/// (`inbox_router::shown_items`) as read, so the model is never told to
+/// (`inbox_router::shown_items_for_route`) as read, so the model is never told to
 /// read what it was just shown. The shown items stay in the inbox until
 /// the row's transcript row is accepted
 /// ([`consume_shown_inbox_items_locked`]); an abort or crash before that

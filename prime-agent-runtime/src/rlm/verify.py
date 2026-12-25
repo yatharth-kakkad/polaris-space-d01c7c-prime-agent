@@ -38,6 +38,12 @@ _LOCAL_PROBES: dict[str, tuple[Any, list[str], str]] = {}
 _LOCAL_WATCH: dict[str, list[str]] = {}
 
 
+def _obligation_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must be a non-empty string.")
+    return name.strip()
+
+
 def _normalize_watch(watch: str | Sequence[str] | None) -> list[str]:
     if watch is None:
         return []
@@ -125,14 +131,13 @@ async def expect(
     """
     from . import host_request
 
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("name must be a non-empty string.")
+    key = _obligation_name(name)
     if not isinstance(statement, str) or not statement.strip():
         raise ValueError("statement must be a non-empty string.")
     watch_files = _normalize_watch(watch)
     probe_hash = _hash_probe(check) if check is not None else None
     payload: dict[str, Any] = {
-        "id": name.strip(),
+        "id": key,
         "statement": statement.strip(),
         "scope": scope,
         "watchFiles": watch_files,
@@ -140,7 +145,6 @@ async def expect(
     if probe_hash is not None:
         payload["probeHash"] = probe_hash
     state = await host_request("verify_declare", payload)
-    key = name.strip()
     if check is not None and probe_hash is not None:
         _LOCAL_PROBES[key] = (check, watch_files, probe_hash)
     if watch_files:
@@ -150,6 +154,23 @@ async def expect(
             raise ValueError("run_now=True requires check to be provided.")
         return await run(key, scope=scope)
     return state
+
+
+async def _submit_receipt(
+    key: str, *, passed: bool, observation: str, had_traceback: bool,
+    scope: str | None, digest: str | None, probe_hash: str | None = None,
+) -> dict[str, Any]:
+    from . import host_request
+
+    payload: dict[str, Any] = {"id": key, "passed": passed, "hadTraceback": had_traceback}
+    if probe_hash is not None:
+        payload["probeHash"] = probe_hash
+    payload["observation"] = observation
+    if scope is not None:
+        payload["scope"] = scope
+    if digest is not None:
+        payload["artifactDigest"] = digest
+    return await host_request("verify_record", payload)
 
 
 async def run(
@@ -163,44 +184,30 @@ async def run(
     Generate model inputs separately. A callable may return None after assertions.
     """
     from . import bash as rlm_bash
-    from . import host_request
 
-    key = name.strip() if isinstance(name, str) else ""
-    if not key:
-        raise ValueError("name must be a non-empty string.")
-
+    key = _obligation_name(name)
     stored = _LOCAL_PROBES.get(key)
-    watch_files = list(stored[1]) if stored is not None else list(_LOCAL_WATCH.get(key, []))
+    watch_files = list(stored[1] if stored is not None else _LOCAL_WATCH.get(key, ()))
     if check is None:
         if stored is None:
             raise ValueError(
                 f"No check registered in this kernel for obligation '{key}'; pass check=..."
             )
-        active_check = stored[0]
-        probe_hash = stored[2]
+        active_check, _, probe_hash = stored
     else:
         active_check = check
         probe_hash = _hash_probe(check)
 
     before = _digest_files(watch_files)
-    passed = False
     had_traceback = False
-    observation = ""
-
     if isinstance(active_check, str):
-        wrapped = _wrap_shell_command(active_check)
-        res = await rlm_bash(wrapped)
+        res = await rlm_bash(_wrap_shell_command(active_check))
         exit_code = getattr(res, "exit_code", None)
-        output = str(getattr(res, "output", "") or "").strip()
-        tail = output[-200:] if len(output) > 200 else output
+        tail = str(getattr(res, "output", "") or "").strip()[-200:]
+        passed = exit_code == 0
         if exit_code is None:
-            passed = False
             observation = f"command still running / timed out: {tail}"
-        elif exit_code == 0:
-            passed = True
-            observation = f"exit 0{(': ' + tail) if tail else ''}"
         else:
-            passed = False
             observation = f"exit {exit_code}{(': ' + tail) if tail else ''}"
     elif callable(active_check):
         token = _in_probe.set(True)
@@ -226,22 +233,12 @@ async def run(
     if passed and before != digest:
         passed = False
         observation = "Watched files changed during the check; rerun on the final revision."
-    payload: dict[str, Any] = {
-        "id": key,
-        "passed": passed,
-        "hadTraceback": had_traceback,
-        "probeHash": probe_hash,
-        "observation": observation,
-    }
-    if scope is not None:
-        payload["scope"] = scope
-    if digest is not None:
-        payload["artifactDigest"] = digest
-
-    state = await host_request("verify_record", payload)
-    # Keep local probe cache in sync once host accepted the probe hash.
-    if key not in _LOCAL_PROBES:
-        _LOCAL_PROBES[key] = (active_check, watch_files, probe_hash)
+    state = await _submit_receipt(
+        key, passed=passed, observation=observation, had_traceback=had_traceback,
+        scope=scope, digest=digest, probe_hash=probe_hash,
+    )
+    # A rejected check must never replace the locally locked probe.
+    _LOCAL_PROBES.setdefault(key, (active_check, watch_files, probe_hash))
     return state
 
 
@@ -254,28 +251,16 @@ async def record(
     had_traceback: bool = False,
 ) -> dict[str, Any]:
     """Record a verification outcome observed from an external tool (e.g. Lean, pytest, cargo)."""
-    from . import host_request
-
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
-    key = name.strip() if isinstance(name, str) else ""
-    if not key:
-        raise ValueError("name must be a non-empty string.")
+    key = _obligation_name(name)
     watch_files = _LOCAL_WATCH.get(key) or (
         _LOCAL_PROBES[key][1] if key in _LOCAL_PROBES else []
     )
-    digest = _digest_files(watch_files)
-    payload: dict[str, Any] = {
-        "id": key,
-        "passed": passed,
-        "hadTraceback": bool(had_traceback),
-        "observation": str(observation or ""),
-    }
-    if scope is not None:
-        payload["scope"] = scope
-    if digest is not None:
-        payload["artifactDigest"] = digest
-    return await host_request("verify_record", payload)
+    return await _submit_receipt(
+        key, passed=passed, observation=str(observation or ""), had_traceback=bool(had_traceback),
+        scope=scope, digest=_digest_files(watch_files),
+    )
 
 
 async def waive(name: str, reason: str) -> dict[str, Any]:
@@ -295,24 +280,20 @@ async def invalidate(*paths: str) -> dict[str, Any]:
 async def status() -> dict[str, Any]:
     """Inspect current verification obligations, checking watched file digests for staleness."""
     from . import host_request
-
     state = await host_request("verify_get", {})
     obligations = state.get("obligations") if isinstance(state, dict) else None
-    if isinstance(obligations, list):
-        stale_paths: list[str] = []
-        for item in obligations:
-            if not isinstance(item, dict) or item.get("status") != "passed":
-                continue
-            watch_files = item.get("watchFiles") or []
-            recorded_digest = item.get("artifactDigest")
-            if watch_files and recorded_digest:
-                current_digest = _digest_files(watch_files)
-                if current_digest != recorded_digest:
-                    stale_paths.extend(watch_files)
-        if stale_paths:
-            state = await host_request(
-                "verify_invalidate", {"paths": _normalize_watch(stale_paths)}
-            )
+    if not isinstance(obligations, list):
+        return state
+    stale_paths: list[str] = []
+    for item in obligations:
+        if not isinstance(item, dict) or item.get("status") != "passed":
+            continue
+        watch_files = item.get("watchFiles")
+        digest = item.get("artifactDigest")
+        if watch_files and digest and _digest_files(watch_files) != digest:
+            stale_paths.extend(watch_files)
+    if stale_paths:
+        return await host_request("verify_invalidate", {"paths": _normalize_watch(stale_paths)})
     return state
 
 
@@ -696,9 +677,7 @@ async def challenge(
 
     results = await collect([handle], timeout_ms=timeout_ms)
     row = results[0] if results else None
-    reply_text = None
-    if row is not None:
-        reply_text = getattr(row, "answer_text", None) or getattr(row, "answer_preview", None)
+    reply_text = getattr(row, "answer_text", None) or getattr(row, "answer_preview", None)
     parsed = parse_challenge_verdict(reply_text)
     if parsed["verdict"] == "unknown":
         try:
@@ -714,8 +693,8 @@ async def challenge(
             pass
     parsed["handle"] = handle
     parsed["name"] = handle.name
-    parsed["status"] = getattr(row, "status", "unknown") if row is not None else "unknown"
-    parsed["settled"] = bool(getattr(row, "settled", False)) if row is not None else False
+    parsed["status"] = getattr(row, "status", "unknown")
+    parsed["settled"] = bool(getattr(row, "settled", False))
     parsed["challenge_runs"] = run_num
     if selected_mode == "artifact":
         # Only run the caller's command. A child reply is untrusted text, not shell input.

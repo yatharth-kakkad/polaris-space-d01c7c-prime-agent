@@ -418,28 +418,25 @@ impl RlmQueryContext {
             .as_deref()
             .map(parse_thinking_override)
             .transpose()?;
-        let cache_key = (model.provider.clone(), model.id.clone(), mode);
-        let reasoning = if let Some(explicit) = explicit_thinking {
-            let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
-            choose_query_thinking(model, Some(explicit), catalog_model.as_ref())
-        } else {
-            let cached = thinking_cache
+        // Only defaults participate in the cache. Release the lock before resolving
+        // the catalog or waiting for the provider.
+        let cache = || {
+            thinking_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&cache_key)
-                .copied();
-            if let Some(level) = cached {
-                level
-            } else {
-                let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
-                let chosen = choose_query_thinking(model, None, catalog_model.as_ref());
-                thinking_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(cache_key.clone(), chosen);
-                chosen
-            }
         };
+        let cache_key = explicit_thinking
+            .is_none()
+            .then(|| (model.provider.clone(), model.id.clone(), mode));
+        let cached = cache_key.as_ref().and_then(|key| cache().get(key).copied());
+        let reasoning = cached.unwrap_or_else(|| {
+            let catalog = resolve_catalog_model(model, self.agent_dir.as_deref());
+            let chosen = choose_query_thinking(model, explicit_thinking, catalog.as_ref());
+            if let Some(key) = &cache_key {
+                cache().insert(key.clone(), chosen);
+            }
+            chosen
+        });
         let mut options = StreamRequestOptions {
             temperature: query.temperature,
             max_tokens: Some(effective_max_tokens(
@@ -492,83 +489,40 @@ impl RlmQueryContext {
                     });
                 }
             }
-            match msg_res {
-                Ok(msg)
-                    if msg.stop_reason == StopReason::Error
-                        && !tried_session_thinking_fallback
-                        && msg
-                            .error_message
-                            .as_deref()
-                            .is_some_and(is_thinking_rejection_error) =>
-                {
-                    // Universal fallback for unlisted/custom models whose provider rejects our
-                    // initial thinking level: retry once using the parent session's live level.
-                    let fallback = if session_thinking != options.reasoning {
-                        session_thinking
-                    } else if options.reasoning == ThinkingLevel::Off {
-                        ThinkingLevel::Low
-                    } else {
-                        ThinkingLevel::Off
-                    };
-                    tried_session_thinking_fallback = true;
-                    options.reasoning = fallback;
-                    if explicit_thinking.is_none() {
-                        thinking_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(cache_key.clone(), fallback);
-                    }
-                    if query.max_tokens.is_none() {
-                        options.max_tokens =
-                            Some(effective_max_tokens(model, None, fallback, mode));
-                    }
+            // Provider messages and transport failures share the same retry policy.
+            let error = match &msg_res {
+                Ok(msg) if msg.stop_reason == StopReason::Error => {
+                    msg.error_message.as_deref().map(std::borrow::Cow::Borrowed)
                 }
-                Ok(msg)
-                    if msg.stop_reason == StopReason::Error
-                        && transient_attempts + 1 < MAX_TRANSIENT_ATTEMPTS
-                        && msg
-                            .error_message
-                            .as_deref()
-                            .is_some_and(is_transient_query_error) =>
-                {
-                    let delay_ms = 300_u64 * (1_u64 << transient_attempts);
-                    transient_attempts += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                Ok(_) => None,
+                Err(err) => Some(std::borrow::Cow::Owned(err.to_string())),
+            };
+            let Some(error) = error else { break msg_res };
+            if !tried_session_thinking_fallback && is_thinking_rejection_error(&error) {
+                // Unlisted models may reject the catalog default. Try the session level once.
+                let fallback = if session_thinking != options.reasoning {
+                    session_thinking
+                } else if options.reasoning == ThinkingLevel::Off {
+                    ThinkingLevel::Low
+                } else {
+                    ThinkingLevel::Off
+                };
+                tried_session_thinking_fallback = true;
+                options.reasoning = fallback;
+                if let Some(key) = &cache_key {
+                    cache().insert(key.clone(), fallback);
                 }
-                Ok(msg) => break Ok(msg),
-                Err(err)
-                    if !tried_session_thinking_fallback
-                        && is_thinking_rejection_error(&err.to_string()) =>
-                {
-                    let fallback = if session_thinking != options.reasoning {
-                        session_thinking
-                    } else if options.reasoning == ThinkingLevel::Off {
-                        ThinkingLevel::Low
-                    } else {
-                        ThinkingLevel::Off
-                    };
-                    tried_session_thinking_fallback = true;
-                    options.reasoning = fallback;
-                    if explicit_thinking.is_none() {
-                        thinking_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(cache_key.clone(), fallback);
-                    }
-                    if query.max_tokens.is_none() {
-                        options.max_tokens =
-                            Some(effective_max_tokens(model, None, fallback, mode));
-                    }
+                if query.max_tokens.is_none() {
+                    options.max_tokens = Some(effective_max_tokens(model, None, fallback, mode));
                 }
-                Err(err)
-                    if transient_attempts + 1 < MAX_TRANSIENT_ATTEMPTS
-                        && is_transient_query_error(&err.to_string()) =>
-                {
-                    let delay_ms = 300_u64 * (1_u64 << transient_attempts);
-                    transient_attempts += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                }
-                Err(err) => break Err(err),
+            } else if transient_attempts + 1 < MAX_TRANSIENT_ATTEMPTS
+                && is_transient_query_error(&error)
+            {
+                let delay_ms = 300_u64 * (1_u64 << transient_attempts);
+                transient_attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            } else {
+                break msg_res;
             }
         };
         Ok(Completion {
@@ -684,22 +638,14 @@ pub fn register_rlm_query_host_handlers(ctx: RlmQueryContext, handlers: &mut Hos
                 let concurrency = batch.max_concurrency.unwrap_or(8).clamp(1, 16);
                 let mut calls = stream::iter(batch.requests.into_iter().enumerate())
                     .map(|(index, request)| {
-                        let cache = Arc::clone(&cache);
-                        let ctx = Arc::clone(&ctx);
-                        let model = model.clone();
-                        async move {
-                            (
-                                index,
-                                ctx.call(
-                                    &model,
-                                    session_thinking,
-                                    QueryThinkingMode::Batch,
-                                    &cache,
-                                    request,
-                                )
-                                .await,
-                            )
-                        }
+                        let call = ctx.call(
+                            &model,
+                            session_thinking,
+                            QueryThinkingMode::Batch,
+                            &cache,
+                            request,
+                        );
+                        async move { (index, call.await) }
                     })
                     .buffer_unordered(concurrency);
                 let mut results = vec![Value::Null; count];
@@ -828,8 +774,8 @@ mod tests {
         ScriptedTurn::Events(steps)
     }
 
-    fn retryable_priced_failure_turn(input: u64) -> ScriptedTurn {
-        let mut steps = stream_failure_steps(&model(), "partial", "upstream 503");
+    fn retryable_priced_failure_turn(input: u64, message: &str) -> ScriptedTurn {
+        let mut steps = stream_failure_steps(&model(), "partial", message);
         let Some(ScriptStep::Event(event)) = steps.last_mut() else {
             panic!("missing terminal event")
         };
@@ -1043,9 +989,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn map_retains_charged_attempts_even_if_a_retry_cannot_start() {
         let provider = Arc::new(ScriptedProvider::new(model()));
-        provider.push_turn(retryable_priced_failure_turn(2));
+        provider.push_turn(retryable_priced_failure_turn(2, "upstream 503"));
         provider.push_turn(priced_turn("recovered", 3));
-        provider.push_turn(retryable_priced_failure_turn(4));
+        provider.push_turn(retryable_priced_failure_turn(4, "upstream 503"));
         provider.push_fail_start_turn("request refused");
         provider.push_turn(priced_turn("last", 5));
         let mut session = Session::new(provider.stream_fn());
@@ -1186,6 +1132,11 @@ mod tests {
         let provider = Arc::new(ScriptedProvider::new(pro_model.clone()));
         provider.push_turn(priced_turn("OK", 4));
         provider.push_turn(priced_turn("override", 5));
+        provider.push_turn(retryable_priced_failure_turn(
+            2,
+            "Provider rejected (400): thinking='none' is not supported",
+        ));
+        provider.push_turn(priced_turn(r#"{"n":1}"#, 6));
         let inner_stream = provider.stream_fn();
         let seen_reasoning = Arc::new(std::sync::Mutex::new(Vec::<ThinkingLevel>::new()));
         let seen_max_tokens = Arc::new(std::sync::Mutex::new(Vec::<Option<u64>>::new()));
@@ -1224,19 +1175,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overridden["text"], "override");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let structured = session
+            .request(
+                "rlm.query",
+                json!({"prompt":"Structured", "schema":{"n":"integer"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            structured,
+            json!({"text":"{\"n\":1}", "value":{"n":1}, "model":"m", "usage":{"input":8,"output":2,"costUsd":0.5}})
+        );
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
         assert_eq!(
             *seen_reasoning.lock().unwrap(),
             vec![
                 ThinkingLevel::Off,
                 ThinkingLevel::High,
                 ThinkingLevel::High,
-                ThinkingLevel::Low
+                ThinkingLevel::Low,
+                ThinkingLevel::Off,
+                ThinkingLevel::High
             ]
         );
         assert_eq!(
             *seen_max_tokens.lock().unwrap(),
-            vec![Some(1_024), Some(2_048), Some(2_048), Some(500)]
+            vec![
+                Some(1_024),
+                Some(2_048),
+                Some(2_048),
+                Some(500),
+                Some(2_048),
+                Some(4_096)
+            ]
         );
     }
 }

@@ -223,7 +223,7 @@ impl TurnRunner {
 
     /// Take the next delivery from `lane` and mark the session busy with
     /// it. An inbox arrival row delivers through
-    /// [`deliver_inbox_arrival_row_locked`]; its accepted row consumes what
+    /// [`deliver_inbox_arrival_row_for_route_locked`]; its accepted row consumes what
     /// it shows.
     fn pick(
         &self,
