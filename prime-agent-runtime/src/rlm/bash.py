@@ -1230,6 +1230,13 @@ class BashHandle:
             "outputTail": tail_snippet,
             "activityId": self._activity_id,
         }
+        # A foreground await can finish after a stall but before its queued
+        # warning is delivered. Such a handle never emits bash.completed.
+        # Arm the same withdrawal before yielding to the awaiting cell.
+        with self._callback_lock:
+            if self._notice_state is not NoticeLifecycle.QUEUED:
+                return
+            self._consumed_notice = functools.partial(self._notify_result_consumed, payload["command"])
         try:
             await repl.host_request(payload)
         except (OSError, RuntimeError):
@@ -2083,6 +2090,9 @@ class BashHandle:
                 self._awaited_by_creating_cell = True
             if completed:
                 self._note_result_consumed()
+                from . import repl
+
+                repl.record_check(self._activity_id, self.command, result.exit_code)
             self._end_await()
         if degraded:
             snapshot = self._degrade_snapshot()
@@ -2516,6 +2526,7 @@ def bash(
         handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
     from . import repl
 
+    repl.record_check(handle._activity_id, command, None)
     repl.emit(
         {
             _BASH_COMMAND_MIME: {

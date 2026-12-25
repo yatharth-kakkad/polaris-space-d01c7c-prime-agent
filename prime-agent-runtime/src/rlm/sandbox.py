@@ -163,8 +163,12 @@ def _alive(pid: int) -> bool:
 def _remove_worktree(repo: Path, state: Path, *, orphan: bool = False) -> None:
     if not (repo / ".git").exists():
         return
+    work = state / "workspace"
+    # A replaced workspace must not resolve to a different registered worktree.
+    if work.is_symlink():
+        work.unlink()
     try:
-        _git(repo, "worktree", "remove", "--force", str(state / "workspace"))
+        _git(repo, "worktree", "remove", "--force", str(work))
     except RuntimeError:
         # An interrupted checkout can have incomplete administrative files.
         orphan = True
@@ -335,20 +339,23 @@ def _git_delta(directory: Path, index: Path | None = None) -> tuple[list[str], b
     return files, patch
 
 
-def _checkout(repo: Path, work: Path) -> None:
+def _checkout(repo: Path, work: Path, *, include_local_changes: bool) -> None:
     state = work.parent
     (state / "repo_root").write_bytes(os.fsencode(repo))
     _git(repo, "worktree", "add", "--detach", "--quiet", str(work), "HEAD")
-    changed, patch = _git_delta(repo)
-    if patch:
-        _git(work, "apply", "--whitespace=nowarn", data=patch)
-    added = _untracked(repo)
-    for name in added:
-        target = work / name
-        if target.parent.resolve() != target.parent or target.is_symlink():
-            raise RuntimeError(f"Unsafe overlay path: {name}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(repo / name, target)
+    changed: list[str] = []
+    added: list[str] = []
+    if include_local_changes:
+        changed, patch = _git_delta(repo)
+        if patch:
+            _git(work, "apply", "--whitespace=nowarn", data=patch)
+        added = _untracked(repo)
+        for name in added:
+            target = work / name
+            if target.parent.resolve() != target.parent or target.is_symlink():
+                raise RuntimeError(f"Unsafe overlay path: {name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / name, target)
 
     # Never git-add the caller's dirty files to the shared object database or
     # to the child's index. The scratch index is the exact pre-child baseline.
@@ -363,8 +370,18 @@ def _checkout(repo: Path, work: Path) -> None:
         _git(work, "update-index", "--add", "--remove", "-z", "--stdin", data=paths, index=index)
 
 
-def create(source_dir: str | os.PathLike[str] | None = None, *, label: str | None = None) -> Sandbox:
-    """Snapshot a checkout (including local edits) or a standalone directory."""
+def create(
+    source_dir: str | os.PathLike[str] | None = None, *, label: str | None = None,
+    include_local_changes: bool = True,
+) -> Sandbox:
+    """Snapshot a checkout or directory. Set include_local_changes=False for Git HEAD.
+
+    For Git checkouts, the default overlays eligible local changes; ignored
+    untracked files, known cache paths and existing files over 5 MiB are not
+    overlaid. A HEAD-only snapshot requires a Git repository and skips the local
+    overlay entirely. Use the returned handle as a context manager for cleanup,
+    including on error.
+    """
     global _swept
     source = Path(source_dir or os.getcwd()).expanduser().resolve(strict=True)
     if not source.is_dir():
@@ -375,6 +392,8 @@ def create(source_dir: str | os.PathLike[str] | None = None, *, label: str | Non
         repo = None
     else:
         repo = Path(os.fsdecode(top.rstrip(b"\n"))).resolve()
+    if repo is None and not include_local_changes:
+        raise ValueError("A Git repository is required for a HEAD-only sandbox")
     root = _sandbox_root()
     if root.is_relative_to(repo or source):
         raise ValueError("The temporary sandbox root must be outside the source project")
@@ -392,7 +411,7 @@ def create(source_dir: str | os.PathLike[str] | None = None, *, label: str | Non
     try:
         baseline: _Manifest = {}
         if repo is not None:
-            _checkout(repo, work)
+            _checkout(repo, work, include_local_changes=include_local_changes)
             if (work / rel).resolve() != work / rel:
                 raise RuntimeError("The sandbox working directory crosses a symlink")
             (work / rel).mkdir(parents=True, exist_ok=True)

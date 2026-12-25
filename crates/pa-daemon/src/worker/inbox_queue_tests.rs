@@ -37,7 +37,10 @@ fn inbox_notice(class: &'static str, text: &str) -> pa_core::session_engine::inb
 
 /// One bash-done arrival with the meta the withdrawal matches (the
 /// command's pid and command disambiguate the completion).
-fn bash_done_notice(pid: u32, command: &str) -> pa_core::session_engine::inbox::InboxNotice {
+pub(super) fn bash_done_notice(
+    pid: u32,
+    command: &str,
+) -> pa_core::session_engine::inbox::InboxNotice {
     pa_core::session_engine::inbox::InboxNotice {
         class: pa_types::inbox_notice::INBOX_CLASS_BASH_DONE,
         sender: None,
@@ -1562,7 +1565,7 @@ async fn a_closed_session_refuses_the_arrival() {
 
 /// One cell-completion arrival (a `[cell-done]` message the
 /// backgrounded cell's terminal notice pushed).
-fn cell_done_notice(cell_id: &str) -> pa_core::session_engine::inbox::InboxNotice {
+pub(super) fn cell_done_notice(cell_id: &str) -> pa_core::session_engine::inbox::InboxNotice {
     pa_core::session_engine::inbox::InboxNotice {
         class: pa_types::inbox_notice::INBOX_CLASS_CELL_DONE,
         sender: None,
@@ -3627,90 +3630,95 @@ async fn queued_bash_completion_notices_tracks_inbox_routed_bash_done_rows() {
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
 
-/// Regression test for R12 (`astra/oolong_val_00`, `ds/audit_5doc_02`, `glm/audit_5doc_05`):
-/// a bare `cell-done` queued while the worker is busy — either already tagged `superseded`
-/// at admission OR superseded once a newer `python_repl` cell starts — must be dropped at
-/// dequeue time instead of launching a post-answer turn that overwrites the final answer.
 #[tokio::test]
-async fn dequeue_drops_superseded_cell_done_rows_while_delivering_live_cell_done() {
-    let worker = worker_with_journal();
-    let inbox = Arc::new(SessionInbox::in_memory());
-    let arrivals = Arc::new(Mutex::new(Vec::new()));
-    let notify = Arc::new(crate::worker::WorkNotify::new(Arc::default()));
-    worker.core.lock().unwrap().busy = true;
+async fn supersession_only_suppresses_successful_cell_notices() {
+    use pa_core::session_engine::messages;
 
-    // Case 1: cell-done already flagged `superseded: true` arrives while busy -> dropped at dequeue.
-    let mut superseded_notice = cell_done_notice("cell-old-1");
-    superseded_notice
-        .meta
-        .insert("superseded".to_string(), json!(true));
-    let _ = admit_inbox_notice(
-        &worker.recovery,
-        &worker.core,
-        &notify,
-        &inbox,
-        &arrivals,
-        superseded_notice,
-        Lane::Steering,
-        || false,
-        None,
-    );
-    {
-        let mut core = worker.core.lock().unwrap();
-        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
-        assert!(
-            popped.is_empty(),
-            "superseded cell-done-only row must be dropped at dequeue"
-        );
-    }
-    assert_eq!(
-        inbox.count().0,
-        0,
-        "superseded cell-done drained from inbox"
-    );
-
-    // Case 2: non-superseded cell-done arrives while busy, then newer python_repl starts -> dropped.
-    let _ = admit_inbox_notice(
-        &worker.recovery,
-        &worker.core,
-        &notify,
-        &inbox,
-        &arrivals,
-        cell_done_notice("cell-old-2"),
-        Lane::Steering,
-        || false,
-        None,
-    );
-    {
-        let mut core = worker.core.lock().unwrap();
-        super::queue::mark_queued_cell_done_superseded(&mut core);
-        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
-        assert!(
-            popped.is_empty(),
-            "cell-done superseded by newer python_repl must be dropped at dequeue"
-        );
-    }
-
-    // Case 3: legitimate live cell-done (not superseded, no newer python_repl) -> still delivers!
-    let _ = admit_inbox_notice(
-        &worker.recovery,
-        &worker.core,
-        &notify,
-        &inbox,
-        &arrivals,
-        cell_done_notice("cell-live-3"),
-        Lane::Steering,
-        || false,
-        None,
-    );
-    {
-        let mut core = worker.core.lock().unwrap();
-        let popped = super::queue::gather_delivery_batch(&mut core, Lane::Steering, Some(&inbox));
-        assert_eq!(
-            popped.len(),
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().turn_completed = true;
+    let engine = worker.agent_engine.as_ref().unwrap();
+    let sink = engine.kernel_notice_sink.lock().unwrap().clone().unwrap();
+    for (id, status) in [
+        ("old", "ok"),
+        ("failed", "error"),
+        ("stopped", "aborted"),
+        ("live", "ok"),
+    ] {
+        let mut row = messages::create_background_cell_completion_message(
+            id,
+            status,
             1,
-            "legitimate live cell-done must still deliver"
+            "interrupted",
+            "output",
+            &[],
+            1,
         );
+        if id != "live" {
+            row.details.as_mut().unwrap()["superseded"] = json!(true);
+        }
+        sink(crate::engine::KernelNotice {
+            row,
+            preview_label: messages::BACKGROUND_CELL_PREVIEW_LABEL,
+        });
     }
-    let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+    let waiting = inbox.waiting_messages();
+    assert_eq!(
+        waiting
+            .iter()
+            .filter_map(pa_core::session_engine::inbox::InboxMessage::key)
+            .collect::<Vec<_>>(),
+        ["failed", "stopped", "live"]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn bash_completion_and_collection_withdraw_only_matching_stalls() {
+    use crate::engine::{BashConsumedNotice, KernelNotice};
+    use pa_types::inbox_notice::{INBOX_CLASS_BASH_DONE, INBOX_CLASS_BASH_STALLED};
+
+    let (worker, inbox, dir) = faux_worker_with_inbox();
+    worker.dispatch("clear_queue", &json!({})).await;
+    worker.core.lock().unwrap().busy = true;
+    let engine = worker.agent_engine.as_ref().unwrap();
+    let sink = engine.kernel_notice_sink.lock().unwrap().clone().unwrap();
+    let collect = engine.bash_consumed_sink.lock().unwrap().clone().unwrap();
+    let stall = |pid, command| {
+        KernelNotice::bash_stalled(
+            pid, command, 10.0, 10.0, /*output_tail*/ None, /*activity_id*/ None,
+        )
+    };
+    sink(stall(11, "search"));
+    sink(stall(11, "other"));
+    sink(stall(12, "search"));
+    // One direct-lane warning predates the switch to inbox delivery.
+    admit_kernel_notice(
+        &worker.recovery,
+        &worker.core,
+        &worker.work_notify,
+        stall(11, "search"),
+        || false,
+    );
+    sink(KernelNotice::bash_completion(11, "search", 1));
+    assert_eq!(inbox.len(), 3);
+    // A foreground await can consume the command without a completion notice.
+    collect(BashConsumedNotice {
+        pid: 12,
+        command: "search".to_string(),
+    });
+    let waiting = inbox.waiting_messages();
+    assert_eq!(
+        waiting
+            .iter()
+            .map(|m| (m.class.as_str(), m.key(), m.meta["pid"].as_u64()))
+            .collect::<Vec<_>>(),
+        [
+            (INBOX_CLASS_BASH_STALLED, Some("other"), Some(11)),
+            (INBOX_CLASS_BASH_DONE, Some("search"), Some(11)),
+        ]
+    );
+    assert_eq!(*worker.inbox_arrivals.lock().unwrap(), waiting);
+    assert_eq!(steering_rows(&worker).len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
 }

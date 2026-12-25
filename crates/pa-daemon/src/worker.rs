@@ -770,18 +770,20 @@ impl Worker {
                     if engine.session_is_closed() {
                         return;
                     }
-                    // A superseded auto-backgrounded cell (newer user cells already ran)
-                    // finishing after the session delivered its final answer and went idle
-                    // must not wake an extra status-only turn that overwrites the answer.
-                    let superseded_cell = notice
-                        .row
-                        .details
-                        .as_ref()
-                        .and_then(|d| d.get("superseded"))
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false);
-                    if superseded_cell && !notice_core.lock().unwrap().busy {
-                        return;
+                    // Only a successful text completion can be superseded. An error,
+                    // abort or rich result still needs its own delivery.
+                    if notice.row.custom_type
+                        == pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE
+                        && matches!(&notice.row.content, pa_types::ai::UserContent::Text(_))
+                        && notice.row.details.as_ref().is_some_and(|details| {
+                            details["superseded"].as_bool() == Some(true)
+                                && details["status"] == "ok"
+                        })
+                    {
+                        let core = notice_core.lock().unwrap();
+                        if !core.busy && core.turn_completed && !core.turn_cancelled {
+                            return;
+                        }
                     }
                     // An orphaned worker runs no turn nobody watches: the
                     // notice waits in the durable inbox for the next open.
@@ -797,6 +799,20 @@ impl Worker {
                             let _ = engine.push_to_live_inbox_unbounded(&inbox, fields, now);
                         }
                         return;
+                    }
+                    // Completion supersedes the watchdog warning, not the result.
+                    // Retire the warning even if the routing mode changed meanwhile.
+                    if let Some(details) = notice.row.details.as_ref().filter(|_| {
+                        notice.row.custom_type
+                            == pa_types::inbox_notice::ASYNC_BASH_COMPLETION_CUSTOM_TYPE
+                    }) {
+                        let mut core = notice_core.lock().unwrap();
+                        let inbox = engine.inbox();
+                        queue::withdraw_bash_notices_locked(
+                            &mut core,
+                            inbox.as_ref().map(|store| (store, &arrivals_for_sink)),
+                            queue::BashTerminal::Completed(details),
+                        );
                     }
                     // Revalidated inside the admission's lock section: the
                     // close paths mark the session BEFORE clearing the lanes.

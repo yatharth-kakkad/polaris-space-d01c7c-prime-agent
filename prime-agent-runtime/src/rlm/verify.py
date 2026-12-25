@@ -4,7 +4,7 @@ Backed by the Prime Agent host's `verify_*` host requests, which persist
 tamper-evident obligation ledgers (`session_verification_state`) durably across
 compaction and broadcast `verification_changed` daemon events.
 
-Three composable primitives:
+Two composable primitives:
 1. Immutable acceptance contracts (`expect`, `run`, `record`, `waive`, `status`):
    lock requirements and probes before editing, catch silent test weakening,
    separate real-runtime checks from mocks, and invalidate passing checks when
@@ -14,8 +14,6 @@ Three composable primitives:
    or candidate artifact(s), without the author's reasoning, to find concrete
    counterexamples or spec ambiguities. Challenges are bounded per
    obligation/session so agents never get stuck in ping-pong loops.
-3. Competing implementations (`branch`) checked directly by the runtime,
-   returning child-only patches and execution receipts rather than prose.
 """
 
 from __future__ import annotations
@@ -30,7 +28,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-CheckFn = Callable[[], Any] | Callable[[], Awaitable[Any]]
+from .query import _in_probe
+
+CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
 
 # Session-local probe registry: obligation_id -> (check_callable_or_cmd, watch_files, probe_hash)
 _LOCAL_PROBES: dict[str, tuple[Any, list[str], str]] = {}
@@ -92,9 +92,10 @@ def _digest_files(watch_files: Sequence[str]) -> str | None:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         try:
-            data = p.read_bytes()
+            with p.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").digest()
             h.update(b"F:")
-            h.update(hashlib.sha256(data).digest())
+            h.update(digest)
         except OSError:
             h.update(b"M")
         h.update(b"\n")
@@ -157,7 +158,10 @@ async def run(
     *,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    """Execute a locked verification probe (Python callable or shell command) and record its receipt."""
+    """Run a locked shell command or local callable returning bool or raising on failure.
+
+    Generate model inputs separately. A callable may return None after assertions.
+    """
     from . import bash as rlm_bash
     from . import host_request
 
@@ -178,6 +182,7 @@ async def run(
         active_check = check
         probe_hash = _hash_probe(check)
 
+    before = _digest_files(watch_files)
     passed = False
     had_traceback = False
     observation = ""
@@ -198,27 +203,29 @@ async def run(
             passed = False
             observation = f"exit {exit_code}{(': ' + tail) if tail else ''}"
     elif callable(active_check):
+        token = _in_probe.set(True)
         try:
             result = active_check()
             if inspect.isawaitable(result):
                 result = await result
-            if result is False:
-                passed = False
-                observation = "check returned False"
-            else:
-                passed = True
-                observation = "ok" if result in (None, True) else str(result)[:200]
-        except BaseException as exc:  # noqa: BLE001 - capture assertion/runtime check failures
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
+            if result is not None and not isinstance(result, bool):
+                raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
+            passed = result is not False
+            observation = "ok" if passed else "check returned False"
+        except Exception as exc:
             passed = False
             had_traceback = True
             tb_last = traceback.format_exception_only(type(exc), exc)[-1].strip()
             observation = tb_last[:220]
+        finally:
+            _in_probe.reset(token)
     else:
         raise TypeError("check must be a shell command string or a zero-argument callable.")
 
     digest = _digest_files(watch_files)
+    if passed and before != digest:
+        passed = False
+        observation = "Watched files changed during the check; rerun on the final revision."
     payload: dict[str, Any] = {
         "id": key,
         "passed": passed,

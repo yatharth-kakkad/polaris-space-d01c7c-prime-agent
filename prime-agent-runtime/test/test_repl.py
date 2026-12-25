@@ -1312,6 +1312,55 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
         code = "from rlm.repl import host_request\nawait host_request({'type': 'demo', 'blob': 'x' * 17_000_000})"
         self.assertEqual(one(self.repl.execute("hr-big", code), "error")["ename"], "ValueError")
 
+    def test_verification_requires_completed_checks(self):
+        def evidence(code):
+            return one(self.repl.execute("check", code), "done").get("check")
+
+        self.assertIsNone(evidence("print('pytest: 5 passed')"))
+        self.assertIsNone(evidence("if False:\n    assert False"))
+        self.assertTrue(evidence("assert 2 + 2 == 4")["passed"])
+        self.assertFalse(evidence("assert 2 + 2 == 5")["passed"])
+        self.repl.execute("setup", "from rlm import bash")
+        self.assertIsNone(evidence("await bash('echo pytest passed')"))
+        self.assertIsNone(evidence("await bash('python3 -m unittest --help')"))
+        self.assertIsNone(evidence("await bash('python -m unittest missing_test | cat')"))
+        self.assertFalse(evidence("await bash('python -m unittest missing_test')")["passed"])
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "test_ok.py"), "w", encoding="utf-8") as f:
+                f.write("import unittest\nclass Case(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2+2, 4)\n")
+            command = f'cd "{folder}" && python3 -m unittest test_ok'
+            self.assertTrue(evidence(f"await bash({command!r})")["passed"])
+        self.assertIsNone(evidence("h = bash('python -m unittest missing_test')"))
+        self.assertIsNone(evidence("await h"))  # Old command, potentially different edits.
+
+    def test_verification_does_not_certify_inference(self):
+        for call, result in [("query('review')", {"text": "tests passed"}),
+                             ("map(['review'])", {"results": [{"text": "tests passed"}]})]:
+            code = f"import rlm\nanswer = await rlm.{call}\nassert answer\nprint(answer)"
+            self.repl.send({"type": "execute", "id": "inference", "code": code})
+            request = wait_for_host_request(self.repl, [])
+            self.repl.send({"type": "host_reply", "id": request["id"],
+                            "data": {"status": "ok", "result": result}})
+            done = one(self.repl.until_done("inference"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertNotIn("check", done)
+
+    def test_await_withdraws_stall_before_cell_done(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gate = os.path.join(folder, "finish")
+            command = f'while [ ! -f "{gate}" ]; do sleep 0.02; done'
+            self.repl.send({"type": "execute", "id": "stall", "code":
+                f"from rlm import bash\nh = bash({command!r}, stall_timeout_s=0.1)\nawait h"})
+            stalled = wait_for_host_request(self.repl, [])
+            self.assertEqual(stalled["data"]["type"], "bash.stalled")
+            reply_ok(self.repl, stalled)
+            with open(gate, "w", encoding="utf-8"):
+                pass
+            events = self.repl.until_done("stall")
+            self.assertEqual([e["data"] for e in events if e["event"] == "host_request"], [
+                {"type": "bash.consumed", "pid": stalled["data"]["pid"], "command": command}
+            ])
+
     def test_bash_integration(self):
         events = self.repl.execute(
             "sh1", "from rlm import bash\nresult = await bash('echo repl-bash')\nresult.output.strip()"

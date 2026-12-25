@@ -1,0 +1,1 @@
+- Verification now waits for completed checks, stateless queries report incomplete answers, and agents can compare against a clean Git baseline without stashing your edits. Stale background warnings no longer need another turn after their result is read.

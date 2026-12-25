@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from string import Formatter
 from typing import Any
 
 __all__ = ["query", "map_queries"]
+
+# Local checks must not delegate their verdict back to a model.
+_in_probe = ContextVar("rlm_in_probe", default=False)
 
 
 def _request(
@@ -18,6 +22,8 @@ def _request(
     max_tokens: int | None,
     thinking: str | None = None,
 ) -> dict[str, Any]:
+    if _in_probe.get():
+        raise RuntimeError("Run query/map before verification; check their results locally.")
     if not isinstance(prompt, str):
         raise TypeError("prompt must be a str")
     if not prompt.strip():

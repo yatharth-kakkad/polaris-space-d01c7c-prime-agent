@@ -622,6 +622,11 @@ impl TurnRunner {
             let mut held_run_end: Option<Value> = None;
             // Whether the run's latest `turn_end` ran tools.
             let mut last_turn_ran_tools = false;
+            // Snapshot cell notices before a newer call; arrivals during it
+            // are not covered. Keep the results readable through the turn.
+            let mut pending_cells = std::collections::HashMap::new();
+            let mut superseded_cells = std::collections::BTreeSet::new();
+            let mut answered = false;
             let mut emit = |mut event: EngineEvent| -> bool {
                 // A cancelled turn stops consuming its own events, except the frames
                 // TS still broadcasts for an interrupted turn: aborted row/tool settle
@@ -680,8 +685,13 @@ impl TurnRunner {
                 // completion that cut this run) keeps the note for the work
                 // continuing in the next delivery. Clear before the frame:
                 // its roster flush must not publish the stale note.
-                if let EngineEvent::TurnEnd { tool_results, .. } = &event {
+                if let EngineEvent::TurnEnd {
+                    message,
+                    tool_results,
+                } = &event
+                {
                     last_turn_ran_tools = !tool_results.is_empty();
+                    answered = !last_turn_ran_tools && message["stopReason"] == "stop";
                 }
                 let agent_end = matches!(event, EngineEvent::AgentEnd { .. });
                 // A queued steer or interrupted bash completion cuts only
@@ -827,11 +837,28 @@ impl TurnRunner {
                         core.running_tool_calls.insert(tool_call_id.clone());
                         core.tool_use_count += 1;
                         if tool_name == "python_repl" {
-                            super::queue::mark_queued_cell_done_superseded(&mut core);
+                            let ids = super::queue::queued_successful_cells(
+                                &core,
+                                &inbox_arrivals,
+                                |_| true,
+                            );
+                            if !ids.is_empty() {
+                                pending_cells.insert(tool_call_id.clone(), ids);
+                            }
                         }
                     }
-                    EngineEvent::ToolExecutionEnd { tool_call_id, .. } => {
+                    EngineEvent::ToolExecutionEnd {
+                        tool_call_id,
+                        result,
+                        is_error,
+                    } => {
                         core.running_tool_calls.remove(tool_call_id);
+                        if let Some(ids) = pending_cells
+                            .remove(tool_call_id)
+                            .filter(|_| !*is_error && result["details"]["status"] == "ok")
+                        {
+                            superseded_cells.extend(ids);
+                        }
                     }
                     EngineEvent::CustomMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
@@ -913,6 +940,33 @@ impl TurnRunner {
                             Ok(()) => {
                                 core.turn_completed = true;
                                 core.last_turn_error = None;
+                                // A tool-boundary handoff (including end_turn) is
+                                // not a final answer. Never drain a whole class.
+                                if let Some(inbox) = inbox.as_ref().filter(|store| {
+                                    answered
+                                        && !core.turn_cancelled
+                                        && !core.abort_requested
+                                        && engine.inbox_is_live(store)
+                                }) {
+                                    let stale = super::queue::queued_successful_cells(
+                                        &core,
+                                        &inbox_arrivals,
+                                        |message| {
+                                            superseded_cells.contains(&message.id)
+                                                || message
+                                                    .meta
+                                                    .get("superseded")
+                                                    .and_then(Value::as_bool)
+                                                    == Some(true)
+                                        },
+                                    );
+                                    super::queue::withdraw_inbox_ids_locked(
+                                        &mut core,
+                                        &inbox_arrivals,
+                                        inbox,
+                                        &stale,
+                                    );
+                                }
                             }
                             Err(error) => {
                                 core.last_turn_error = Some(error.clone());

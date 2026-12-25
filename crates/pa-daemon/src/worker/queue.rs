@@ -1,8 +1,7 @@
 //! Queued input: the item model, the lanes, admission, delivery batching,
 //! and queue recovery.
 use super::inbox_router::{
-    delivered_notice_text_for_route, notice_text, notice_text_for_route, shown_items_for_route,
-    wake_delay,
+    delivered_notice_text_for_route, notice_text_for_route, shown_items_for_route, wake_delay,
 };
 use super::{
     json, oneshot, Arc, Duration, EventPump, Mutex, Result, SessionCore, Value, VecDeque,
@@ -390,18 +389,6 @@ pub(crate) fn gather_delivery_batch(
             if !is_background_wake(item, inbox) {
                 break;
             }
-        }
-    }
-    // Drop any leading queued inbox arrival row whose ONLY payload is superseded
-    // `cell-done` completions (e.g. an older auto-backgrounded cell whose completion
-    // arrived while newer `python_repl` cells ran and delivered the final answer).
-    while items.front().is_some_and(is_superseded_cell_done_only_row) {
-        let _ = items.pop_front();
-        if let Some(store) = inbox {
-            let _ = store.read(&pa_core::session_engine::inbox::InboxReadFilter {
-                class: Some(pa_types::inbox_notice::INBOX_CLASS_CELL_DONE.to_string()),
-                ..Default::default()
-            });
         }
     }
     let Some(first) = items.front() else {
@@ -984,9 +971,6 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         if bash_coverage.interrupted {
             custom_message["details"]["coversInterruptedBash"] = json!(true);
         }
-        if batch_all_superseded_cell_done(&arrivals) {
-            custom_message["details"]["supersededCellOnly"] = json!(true);
-        }
         // The replacement pattern the scheduler's queue keys use: the
         // fresh row replaces the coalesced one instead of stacking.
         core_guard
@@ -1061,7 +1045,8 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
             .retain(|item| item.queue_key.as_deref() != Some(INBOX_ARRIVAL_QUEUE_KEY));
         changed |= core_guard.steering.len() + core_guard.follow_up.len() != before;
     } else {
-        let (preview, text) = notice_text(&batch, count);
+        let (preview, text) =
+            notice_text_for_route(&batch, count, core_guard.inbox_batch_allow_inline);
         let text = inbox.with_persistence_error_clause(text);
         // The trimmed batch's wake eligibility and cell-delivery bit
         // re-render with the row (a consumed message can be the batch's
@@ -1245,11 +1230,47 @@ pub(crate) fn consume_shown_inbox_items_locked(
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
 ) {
     let shown = std::mem::take(&mut core_guard.inbox_shown_unaccepted);
-    if shown.is_empty() {
-        return;
+    withdraw_inbox_ids_locked(core_guard, arrivals, inbox, &shown);
+}
+
+/// The live arrival batch only: a recovered row without its batch and
+/// previously delivered, unread messages are not evidence of supersession.
+pub(super) fn queued_successful_cells(
+    core: &SessionCore,
+    arrivals: &pa_core::session_engine::inbox::InboxArrivals,
+    select: impl Fn(&pa_core::session_engine::inbox::InboxMessage) -> bool,
+) -> std::collections::BTreeSet<String> {
+    if core.inbox_wake_due.is_none()
+        || !core.steering.iter().chain(&core.follow_up).any(|item| {
+            item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY)
+                && item.policy == TurnPolicy::Queued
+        })
+    {
+        return std::collections::BTreeSet::new();
     }
-    inbox.remove_where(|message| shown.contains(&message.id));
-    refresh_inbox_wake_rows_locked(core_guard, arrivals, inbox);
+    arrivals
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|message| {
+            message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE
+                && message.meta.get("status").and_then(Value::as_str) == Some("ok")
+                && select(message)
+        })
+        .map(|message| message.id.clone())
+        .collect()
+}
+
+pub(super) fn withdraw_inbox_ids_locked(
+    core_guard: &mut SessionCore,
+    arrivals: &pa_core::session_engine::inbox::InboxArrivals,
+    inbox: &Arc<pa_core::session_engine::inbox::SessionInbox>,
+    ids: &std::collections::BTreeSet<String>,
+) {
+    if !ids.is_empty() {
+        inbox.remove_where(|message| ids.contains(&message.id));
+        refresh_inbox_wake_rows_locked(core_guard, arrivals, inbox);
+    }
 }
 
 /// Admit one periodic unread reminder: while the inbox stays non-empty,
@@ -1427,52 +1448,6 @@ fn batch_covers_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]
         .any(|message| message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE)
 }
 
-/// Whether an arrivals batch contains ONLY superseded `cell-done` completions.
-fn batch_all_superseded_cell_done(batch: &[pa_core::session_engine::inbox::InboxMessage]) -> bool {
-    !batch.is_empty()
-        && batch.iter().all(|message| {
-            message.class == pa_types::inbox_notice::INBOX_CLASS_CELL_DONE
-                && message.meta.get("superseded").and_then(Value::as_bool) == Some(true)
-        })
-}
-
-/// Whether a queued item is a bare `cell-done`-only inbox arrival marked superseded.
-fn is_superseded_cell_done_only_row(item: &QueuedItem) -> bool {
-    let Some(details) = item
-        .custom_message
-        .as_ref()
-        .and_then(|row| row.get("details"))
-    else {
-        return false;
-    };
-    details.get("supersededCellOnly").and_then(Value::as_bool) == Some(true)
-        && details.get("wakesCell").and_then(Value::as_bool) != Some(true)
-        && details.get("coversBashDone").and_then(Value::as_bool) != Some(true)
-        && details.get("deliversAgentMessage").and_then(Value::as_bool) != Some(true)
-}
-
-/// Mark any already-queued bare `cell-done`-only arrival row superseded when a
-/// newer `python_repl` cell starts executing, so a stale cell completion queued
-/// while the agent moved on cannot later overwrite the finished final answer.
-pub(crate) fn mark_queued_cell_done_superseded(core: &mut SessionCore) {
-    for item in core.steering.iter_mut().chain(core.follow_up.iter_mut()) {
-        let Some(details) = item
-            .custom_message
-            .as_mut()
-            .and_then(|row| row.get_mut("details"))
-            .and_then(Value::as_object_mut)
-        else {
-            continue;
-        };
-        let bare_cell_done = details.get("coversCellDone").and_then(Value::as_bool) == Some(true)
-            && details.get("wakesCell").and_then(Value::as_bool) != Some(true)
-            && details.get("coversBashDone").and_then(Value::as_bool) != Some(true)
-            && details.get("deliversAgentMessage").and_then(Value::as_bool) != Some(true);
-        if bare_cell_done {
-            details.insert("supersededCellOnly".to_string(), json!(true));
-        }
-    }
-}
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct BashCoverage {
     done: bool,
@@ -1553,34 +1528,8 @@ pub(crate) fn withdraw_bash_completion_notice(
         (None, inbox @ Some(_)) => inbox,
         (_, None) => None,
     };
-    // The direct-lane full-row withdrawal (the kill-switch lane): the
-    // front-most match across the two lanes, never the whole set.
-    let mut removed = false;
-    let mut withdraw_one = |item: &QueuedItem| {
-        if !removed && is_bash_completion_notice_for(item, notice) {
-            removed = true;
-            false
-        } else {
-            true
-        }
-    };
-    core_guard.steering.retain(&mut withdraw_one);
-    core_guard.follow_up.retain(withdraw_one);
-    // The collected job's inbox message leaves the store like a read would
-    // drain it; the reconciliation runs through the shared refresh, which
-    // trims the covered batch against the LIVE waiting set and refills a
-    // batch that arrived empty (a restored queue snapshot whose arrival row
-    // comes back without its process-local batch), so a collected notice
-    // never strands a surviving unread message's wake.
-    let mut inbox_rows_changed = false;
-    if let Some((inbox, arrivals)) = inbox {
-        if !inbox
-            .remove_where(|message| message.is_bash_completion(notice.pid, &notice.command))
-            .is_empty()
-        {
-            inbox_rows_changed = refresh_inbox_wake_rows_locked(&mut core_guard, arrivals, inbox);
-        }
-    }
+    let changed =
+        withdraw_bash_notices_locked(&mut core_guard, inbox, BashTerminal::Consumed(notice));
 
     // The idle-session progress note clears only once the lanes it
     // reported on are final (the sweep may have emptied them).
@@ -1588,7 +1537,7 @@ pub(crate) fn withdraw_bash_completion_notice(
         clear_withdrawn_progress_note(&core_guard, engine);
     }
     drop(core_guard);
-    if removed || inbox_rows_changed {
+    if changed {
         // The withdrawal refreshes the verdict so a consumed notice cannot keep
         // busy=true promising a revive the withdrawn row would replay.
         checkpoint_queue_recovery(
@@ -1641,23 +1590,72 @@ pub(crate) fn withdraw_drained_inbox_notice(
     changed
 }
 
-/// Whether one queued item is the completion notice for this pid+command
-/// (the details carry both — pids alone are reused).
-fn is_bash_completion_notice_for(
-    item: &QueuedItem,
-    notice: &crate::engine::BashConsumedNotice,
+#[derive(Clone, Copy)]
+pub(super) enum BashTerminal<'a> {
+    Completed(&'a Value),
+    Consumed(&'a crate::engine::BashConsumedNotice),
+}
+
+/// Either terminal signal retires all outstanding stall warnings for the
+/// same command. Only collection also withdraws a result, and only one.
+pub(super) fn withdraw_bash_notices_locked(
+    core: &mut SessionCore,
+    inbox: Option<(
+        &Arc<pa_core::session_engine::inbox::SessionInbox>,
+        &pa_core::session_engine::inbox::InboxArrivals,
+    )>,
+    terminal: BashTerminal<'_>,
 ) -> bool {
-    let Some(row) = item.custom_message.as_ref() else {
-        return false;
+    use pa_types::inbox_notice::{
+        inbox_class_for_custom_type, INBOX_CLASS_BASH_DONE, INBOX_CLASS_BASH_STALLED,
     };
-    if row.get("customType").and_then(Value::as_str)
-        != Some(pa_core::session_engine::messages::ASYNC_BASH_COMPLETION_CUSTOM_TYPE)
-    {
-        return false;
+
+    let (pid, command, mut take_result) = match terminal {
+        BashTerminal::Completed(details) => {
+            let (Some(pid), Some(command)) = (details["pid"].as_u64(), details["command"].as_str())
+            else {
+                return false;
+            };
+            (pid, command, false)
+        }
+        BashTerminal::Consumed(notice) => (u64::from(notice.pid), notice.command.as_str(), true),
+    };
+    let mut withdraw = |class: &str, meta: &serde_json::Map<String, Value>| {
+        meta.get("pid").and_then(Value::as_u64) == Some(pid)
+            && meta.get("command").and_then(Value::as_str) == Some(command)
+            && (class == INBOX_CLASS_BASH_STALLED
+                || (class == INBOX_CLASS_BASH_DONE && std::mem::take(&mut take_result)))
+    };
+    let mut keep = |item: &QueuedItem| {
+        if item.queue_key.as_deref() != Some(KERNEL_NOTICE_QUEUE_KEY)
+            || item.admission_id.is_some()
+            || item.agent_message.is_some()
+        {
+            return true;
+        }
+        let Some(row) = item.custom_message.as_ref() else {
+            return true;
+        };
+        let class = row["customType"]
+            .as_str()
+            .and_then(inbox_class_for_custom_type);
+        !class
+            .zip(row["details"].as_object())
+            .is_some_and(|(class, meta)| withdraw(class, meta))
+    };
+    let before = core.steering.len() + core.follow_up.len();
+    core.steering.retain(&mut keep);
+    core.follow_up.retain(keep);
+    let mut changed = core.steering.len() + core.follow_up.len() != before;
+    if let Some((inbox, arrivals)) = inbox {
+        if !inbox
+            .remove_where(|message| withdraw(&message.class, &message.meta))
+            .is_empty()
+        {
+            changed |= refresh_inbox_wake_rows_locked(core, arrivals, inbox);
+        }
     }
-    let details = row.get("details").unwrap_or(&Value::Null);
-    details.get("pid").and_then(Value::as_u64) == Some(u64::from(notice.pid))
-        && details.get("command").and_then(Value::as_str) == Some(notice.command.as_str())
+    changed
 }
 
 /// Whether one queued row is an admitted `[bash-done]` notice: completed

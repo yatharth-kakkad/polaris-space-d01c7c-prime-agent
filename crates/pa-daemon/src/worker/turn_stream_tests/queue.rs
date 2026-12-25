@@ -179,6 +179,103 @@ fn delivered_rows(events: &[Value]) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_batch() {
+    use crate::worker::inbox_queue_tests::{bash_done_notice, cell_done_notice};
+    use pa_core::session_engine::inbox::{InboxMessage, SessionInbox};
+
+    let (owner, _dir) =
+        crate::agent_engine::tests::faux_engine_with_settings(&json!({"responses": ["unused"]}), 1);
+    let inbox = Arc::new(SessionInbox::in_memory());
+    owner.set_inbox(Arc::clone(&inbox));
+    let engine = Arc::new(GateProbeEngine {
+        frames: vec![
+            EngineEvent::ToolExecutionStart {
+                tool_call_id: "new".to_string(),
+                tool_name: "python_repl".to_string(),
+                args: Value::Null,
+            },
+            EngineEvent::ToolExecutionEnd {
+                tool_call_id: "new".to_string(),
+                result: json!({"details": {"status": "ok"}}),
+                is_error: false,
+            },
+            EngineEvent::TurnEnd {
+                message: json!({"role": "assistant", "stopReason": "stop", "content": "answer"}),
+                tool_results: Vec::new(),
+            },
+            EngineEvent::Done(Ok(())),
+        ],
+        ..GateProbeEngine::default()
+    });
+    let mut runner = burst_runner(engine.clone());
+    runner.inbox_engine = Some(Arc::downgrade(&owner));
+    runner.core.lock().unwrap().busy = true;
+    let admit = {
+        let core = Arc::clone(&runner.core);
+        let arrivals = Arc::clone(&runner.inbox_arrivals);
+        let inbox = Arc::clone(&inbox);
+        move |notice| {
+            admit_inbox_notice_locked_with_route(
+                &mut core.lock().unwrap(),
+                &inbox,
+                &arrivals,
+                notice,
+                Duration::ZERO,
+                /*allow_inline*/ true,
+                Lane::Steering,
+                || false,
+                /*engine*/ None,
+            )
+            .unwrap();
+        }
+    };
+    inbox
+        .try_push(cell_done_notice("previous-batch"), 1)
+        .unwrap();
+    admit(cell_done_notice("old"));
+    let mut failed = cell_done_notice("failed");
+    failed.meta.insert("status".to_string(), json!("error"));
+    admit(failed);
+    admit(bash_done_notice(123, "unread"));
+    *engine.on_turn_done_hook.lock().unwrap() = Some(Arc::new(move || {
+        let mut superseded = cell_done_notice("superseded");
+        superseded
+            .meta
+            .insert("superseded".to_string(), json!(true));
+        admit(superseded);
+        admit(cell_done_notice("late"));
+    }));
+    runner
+        .run_turn(
+            engine,
+            Lane::Steering,
+            vec![queued_prompt("work", TurnPolicy::Queued)],
+        )
+        .await;
+    let waiting = inbox.waiting_messages();
+    assert_eq!(
+        waiting
+            .iter()
+            .filter_map(InboxMessage::key)
+            .collect::<Vec<_>>(),
+        ["previous-batch", "failed", "unread", "late"]
+    );
+    assert_eq!(
+        runner.inbox_arrivals.lock().unwrap().as_slice(),
+        &waiting[1..]
+    );
+    let core = runner.core.lock().unwrap();
+    let row = core
+        .steering
+        .front()
+        .unwrap()
+        .custom_message
+        .as_ref()
+        .unwrap();
+    assert_eq!(row["details"]["count"], 3);
+}
+
+#[tokio::test]
 async fn steering_mode_all_batches_the_queued_prefix_into_one_turn() {
     let engine: Arc<dyn SessionEngine> = Arc::new(
         ScriptedEngine::from_value(&json!({ "responses": ["batched reply"] })).unwrap_or_default(),

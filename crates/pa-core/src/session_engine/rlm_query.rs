@@ -117,8 +117,6 @@ fn resolve_catalog_model(model: &Model, agent_dir: Option<&Path>) -> Option<pa_t
 ///   `Medium` -> `High`) so Tier 1 stateless calls never inherit `max` reasoning burn.
 fn choose_query_thinking(
     model: &Model,
-    _session_thinking: ThinkingLevel,
-    _mode: QueryThinkingMode,
     override_level: Option<ThinkingLevel>,
     catalog_model: Option<&pa_types::ai::Model>,
 ) -> ThinkingLevel {
@@ -170,9 +168,83 @@ fn effective_max_tokens(
     chosen.clamp(16, model_cap)
 }
 
-/// Parse a JSON response for schema-typed `rlm.query`/`rlm.map` calls.
-/// Strips optional Markdown code fences first; if stray prose still wraps a
-/// single JSON object/array, extracts the outermost balanced `{...}`/`[...]`.
+/// A JSON value whose object keys are unique at every depth.
+struct StrictJson(Value);
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Value;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> std::result::Result<Value, E> {
+                Ok(Value::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<Value, E> {
+                Ok(Value::from(value))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Value, E> {
+                Ok(Value::from(value))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> std::result::Result<Value, E> {
+                serde_json::Number::from_f64(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("invalid JSON number"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Value, E> {
+                Ok(Value::String(value.to_string()))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Value, E> {
+                Ok(Value::String(value))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(StrictJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Value, A::Error> {
+                let mut values = serde_json::Map::new();
+                while let Some((key, StrictJson(value))) = map.next_entry::<String, StrictJson>()? {
+                    if values.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON object key"));
+                    }
+                }
+                Ok(Value::Object(values))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor).map(Self)
+    }
+}
+
+/// Parse one complete JSON response, optionally enclosed in a Markdown fence.
 fn parse_typed_json(text: &str) -> std::result::Result<Value, serde_json::Error> {
     let raw = text.trim();
     let fenced = raw
@@ -180,21 +252,7 @@ fn parse_typed_json(text: &str) -> std::result::Result<Value, serde_json::Error>
         .or_else(|| raw.strip_prefix("```"))
         .and_then(|body| body.strip_suffix("```"))
         .map_or(raw, str::trim);
-    match serde_json::from_str::<Value>(fenced) {
-        Ok(value) => Ok(value),
-        Err(primary_err) => {
-            for (open, close) in [('{', '}'), ('[', ']')] {
-                if let (Some(start), Some(end)) = (fenced.find(open), fenced.rfind(close)) {
-                    if start < end {
-                        if let Ok(value) = serde_json::from_str::<Value>(&fenced[start..=end]) {
-                            return Ok(value);
-                        }
-                    }
-                }
-            }
-            Err(primary_err)
-        }
-    }
+    serde_json::from_str::<StrictJson>(fenced).map(|StrictJson(value)| value)
 }
 
 /// Shared by the two host handlers, which are installed before the agent exists.
@@ -363,13 +421,7 @@ impl RlmQueryContext {
         let cache_key = (model.provider.clone(), model.id.clone(), mode);
         let reasoning = if let Some(explicit) = explicit_thinking {
             let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
-            choose_query_thinking(
-                model,
-                session_thinking,
-                mode,
-                Some(explicit),
-                catalog_model.as_ref(),
-            )
+            choose_query_thinking(model, Some(explicit), catalog_model.as_ref())
         } else {
             let cached = thinking_cache
                 .lock()
@@ -380,13 +432,7 @@ impl RlmQueryContext {
                 level
             } else {
                 let catalog_model = resolve_catalog_model(model, self.agent_dir.as_deref());
-                let chosen = choose_query_thinking(
-                    model,
-                    session_thinking,
-                    mode,
-                    None,
-                    catalog_model.as_ref(),
-                );
+                let chosen = choose_query_thinking(model, None, catalog_model.as_ref());
                 thinking_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -410,6 +456,7 @@ impl RlmQueryContext {
         };
         let mut tried_session_thinking_fallback = false;
         let mut transient_attempts = 0usize;
+        let mut usage = Usage::default();
         let reply = loop {
             let stream_res =
                 (self.stream_fn)(model.clone(), context.clone(), options.clone()).await;
@@ -426,6 +473,25 @@ impl RlmQueryContext {
                 }
                 Err(err) => Err(err),
             };
+            // A failed attempt can still carry billed usage. Record it before
+            // retrying, and retain it if a later attempt cannot start.
+            if let Ok(msg) = &msg_res {
+                let Some(attempt_usage): Option<Usage> = json_round_trip(&msg.usage) else {
+                    break Err(anyhow::anyhow!("invalid rlm.query provider usage"));
+                };
+                add_assistant_usage(&mut usage, &attempt_usage);
+                if let Some(row) =
+                    ModelUsage::new("rlm_query", &model.provider, &model.id, attempt_usage)
+                {
+                    let store = Arc::clone(&self.usage_store);
+                    let session_id = self.session_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = store.append_model_usage(session_id, row).await {
+                            tracing::warn!(%error, "failed to record rlm.query usage");
+                        }
+                    });
+                }
+            }
             match msg_res {
                 Ok(msg)
                     if msg.stop_reason == StopReason::Error
@@ -469,9 +535,7 @@ impl RlmQueryContext {
                     transient_attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
-                Ok(msg) => {
-                    break msg;
-                }
+                Ok(msg) => break Ok(msg),
                 Err(err)
                     if !tried_session_thinking_fallback
                         && is_thinking_rejection_error(&err.to_string()) =>
@@ -504,19 +568,9 @@ impl RlmQueryContext {
                     transient_attempts += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 }
-                Err(err) => return Err(err),
+                Err(err) => break Err(err),
             }
         };
-        let usage = json_round_trip(&reply.usage).context("invalid rlm.query provider usage")?;
-        if let Some(row) = ModelUsage::new("rlm_query", &model.provider, &model.id, usage) {
-            let store = Arc::clone(&self.usage_store);
-            let session_id = self.session_id.clone();
-            tokio::spawn(async move {
-                if let Err(error) = store.append_model_usage(session_id, row).await {
-                    tracing::warn!(%error, "failed to record rlm.query usage");
-                }
-            });
-        }
         Ok(Completion {
             reply,
             schema: query.schema,
@@ -527,7 +581,7 @@ impl RlmQueryContext {
 
 /// Account for the call even if the provider's answer fails validation.
 struct Completion {
-    reply: AssistantMessage,
+    reply: Result<AssistantMessage>,
     schema: Option<Value>,
     usage: Usage,
 }
@@ -542,21 +596,24 @@ fn usage_json(usage: &Usage) -> Value {
 
 impl Completion {
     fn answer(self, model: &str) -> Result<Value> {
-        match self.reply.stop_reason {
-            StopReason::Stop | StopReason::Length => {}
+        let reply = self.reply?;
+        match reply.stop_reason {
+            StopReason::Stop => {}
+            StopReason::Length => anyhow::bail!(
+                "rlm.query response was incomplete (length stop); consider increasing max_tokens or lowering thinking"
+            ),
             StopReason::Error => anyhow::bail!(
                 "rlm.query: {}",
-                self.reply
+                reply
                     .error_message
                     .as_deref()
                     .unwrap_or("provider error")
             ),
             StopReason::ToolUse | StopReason::Aborted => {
-                anyhow::bail!("rlm.query stopped with reason {:?}", self.reply.stop_reason)
+                anyhow::bail!("rlm.query stopped with reason {:?}", reply.stop_reason)
             }
         }
-        let text: String = self
-            .reply
+        let text: String = reply
             .content
             .into_iter()
             .filter_map(|block| match block {
@@ -564,6 +621,7 @@ impl Completion {
                 AssistantContent::Thinking(_) | AssistantContent::ToolCall(_) => None,
             })
             .collect();
+        ensure!(!text.trim().is_empty(), "rlm.query returned no text");
         let value = if let Some(schema) = self.schema {
             let value: Value = parse_typed_json(&text)
                 .map_err(|error| anyhow::anyhow!("rlm.query returned invalid JSON: {error}"))?;
@@ -672,7 +730,9 @@ mod tests {
     use crate::session::billed_row::BilledRowSink;
     use crate::session_engine::usage_store::UsageStoreFuture;
     use pa_agent::agent::{AgentInitialState, AgentOptions};
-    use pa_agent::scripted::{text_turn_steps, ScriptStep, ScriptedProvider, ScriptedTurn};
+    use pa_agent::scripted::{
+        stream_failure_steps, text_turn_steps, ScriptStep, ScriptedProvider, ScriptedTurn,
+    };
     use pa_agent::stream::AssistantMessageEvent;
     use pa_agent::types::AgentMessage;
     use tokio::sync::{mpsc, Notify};
@@ -749,16 +809,36 @@ mod tests {
     }
 
     fn priced_turn(text: &str, input: u64) -> ScriptedTurn {
+        priced_turn_with_reason(text, input, StopReason::Stop)
+    }
+
+    fn priced_turn_with_reason(text: &str, input: u64, stop_reason: StopReason) -> ScriptedTurn {
         let mut steps = text_turn_steps(&model(), text);
         let Some(ScriptStep::Event(event)) = steps.last_mut() else {
             panic!("missing terminal event")
         };
-        let AssistantMessageEvent::Done { message, .. } = event.as_mut() else {
+        let AssistantMessageEvent::Done { reason, message } = event.as_mut() else {
             panic!("expected completion")
         };
+        *reason = stop_reason;
+        message.stop_reason = stop_reason;
         message.usage.input = input;
         message.usage.output = 1;
         message.usage.cost.total = 0.25;
+        ScriptedTurn::Events(steps)
+    }
+
+    fn retryable_priced_failure_turn(input: u64) -> ScriptedTurn {
+        let mut steps = stream_failure_steps(&model(), "partial", "upstream 503");
+        let Some(ScriptStep::Event(event)) = steps.last_mut() else {
+            panic!("missing terminal event")
+        };
+        let AssistantMessageEvent::Error { error, .. } = event.as_mut() else {
+            panic!("expected provider error")
+        };
+        error.usage.input = input;
+        error.usage.output = 1;
+        error.usage.cost.total = 0.25;
         ScriptedTurn::Events(steps)
     }
 
@@ -900,6 +980,107 @@ mod tests {
         assert_eq!(provider.calls().len(), 2);
     }
 
+    #[test]
+    fn typed_json_requires_one_unambiguous_document() {
+        assert_eq!(
+            parse_typed_json(r#"[null,true,-2,1.5,"x",{"a":[]}]"#).unwrap(),
+            json!([null, true, -2, 1.5, "x", {"a": []}])
+        );
+        for invalid in [
+            r#"{"outer":[1,2]"#,
+            r#"Result: {"ok":true}"#,
+            r#"{"outer":[{"x":1,"\u0078":2}]}"#,
+            r#"{"a":1}{"a":2}"#,
+        ] {
+            assert!(parse_typed_json(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn map_rejects_unusable_responses_and_keeps_their_charges() {
+        let provider = Arc::new(ScriptedProvider::new(model()));
+        provider.push_turn(priced_turn("  ", 2));
+        provider.push_turn(priced_turn_with_reason(r#"{"n":1}"#, 3, StopReason::Length));
+        provider.push_turn(priced_turn(r#"{"outer":[1,2]"#, 4));
+        provider.push_turn(priced_turn("plain answer", 5));
+        let mut session = Session::new(provider.stream_fn());
+        let result = session
+            .request(
+                "rlm.map",
+                json!({
+                    "requests":[
+                        {"prompt":"Empty"},
+                        {"prompt":"Truncated", "schema":{"n":"integer"}},
+                        {"prompt":"Malformed", "schema":{}},
+                        {"prompt":"Plain"}
+                    ],
+                    "maxConcurrency":1
+                }),
+            )
+            .await
+            .unwrap();
+        for (index, expected) in [(0, "no text"), (1, "incomplete"), (2, "invalid JSON")] {
+            assert_eq!(result["results"][index]["ok"], false);
+            assert!(result["results"][index]["error"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+        }
+        assert_eq!(result["results"][3]["text"], "plain answer");
+        assert_eq!(
+            result["totalUsage"],
+            json!({"input":14,"output":4,"costUsd":1.0})
+        );
+        let mut billed_inputs = Vec::new();
+        for _ in 0..4 {
+            billed_inputs.push(session.bills.recv().await.unwrap().1.usage.input);
+        }
+        billed_inputs.sort_unstable();
+        assert_eq!(billed_inputs, [2, 3, 4, 5]);
+        assert_eq!(provider.calls().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn map_retains_charged_attempts_even_if_a_retry_cannot_start() {
+        let provider = Arc::new(ScriptedProvider::new(model()));
+        provider.push_turn(retryable_priced_failure_turn(2));
+        provider.push_turn(priced_turn("recovered", 3));
+        provider.push_turn(retryable_priced_failure_turn(4));
+        provider.push_fail_start_turn("request refused");
+        provider.push_turn(priced_turn("last", 5));
+        let mut session = Session::new(provider.stream_fn());
+        let result = session
+            .request(
+                "rlm.map",
+                json!({
+                    "requests":[{"prompt":"Recover"}, {"prompt":"Fail"}, {"prompt":"Last"}],
+                    "maxConcurrency":1
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result["results"][0],
+            json!({"text":"recovered", "value":null, "model":"m", "usage":{"input":5,"output":2,"costUsd":0.5}})
+        );
+        assert_eq!(
+            result["results"][1],
+            json!({"ok":false, "error":"request refused"})
+        );
+        assert_eq!(result["results"][2]["text"], "last");
+        assert_eq!(
+            result["totalUsage"],
+            json!({"input":14,"output":4,"costUsd":1.0})
+        );
+        let mut billed_inputs = Vec::new();
+        for _ in 0..4 {
+            billed_inputs.push(session.bills.recv().await.unwrap().1.usage.input);
+        }
+        billed_inputs.sort_unstable();
+        assert_eq!(billed_inputs, [2, 3, 4, 5]);
+        assert_eq!(provider.calls().len(), 5);
+    }
+
     #[tokio::test]
     async fn map_keeps_failed_slots_and_their_cost_unless_fail_fast() {
         let provider = Arc::new(ScriptedProvider::new(model()));
@@ -924,10 +1105,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reasoning_model_sets_low_thinking_and_retries_transient_connection_errors() {
+    async fn reasoning_defaults_fallback_and_caller_overrides_are_preserved() {
         // Catalog model whose thinkingLevelMap disallows `off` and `low`, supporting only
-        // `medium`/`high` (e.g. gpt-5.4-pro): both Batch and Single default to `Medium`
-        // (lightest supported) while honoring an explicit `thinking="high"` override.
+        // `medium`/`high`: the default is the lightest supported level.
         let pro_catalog: pa_types::ai::Model = serde_json::from_value(json!({
             "id": "any-thinking-only-pro",
             "name": "Pro",
@@ -946,36 +1126,14 @@ mod tests {
         pro_model.reasoning = true;
         pro_model.max_tokens = 32_768;
         assert_eq!(
-            choose_query_thinking(
-                &pro_model,
-                ThinkingLevel::High,
-                QueryThinkingMode::Batch,
-                None,
-                Some(&pro_catalog),
-            ),
+            choose_query_thinking(&pro_model, None, Some(&pro_catalog)),
             ThinkingLevel::Medium
         );
         assert_eq!(
-            choose_query_thinking(
-                &pro_model,
-                ThinkingLevel::High,
-                QueryThinkingMode::Single,
-                None,
-                Some(&pro_catalog),
-            ),
-            ThinkingLevel::Medium
-        );
-        assert_eq!(
-            choose_query_thinking(
-                &pro_model,
-                ThinkingLevel::High,
-                QueryThinkingMode::Single,
-                Some(ThinkingLevel::High),
-                Some(&pro_catalog),
-            ),
+            choose_query_thinking(&pro_model, Some(ThinkingLevel::High), Some(&pro_catalog),),
             ThinkingLevel::High
         );
-        // Reasoning model that DOES allow `off` stays fast at `Off` for both Batch and Single.
+        // A model that allows `off` stays at `Off`.
         let flex_catalog: pa_types::ai::Model = serde_json::from_value(json!({
             "id": "any-flex-reasoning",
             "name": "Flex",
@@ -991,26 +1149,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            choose_query_thinking(
-                &pro_model,
-                ThinkingLevel::High,
-                QueryThinkingMode::Batch,
-                None,
-                Some(&flex_catalog),
-            ),
+            choose_query_thinking(&pro_model, None, Some(&flex_catalog)),
             ThinkingLevel::Off
         );
-        assert_eq!(
-            choose_query_thinking(
-                &pro_model,
-                ThinkingLevel::High,
-                QueryThinkingMode::Single,
-                None,
-                Some(&flex_catalog),
-            ),
-            ThinkingLevel::Off
-        );
-        // Tight default max_tokens caps prevent 16k reasoning blowups on Tier 1 queries/maps.
+        // These are request defaults; provider adapters may add a thinking budget.
         assert_eq!(
             effective_max_tokens(
                 &pro_model,
@@ -1038,19 +1180,12 @@ mod tests {
             ),
             1_024
         );
-        // Strict schema parser tolerates brief prose around a valid JSON payload,
-        // while pure prose still fails cleanly.
-        assert_eq!(
-            parse_typed_json("Result:\n{\"ok\": true}\n").unwrap(),
-            json!({"ok": true})
-        );
-        assert!(parse_typed_json("pure prose with no json").is_err());
-
         // Unlisted thinking-only model on Batch (`rlm.map`): starts at Off, provider returns 400
         // rejecting thinking='none', automatically falls back to session's live thinking level
-        // with 16k headroom, and also retries transient 529 overloaded errors.
+        // and also retries transient 529 overloaded errors.
         let provider = Arc::new(ScriptedProvider::new(pro_model.clone()));
         provider.push_turn(priced_turn("OK", 4));
+        provider.push_turn(priced_turn("override", 5));
         let inner_stream = provider.stream_fn();
         let seen_reasoning = Arc::new(std::sync::Mutex::new(Vec::<ThinkingLevel>::new()));
         let seen_max_tokens = Arc::new(std::sync::Mutex::new(Vec::<Option<u64>>::new()));
@@ -1081,14 +1216,27 @@ mod tests {
             .await
             .expect("400 thinking fallback + 529 transient retry should succeed");
         assert_eq!(out["results"][0]["text"], "OK");
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let overridden = session
+            .request(
+                "rlm.query",
+                json!({"prompt":"Override", "thinking":"low", "maxTokens":500}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overridden["text"], "override");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
         assert_eq!(
             *seen_reasoning.lock().unwrap(),
-            vec![ThinkingLevel::Off, ThinkingLevel::High, ThinkingLevel::High]
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::High,
+                ThinkingLevel::High,
+                ThinkingLevel::Low
+            ]
         );
         assert_eq!(
             *seen_max_tokens.lock().unwrap(),
-            vec![Some(1_024), Some(2_048), Some(2_048)]
+            vec![Some(1_024), Some(2_048), Some(2_048), Some(500)]
         );
     }
 }

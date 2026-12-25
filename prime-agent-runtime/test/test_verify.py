@@ -91,6 +91,30 @@ class VerifyApiUnitTest(unittest.TestCase):
             ["verify_declare", "verify_record", "verify_get", "verify_invalidate", "verify_record"],
         )
 
+    def test_callable_requires_local_evidence_on_unchanged_inputs(self) -> None:
+        async def exercise(watched):
+            host = AsyncMock(return_value={"value": True})
+
+            def changing_check():
+                watched.write_text("changed", encoding="utf-8")
+                return True
+
+            with patch.object(rlm, "host_request", host):
+                for name, check in [
+                    ("prose", lambda: "passed"),
+                    ("slots", lambda: [{"ok": False}]),
+                    ("model", lambda: rlm.query("Is it correct?", schema={"type": "boolean"})),
+                    ("drift", changing_check),
+                ]:
+                    await rlm.verify.expect(name, name, watch=[str(watched)], check=check)
+                    await rlm.verify.run(name)
+                    self.assertFalse(host.await_args.args[1]["passed"], name)
+                self.assertNotIn("rlm.query", [c.args[0] for c in host.await_args_list])
+                self.assertTrue(await rlm.query("outside", schema={"type": "boolean"}))
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(exercise(Path(directory) / "watched"))
+
     def test_shell_probe_wraps_with_pipefail_and_captures_nonzero_exit(self) -> None:
         recorded: list[dict] = []
 

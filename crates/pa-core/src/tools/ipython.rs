@@ -87,6 +87,8 @@ pub struct ExecuteResult {
     /// the host marked the execution, and this result terminates the tool
     /// batch (the "turn ended" note on the tool-result text).
     pub ended_turn: bool,
+    /// Optional completed-check evidence from the kernel, not inferred from stdout.
+    pub check: Option<serde_json::Value>,
 }
 
 /// The wire form of one sent agent message (TS `KernelSentAgentMessage`):
@@ -628,6 +630,9 @@ pub async fn execute_ipython(
         details["backgroundOutput"] = json!(background);
     }
     settled_cell_details(&mut details, &r);
+    if let Some(check) = &r.check {
+        details["check"] = check.clone();
+    }
 
     // The flagged cell ends the turn: the batch rule terminates the run's
     // turn once every call in the message has executed.

@@ -183,8 +183,8 @@ unsnapshotted state may be lost."
 
 /// `ExecuteResult` plus the raw fields of the request's `done` event (state ops).
 pub(crate) struct InternalExecuteResult {
-    result: ExecuteResult,
-    done_fields: Option<Value>,
+    pub(crate) result: ExecuteResult,
+    pub(crate) done_fields: Option<Value>,
 }
 
 impl InternalExecuteResult {
@@ -977,6 +977,19 @@ impl ReplKernelManager {
         opts: ExecuteOptions,
         execution_timeout_ms: Option<u64>,
     ) -> anyhow::Result<ExecuteResult> {
+        Ok(self
+            .execute_with_fields(code, opts, execution_timeout_ms)
+            .await?
+            .result)
+    }
+
+    /// Retain the kernel's terminal receipt for the session tool, never for a detached snapshot.
+    pub(crate) async fn execute_with_fields(
+        &self,
+        code: &str,
+        opts: ExecuteOptions,
+        execution_timeout_ms: Option<u64>,
+    ) -> anyhow::Result<InternalExecuteResult> {
         self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
         let result = self
             .enqueue_execute(code, opts, execution_timeout_ms)
@@ -988,7 +1001,7 @@ impl ReplKernelManager {
         if result.result.status == ExecuteStatus::Ok && result.result.detached.is_none() {
             self.schedule_snapshot();
         }
-        Ok(result.result)
+        Ok(result)
     }
 
     /// Queue and run a cell, serializing against all other executions.

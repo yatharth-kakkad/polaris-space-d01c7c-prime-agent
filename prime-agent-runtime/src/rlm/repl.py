@@ -14,6 +14,7 @@ import codecs
 import contextvars
 import ctypes
 import functools
+import hashlib
 import inspect
 import io
 import json
@@ -21,6 +22,7 @@ import linecache
 import os
 import pickle
 import platform
+import re
 import select
 import shutil
 import signal
@@ -83,6 +85,16 @@ _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
 
 
+# Deliberately recognize only direct test runners. A pipeline's exit status
+# can belong to a formatter rather than the test, so don't infer a pass there.
+_TEST_COMMAND = re.compile(
+    r"(?:cd\s+[^;&|\n]+?\s*&&\s*)?(?:uv run )?"
+    r"(?:pytest|python(?:3(?:\.\d+)?)? -m (?:pytest|unittest)|cargo test|go test|"
+    r"npm test|pnpm test|make test|ctest|lake build|lean)(?:\s+[^;&|`$\n]*)?"
+)
+_DRY_RUN = re.compile(r"(?:^|\s)(?:--(?:no-run|collect-only|dry-run|help|list|version)|-h)(?:\s|$)")
+
+
 class _CellExecution:
     def __init__(self, *, capture_output: bool = True) -> None:
         self.finished = asyncio.Event()
@@ -95,6 +107,26 @@ class _CellExecution:
         self.stderr_chunks: list[str] = []
         self.stderr_buffered = 0
         self.stderr_chars = 0
+        self.checks: dict[str, tuple[str, int | None]] = {}
+        self.assertion: str | None = None
+        self.used_inference = False
+
+    def check_result(self, status: str) -> dict[str, Any] | None:
+        # Only commands started AND awaited in this cell qualify. Never credit a
+        # later cell for reading an old handle, even if it now reports success.
+        if self.checks:
+            if any(code is None for _, code in self.checks.values()):
+                return None
+            probe = "\n".join(cmd for cmd, _ in self.checks.values())
+            passed = all(code == 0 for _, code in self.checks.values())
+        elif self.assertion and not self.used_inference:
+            probe, passed = self.assertion, True
+        else:
+            return None
+        return {
+            "passed": passed and status == "ok",
+            "probe": hashlib.sha256(probe.encode("utf-8", "surrogatepass")).hexdigest(),
+        }
 
     def record_output(self, stream: str, text: str) -> None:
         if not self._capture_output or not text:
@@ -282,6 +314,20 @@ def is_active() -> bool:
     return _protocol_fd >= 0
 
 
+def record_check(activity_id: str, command: str, exit_code: int | None) -> None:
+    """Attach a launched or awaited test to the owning cell only."""
+    cell = _current_cell_execution.get()
+    if cell is None or cell.finished.is_set():
+        return
+    if exit_code is not None:
+        if activity_id in cell.checks:
+            cell.checks[activity_id] = (cell.checks[activity_id][0], exit_code)
+        return
+    command = command.strip()
+    if _TEST_COMMAND.fullmatch(command) and not _DRY_RUN.search(command):
+        cell.checks[activity_id] = (command, None)
+
+
 def current_cell_id() -> str | None:
     """The id of the cell whose code (or a task it started) is running here."""
     return _current_cell.get()
@@ -375,6 +421,8 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     if _host_closed:
         raise RuntimeError("host connection closed; host_request cannot be answered")
     _check_payload("host_request", data)
+    if data.get("type") in ("rlm.query", "rlm.map") and (cell := _current_cell_execution.get()):
+        cell.used_inference = True
     rid = uuid.uuid4().hex
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
@@ -873,6 +921,11 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     """Compile a cell; a trailing expression compiles separately in eval mode."""
     _record_cell_source(code=code, filename=filename)
     tree = ast.parse(code, filename)
+    if __debug__ and (cell := _current_cell_execution.get()) and "assert" in code:
+        # Top-level assertions must execute for the cell to return successfully.
+        checks = [ast.dump(stmt.test) for stmt in tree.body if isinstance(stmt, ast.Assert)]
+        if checks:
+            cell.assertion = "\n".join(checks)
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         trailing = ast.Expression(tree.body.pop().value)
@@ -1010,7 +1063,10 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             file_guard.flush_activity()
         except Exception:
             pass
-        _send({"event": "done", "id": cell_id, "status": status})
+        done = {"event": "done", "id": cell_id, "status": status}
+        if check := execution.check_result(status):
+            done["check"] = check
+        _send(done)
     finally:
         if suppress_token is not None:
             file_guard.exit_suppress(suppress_token)

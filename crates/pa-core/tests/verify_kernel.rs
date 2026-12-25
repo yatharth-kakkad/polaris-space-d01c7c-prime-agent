@@ -297,6 +297,10 @@ print("VERIFY_KERNEL_E2E_OK")
             "edit",
             "p.write_text('VALUE = 6')\nfile_guard.flush_activity()",
         ),
+        // Neither a success-looking string nor a check preceding another edit
+        // provides a receipt for the final file.
+        ("prose", "print('pytest: 12 passed')"),
+        ("race", "assert p.read_text() == 'VALUE = 6'\np.write_text('VALUE = 7')\nfile_guard.flush_activity()"),
     ];
     for (id, code) in cells {
         provider.push_tool_call_turn(None, vec![(id, "python_repl", json!({ "code": code }))]);
@@ -328,7 +332,7 @@ print("VERIFY_KERNEL_E2E_OK")
             json!({ "code": "assert p.read_text() == 'VALUE = 5'" }),
         )],
     );
-    provider.push_text_turn("The value is 6, not 5.");
+    provider.push_text_turn("The value is 7, not 5.");
     engine
         .prompt("why does this check fail?", PromptOptions::default())
         .await

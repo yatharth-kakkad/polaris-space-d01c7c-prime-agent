@@ -91,6 +91,68 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(set((self.source / ".git/objects").rglob("*")), objects)
         self.assertFalse(self.pid_dir.exists())
 
+    @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
+    def test_head_baseline_and_candidate_are_isolated_and_cleaned_on_error(self) -> None:
+        (self.source / ".gitignore").write_text("ignored/\n")
+        (self.source / "value").write_text("head\n")
+        (self.source / "deleted").write_text("at head\n")
+        self.init_repo()
+        (self.source / "value").write_text("staged\n")
+        (self.source / "staged").write_text("new staged\n")
+        self.git("add", "value", "staged")
+        (self.source / "value").write_text("candidate\n")
+        (self.source / "deleted").unlink()
+        (self.source / "local").write_text("untracked\n")
+        (self.source / "ignored").mkdir()
+        (self.source / "ignored/cache").write_text("keep\n")
+        self.put_artifacts(self.source)
+        before_status = self.git("status", "--porcelain=v1", "--untracked-files=all")
+        before_index = self.git("diff", "--cached", "--binary")
+        before_worktrees = self.git("worktree", "list", "--porcelain")
+        module = sys.modules["rlm.sandbox"]
+
+        with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+            with patch.object(module, "_untracked", wraps=module._untracked) as untracked, \
+                 patch.object(module, "_git_delta", wraps=module._git_delta) as delta:
+                with sandbox.create(self.source, include_local_changes=False) as head:
+                    self.assertEqual((untracked.call_count, delta.call_count), (0, 0))
+                    with sandbox.create(self.source) as candidate:
+                        self.assertEqual((untracked.call_count, delta.call_count), (1, 1))
+                        baseline, modified = Path(head.sandbox_dir), Path(candidate.sandbox_dir)
+                        self.assertEqual(self.git("status", "--porcelain", cwd=baseline), "")
+                        self.assertEqual((baseline / "value").read_text(), "head\n")
+                        self.assertEqual((modified / "value").read_text(), "candidate\n")
+                        self.assertTrue((baseline / "deleted").exists())
+                        self.assertFalse((modified / "deleted").exists())
+                        for name in ("staged", "local", "ignored", "node_modules", "oversize"):
+                            self.assertFalse((baseline / name).exists(), name)
+                        self.assertEqual((modified / "local").read_text(), "untracked\n")
+                        self.assertEqual(head.diff()["changed_files"], [])
+                        self.assertEqual(candidate.diff()["changed_files"], [])
+                        outputs = []
+                        for sb in (head, candidate):
+                            result = asyncio.run(sb.run_check("cat value; echo check > check-output"))
+                            self.assertTrue(result["passed"])
+                            outputs.append(result["output_tail"])
+                        self.assertEqual(outputs, ["head", "candidate"])
+                        raise RuntimeError("simulated failure")
+
+        self.assertEqual(self.git("status", "--porcelain=v1", "--untracked-files=all"), before_status)
+        self.assertEqual(self.git("diff", "--cached", "--binary"), before_index)
+        self.assertEqual(self.git("worktree", "list", "--porcelain"), before_worktrees)
+        self.assertEqual((self.source / "value").read_text(), "candidate\n")
+        self.assertEqual((self.source / "local").read_text(), "untracked\n")
+        self.assertEqual((self.source / "ignored/cache").read_text(), "keep\n")
+        self.assertEqual((self.source / "node_modules/artifact").read_bytes(), b"ignored")
+        self.assertFalse((self.source / "check-output").exists())
+        self.assertFalse(self.pid_dir.exists())
+
+    def test_head_baseline_requires_a_git_repository(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Git repository"):
+            sandbox.create(self.source, include_local_changes=False)
+        self.assertEqual(sandbox.list(), [])
+        self.assertFalse(self.pid_dir.exists())
+
     def test_non_git_fallback_has_exact_baseline_and_preflights_all_writes(self) -> None:
         nested = self.source / "nested"
         nested.mkdir()
@@ -185,6 +247,24 @@ class SandboxTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "symlink"):
                 asyncio.run(sb.run_check("touch escaped"))
         self.assertFalse((self.source / "escaped").exists())
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "requires Git worktrees and symlinks")
+    def test_cleanup_unlinks_a_replaced_workspace_without_touching_source(self) -> None:
+        (self.source / "value").write_text("user data\n")
+        self.init_repo()
+        linked = self.root / "user-worktree"
+        self.git("worktree", "add", "--quiet", "--detach", str(linked), "HEAD")
+        before = self.git("worktree", "list", "--porcelain")
+        with sandbox.create(linked, include_local_changes=False) as sb:
+            work = Path(sb.sandbox_dir)
+            work.rename(work.with_name("moved"))
+            work.symlink_to(linked, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                asyncio.run(sb.run_check("touch escaped"))
+        self.assertEqual((linked / "value").read_text(), "user data\n")
+        self.assertFalse((linked / "escaped").exists())
+        self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
+        self.assertFalse(self.pid_dir.exists())
 
     @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
     def test_normal_exit_and_orphan_sweep_release_git_metadata(self) -> None:

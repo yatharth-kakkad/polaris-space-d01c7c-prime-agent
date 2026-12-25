@@ -566,7 +566,7 @@ impl KernelExecutor for KernelManagerExecutor {
         let on_background_cell = self.on_background_cell.clone();
         Box::pin(async move {
             let result = manager
-                .execute(
+                .execute_with_fields(
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
@@ -578,9 +578,16 @@ impl KernelExecutor for KernelManagerExecutor {
                         on_background_cell,
                         ..Default::default()
                     },
+                    /*execution_timeout_ms*/ None,
                 )
                 .await?;
-            Ok(convert_execute_result(result))
+            let mut cell = convert_execute_result(result.result);
+            if cell.detached.is_none() {
+                cell.check = result
+                    .done_fields
+                    .and_then(|mut fields| fields.get_mut("check").map(serde_json::Value::take));
+            }
+            Ok(cell)
         })
     }
 }
@@ -649,6 +656,7 @@ pub(crate) fn convert_execute_result(
         inbox_messages: result.inbox_messages.unwrap_or_default(),
         detached: result.detached,
         ended_turn: result.ended_turn,
+        check: None,
     }
 }
 

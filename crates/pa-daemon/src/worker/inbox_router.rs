@@ -96,6 +96,7 @@ pub(crate) fn notice_text_for_route(
 }
 
 /// Convenience wrapper with `allow_inline = true`.
+#[cfg(test)]
 pub(crate) fn notice_text(batch: &[InboxMessage], total_waiting: usize) -> (String, String) {
     notice_text_for_route(batch, total_waiting, true)
 }

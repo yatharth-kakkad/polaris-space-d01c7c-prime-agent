@@ -146,84 +146,6 @@ fn looks_mocked(code: &str) -> bool {
     patterns.iter().any(|p| code.contains(p))
 }
 
-/// True when a REPL cell only calls stateless LLM helpers (`rlm.query` / `rlm.map`)
-/// without executing any local assertion, test runner, or shell check. Such prose/LLM
-/// replies must never clear `unverified_files` or certify edited code as checked.
-fn is_llm_only_query_cell(code: &str) -> bool {
-    let uses_llm_query = code.contains("rlm.query(") || code.contains("rlm.map(");
-    if !uses_llm_query {
-        return false;
-    }
-    let exec_markers = [
-        "assert ",
-        "assert(",
-        "pytest",
-        "unittest",
-        "cargo test",
-        "npm test",
-        "go test",
-        "lean ",
-        "lake build",
-        "./ctest",
-        "./brun",
-        "bash(",
-    ];
-    !exec_markers.iter().any(|m| code.contains(m))
-}
-
-fn looks_like_check(code: &str, output: &str) -> bool {
-    let code_markers = [
-        "assert ",
-        "assert(",
-        "pytest",
-        "unittest",
-        "cargo test",
-        "npm test",
-        "go test",
-        "lean ",
-        "lake build",
-        "./ctest",
-        "./brun",
-        "test_",
-    ];
-    if code_markers.iter().any(|m| code.contains(m)) {
-        return true;
-    }
-    let out_markers = [
-        "AssertionError",
-        "Traceback (most recent call last):",
-        "test result:",
-        " passed",
-        " failed",
-        "FAILED",
-        "Ran ",
-    ];
-    out_markers.iter().any(|m| output.contains(m))
-}
-
-fn output_indicates_failure(output: &str) -> bool {
-    let markers = [
-        "AssertionError",
-        "Traceback (most recent call last):",
-        "test result: FAILED",
-        ": not found",
-        "command not found",
-        "SyntaxError:",
-        "ImportError:",
-        "ModuleNotFoundError:",
-        "NameError:",
-        "TypeError:",
-        "ValueError:",
-        "KeyError:",
-        "AttributeError:",
-        "IndexError:",
-        "FAILED (",
-        " failed,",
-        " failed in ",
-    ];
-    markers.iter().any(|m| output.contains(m))
-}
-
 fn compact_failure_line(output: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hasher = DefaultHasher::new();
@@ -803,7 +725,7 @@ impl VerificationDriver {
         } else {
             ObligationStatus::Failed
         };
-        let watched_for_clear = if effective_passed {
+        let watched_for_clear = if effective_passed && item.scope == CheckScope::Real {
             Some(item.watch_files.clone())
         } else {
             None
@@ -1024,36 +946,28 @@ impl VerificationDriver {
         self.invalidate_paths(&workspace_writes, session)
     }
 
-    /// Passively observe one `python_repl` cell completion in the background.
-    ///
-    /// Zero-overhead no-op on read-only non-check cells and on cells that already
-    /// called `rlm.verify.*` explicitly. When the agent runs tests/assertions or
-    /// hits tracebacks without explicitly registering obligations, keeps an ambient
-    /// verification ledger synced automatically.
+    /// Record a completed kernel check. Output is diagnostic only: model prose,
+    /// pending snapshots and unexecuted test strings are never evidence of success.
     ///
     /// # Errors
-    ///
-    /// Returns an error if persisting an ambient state update fails.
+    /// Returns an error if persisting the observation fails.
     pub fn observe_repl_execution(
         &mut self,
         code: &str,
         output: &str,
+        check: &Value,
         is_error: bool,
-        had_kernel_error: bool,
         session: Option<&mut SessionManager>,
     ) -> Result<Option<PersistedVerificationState>> {
         if !self.is_coordinator || code.contains("rlm.verify.") {
             return Ok(None);
         }
-        let failed = is_error || had_kernel_error || output_indicates_failure(output);
-        let is_check = looks_like_check(code, output);
-        if !failed && is_llm_only_query_cell(code) {
+        let (Some(passed), Some(probe)) = (check["passed"].as_bool(), check["probe"].as_str())
+        else {
             return Ok(None);
-        }
-        if !failed && (!is_check || self.mutated_files.is_empty()) {
-            return Ok(None);
-        }
-        if failed && !is_check && self.mutated_files.is_empty() {
+        };
+        let failed = is_error || !passed;
+        if !failed && self.mutated_files.is_empty() {
             return Ok(None);
         }
 
@@ -1090,9 +1004,11 @@ impl VerificationDriver {
                 compact_failure_line(output),
             )
         } else {
-            self.unverified_files.clear();
-            if scope == CheckScope::Real && self.code_edits == CodeEdits::Unchecked {
-                self.code_edits = CodeEdits::Checked;
+            if scope == CheckScope::Real {
+                self.unverified_files.clear();
+                if self.code_edits == CodeEdits::Unchecked {
+                    self.code_edits = CodeEdits::Checked;
+                }
             }
             (
                 AMBIENT_LAST_CHECK_ID,
@@ -1113,11 +1029,13 @@ impl VerificationDriver {
             if item.status != ObligationStatus::Waived
                 && (item.status != status
                     || item.scope != scope
+                    || item.probe_hash.as_deref() != Some(probe)
                     || item.last_result.as_deref() != Some(observation.as_str())
                     || new_watches)
             {
                 item.status = status;
                 item.scope = scope;
+                item.probe_hash = Some(probe.to_owned());
                 item.last_result = Some(observation);
                 if new_watches {
                     item.watch_files.clone_from(&watch_snapshot);
@@ -1131,7 +1049,7 @@ impl VerificationDriver {
                 statement: statement.to_string(),
                 status,
                 scope,
-                probe_hash: None,
+                probe_hash: Some(probe.to_owned()),
                 watch_files: watch_snapshot.clone(),
                 artifact_digest: None,
                 last_result: Some(observation),
@@ -1146,11 +1064,11 @@ impl VerificationDriver {
         // A real pass can still resolve the initial repro even if last_check
         // itself was unchanged, waived, or could not be added to a full ledger.
         if !failed && scope == CheckScope::Real {
-            if let Some(repro) = state
-                .obligations
-                .iter_mut()
-                .find(|o| o.id == AMBIENT_INITIAL_REPRO_ID && o.status.is_open())
-            {
+            if let Some(repro) = state.obligations.iter_mut().find(|o| {
+                o.id == AMBIENT_INITIAL_REPRO_ID
+                    && o.status.is_open()
+                    && o.probe_hash.as_deref() == Some(probe)
+            }) {
                 repro.status = ObligationStatus::Passed;
                 repro.scope = CheckScope::Real;
                 repro.watch_files = watch_snapshot;
@@ -1616,8 +1534,8 @@ mod tests {
             .observe_repl_execution(
                 "assert solve()",
                 output,
+                &json!({"passed": !output.starts_with("AssertionError"), "probe":"solve"}),
                 /*is_error*/ false,
-                /*had_kernel_error*/ false,
                 session,
             )
             .unwrap();
@@ -1750,7 +1668,7 @@ mod tests {
 
         // Pure read-only exploration creates zero obligations and zero warnings.
         assert!(driver
-            .observe_repl_execution("print(1 + 1)", "2\n", false, false, None)
+            .observe_repl_execution("print(1 + 1)", "2\n", &Value::Null, false, None)
             .unwrap()
             .is_none());
         assert!(!driver.has_attention_items());
@@ -1761,7 +1679,7 @@ mod tests {
             .observe_repl_execution(
                 "assert solve(1) == 5",
                 "AssertionError: expected 5 got 1",
-                false,
+                &json!({"passed":false, "probe":"repro"}),
                 true,
                 None,
             )
@@ -1786,7 +1704,7 @@ mod tests {
             .observe_repl_execution(
                 "from unittest.mock import patch\nwith patch('sub.run'): assert True",
                 "ok\n",
-                false,
+                &json!({"passed":true, "probe":"repro"}),
                 false,
                 None,
             )
@@ -1795,9 +1713,27 @@ mod tests {
         assert!(after_mock.contains("1 failed [ambient:initial_repro]"));
         assert!(after_mock.contains("1 mock-only [ambient:last_check]"));
 
+        // A genuine but different check cannot close the original reproduction.
+        driver
+            .observe_repl_execution(
+                "assert other()",
+                "",
+                &json!({"passed":true, "probe":"other"}),
+                /*is_error*/ false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(driver.current().unwrap().counts.failed, 1);
+
         // Real passing check resolves both ambient:last_check and ambient:initial_repro.
         driver
-            .observe_repl_execution("assert solve(1) == 5", "ok\n", false, false, None)
+            .observe_repl_execution(
+                "assert solve(1) == 5",
+                "ok\n",
+                &json!({"passed":true, "probe":"repro"}),
+                false,
+                None,
+            )
             .unwrap();
         assert!(driver.open_obligation_summary().is_none());
 
@@ -1838,7 +1774,7 @@ mod tests {
             .observe_repl_execution(
                 "print(await rlm.query('Review solver.py'))",
                 "All checks passed review.",
-                false,
+                &Value::Null,
                 false,
                 None,
             )
@@ -1850,12 +1786,12 @@ mod tests {
             .unwrap()
             .contains("Edited files not re-verified since last change: [solver.py]."));
 
-        // Executing real local assertions on rlm.query-generated inputs DOES verify.
+        // A separate executable check of the implementation can verify generated cases.
         let verified = driver
             .observe_repl_execution(
-                "cases = await rlm.query('Edge cases', schema={'cases': {'type': 'array'}})\nassert len(cases['cases']) > 0",
+                "assert solve(case) == reference(case)",
                 "ok",
-                false,
+                &json!({"passed":true, "probe":"case"}),
                 false,
                 None,
             )

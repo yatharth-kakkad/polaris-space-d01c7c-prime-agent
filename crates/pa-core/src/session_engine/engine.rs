@@ -727,7 +727,10 @@ pub async fn create_session_for_client(
         on_background_cell.as_ref(),
         python_cell_timeout_ms,
     );
+    // Invalidate in-flight checks synchronously, before the async ledger update.
+    let write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let verify_file_activity: Option<crate::kernel::shared::FileActivityCallback> = {
+        let writes = Arc::clone(&write_epoch);
         let upstream = config.on_file_activity.clone();
         let verify_driver = Arc::clone(wiring.runtime.verification_driver());
         let verify_flag = wiring.runtime.has_verification_obligations_flag();
@@ -736,6 +739,7 @@ pub async fn create_session_for_client(
         let verify_telemetry = config.telemetry.as_ref().map(|t| t.client.clone());
         Some(Arc::new(move |activity| {
             if !activity.paths.is_empty() {
+                writes.fetch_add(1, std::sync::atomic::Ordering::Release);
                 let paths = activity.paths.clone();
                 let driver = Arc::clone(&verify_driver);
                 let flag = Arc::clone(&verify_flag);
@@ -1213,8 +1217,7 @@ pub async fn create_session_for_client(
         let passive_verify_flag = wiring.runtime.has_verification_obligations_flag();
         let passive_verify_hook = wiring.runtime.verification_mutation_hook_handle();
         let passive_verify_session = Arc::clone(&wiring.session);
-        let pending_repl_codes: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let pending_repl_codes = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         agent
             .subscribe(move |event, _signal| {
                 let spin_detector = std::sync::Arc::clone(&spin_detector);
@@ -1223,6 +1226,7 @@ pub async fn create_session_for_client(
                 let verify_hook = Arc::clone(&passive_verify_hook);
                 let verify_session = Arc::clone(&passive_verify_session);
                 let pending_codes = Arc::clone(&pending_repl_codes);
+                let writes = Arc::clone(&write_epoch);
                 Box::pin(async move {
                     if crate::tools::busy_wait::should_reset_spin_detector(&event) {
                         spin_detector
@@ -1267,7 +1271,13 @@ pub async fn create_session_for_client(
                                 pending_codes
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(tool_call_id.clone(), code.to_string());
+                                    .insert(
+                                        tool_call_id.clone(),
+                                        (
+                                            code.to_string(),
+                                            writes.load(std::sync::atomic::Ordering::Acquire),
+                                        ),
+                                    );
                             }
                         }
                         pa_agent::types::AgentEvent::ToolExecutionEnd {
@@ -1276,16 +1286,17 @@ pub async fn create_session_for_client(
                             result,
                             is_error,
                         } if tool_name == "python_repl" => {
-                            let code = pending_codes
+                            let pending = pending_codes
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(tool_call_id)
-                                .unwrap_or_default();
-                            let had_kernel_error = result
-                                .details
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                == Some("error");
+                                .remove(tool_call_id);
+                            let Some((code, started)) = pending else {
+                                return Ok(());
+                            };
+                            // A detached cell, a normal read or a prose answer carries no check.
+                            let Some(check) = result.details.get("check") else {
+                                return Ok(());
+                            };
                             let mut output = String::new();
                             for block in &result.content {
                                 if let pa_agent::types::ToolResultContent::Text(tc) = block {
@@ -1298,16 +1309,16 @@ pub async fn create_session_for_client(
                             let mutation = {
                                 let mut d = verify_driver.lock().await;
                                 let mut s = verify_session.lock().await;
-                                let res = d
-                                    .observe_repl_execution(
-                                        &code,
-                                        &output,
-                                        *is_error,
-                                        had_kernel_error,
-                                        Some(&mut s),
-                                    )
-                                    .ok()
-                                    .flatten();
+                                if started != writes.load(std::sync::atomic::Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                let res = d.observe_repl_execution(
+                                    &code,
+                                    &output,
+                                    check,
+                                    *is_error || result.details["status"] != "ok",
+                                    Some(&mut s),
+                                )?;
                                 verify_flag.store(
                                     d.has_attention_items(),
                                     std::sync::atomic::Ordering::Relaxed,

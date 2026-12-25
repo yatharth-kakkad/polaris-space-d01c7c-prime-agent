@@ -54,8 +54,8 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `classes: dict[str, int]`
 <!-- /feature -->
 - `rlm.bash_watchdog.status() -> dict` / `rlm.bash_watchdog.snooze(target: int | str | BashHandle | BashSnapshot, minutes: float = 10.0, *, reason: str = "") -> dict` / `rlm.bash_watchdog.resolve(target: int | str | BashHandle | BashSnapshot, *, note: str = "") -> dict`: synchronous; inspect or manage live/stalled background bash commands by `pid`, `activity_id`, or handle (see `BashHandle.snooze`/`.resolve_stall`)
-- `rlm.query(prompt: str, *, data=None, schema=None, system=None, max_tokens=None) -> Any`: fast stateless typed LLM call on the active model (no kernel boot, no tools, zero wakes) for structured extraction or sub-questions without polluting parent context.
-- `rlm.map(items, prompt, *, schema=None, max_concurrency=8) -> list`: parallel stateless `rlm.query` fan-out over `items` (bounded concurrency, input order preserved).
+- `rlm.query(prompt, data=None, *, schema=None, system=None, max_tokens=None, thinking=None) -> Any`: one stateless, tool-free call. Supply a schema for a validated value.
+- `rlm.map(items, prompt=None, *, schema=None, max_concurrency=8, max_tokens=None, thinking=None) -> list`: parallel queries in input order; failed slots contain `{"ok": False, "error": ...}`.
 <!-- coordinator-only:start -->
 <!-- feature:ask -->
 - `rlm.ask(title: str, questions: list[dict] | dict | str | None = None, *, options=None, multi_select: bool = False, allow_other: bool = True, placeholder: str | None = None, timeout_s: float | None = None) -> dict`: ask 1-10 structured questions -> `{"answers", "custom", "dismissed"}` (plus `"reason"` on dismiss/timeout); mandatory instead of plain-text questions whenever you need blocking user input, a decision, a choice, or confirmation before proceeding (e.g., `await rlm.ask("Deploy", "Proceed with deploy?", options=["Yes", "No"])`)
