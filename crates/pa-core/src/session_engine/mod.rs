@@ -225,6 +225,8 @@ pub struct AgentSession {
     /// Shared session verification driver for zero-overhead compaction continuity
     /// when open verification obligations exist.
     verification_driver: Option<Arc<tokio::sync::Mutex<crate::verification::VerificationDriver>>>,
+    /// The runtime's fast path for verification warnings on plan updates.
+    verification_attention: Option<Arc<std::sync::atomic::AtomicBool>>,
     pending_file_shifts: Option<Arc<std::sync::Mutex<file_shifts::PendingFileShifts>>>,
 }
 
@@ -301,6 +303,7 @@ impl AgentSession {
             usage_store,
             plan_driver: None,
             verification_driver: None,
+            verification_attention: None,
             pending_file_shifts: None,
         };
         this.ensure_harness_digest_context().await?;
@@ -374,18 +377,34 @@ impl AgentSession {
         &self,
         window: crate::session::window::WindowedSessionStore,
     ) {
+        self.adopt_context(|session| session.adopt_window(window))
+            .await;
+    }
+
+    /// A daemon can bind the kernel to an empty manager before selecting its
+    /// durable branch. Restore the existing driver, not a second copy of it.
+    async fn adopt_context(&self, adopt: impl FnOnce(&mut SessionManager)) {
         let messages = {
+            // Match the driver → manager lock order used by verification writes.
+            let driver = match &self.verification_driver {
+                Some(driver) => Some(driver.lock().await),
+                None => None,
+            };
             let mut session = self.session.lock().await;
-            session.adopt_window(window);
+            adopt(&mut session);
+            if let Some(mut driver) = driver {
+                driver.adopt_persisted(session.active_verification_state());
+                if let Some(flag) = &self.verification_attention {
+                    flag.store(
+                        driver.has_attention_items(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            }
             session.active_context().messages
         };
         self.agent
-            .set_messages(
-                messages
-                    .iter()
-                    .filter_map(session_message_to_loop)
-                    .collect(),
-            )
+            .set_messages(rebuilt_loop_messages(messages))
             .await;
     }
 

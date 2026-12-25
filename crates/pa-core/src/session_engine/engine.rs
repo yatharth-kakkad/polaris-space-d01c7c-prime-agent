@@ -1368,6 +1368,7 @@ pub async fn create_session_for_client(
     session.set_usage_store(std::sync::Arc::clone(&wiring.usage_store));
     session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
     session.set_verification_driver(std::sync::Arc::clone(wiring.runtime.verification_driver()));
+    session.verification_attention = Some(wiring.runtime.has_verification_obligations_flag());
     if let Some(pending_file_shifts) = pending_file_shifts {
         session.set_pending_file_shifts(pending_file_shifts);
     }

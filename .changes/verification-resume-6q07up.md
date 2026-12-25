@@ -1,0 +1,1 @@
+- Resuming a session or switching branches now restores its verification checks, including locked probes, watched files and unresolved failures.

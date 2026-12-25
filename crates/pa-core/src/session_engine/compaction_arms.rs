@@ -463,13 +463,7 @@ impl AgentSession {
         &self,
         branch_entries: Vec<FileEntry>,
     ) -> anyhow::Result<()> {
-        let rebuilt = {
-            let mut session = self.session.lock().await;
-            session.adopt_entries(branch_entries);
-            crate::session_engine::compact_session::rebuilt_context_after_compaction(&session)
-        };
-        self.agent
-            .set_messages(rebuilt_loop_messages(rebuilt))
+        self.adopt_context(|session| session.adopt_entries(branch_entries))
             .await;
         Ok(())
     }

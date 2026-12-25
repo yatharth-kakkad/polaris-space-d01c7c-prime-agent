@@ -134,6 +134,58 @@ fn the_built_session_carries_the_durable_header_id_across_rebuilds() {
     }
 }
 
+#[test]
+fn verification_follows_the_selected_branch_on_build_and_replacement() {
+    use crate::engine::SessionEngine as _;
+    use pa_core::session::manager::SessionManager;
+    use pa_core::session_engine::goal_driver::GoalBranchReload;
+    use pa_core::verification::VerificationDriver;
+
+    let _faux = FAUX_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (engine, dir) = faux_engine_with_settings(&json!({ "responses": [] }), u64::MAX);
+    let mut session = SessionManager::persisted(dir.path(), dir.path());
+    let mut seed = VerificationDriver::new(/*is_coordinator*/ true);
+    for (id, passed, paths) in [("pair", true, vec!["a", "b"]), ("single", false, vec!["c"])] {
+        let hash = format!("cmd:{id}");
+        seed.declare(
+            &json!({"id":id, "statement":id, "watchFiles":paths, "probeHash":hash}),
+            Some(&mut session),
+        )
+        .unwrap();
+        seed.record(
+            &json!({"id":id, "passed":passed, "probeHash":hash}),
+            Some(&mut session),
+        )
+        .unwrap();
+    }
+    session.flush_now().unwrap();
+    let path = session.get_session_file().unwrap();
+    let branch = crate::session_store::SessionFile::open(path)
+        .unwrap()
+        .branch_file_entries();
+    let expected = seed.current().unwrap();
+    let model = engine.resolve_model().unwrap();
+    engine.set_session_file(path.to_path_buf());
+    for parked in [None, Some(branch)] {
+        if let Some(entries) = parked {
+            engine
+                .rebuild_session_context(entries, GoalBranchReload::FaithfulBranch)
+                .unwrap();
+        }
+        engine.ensure_core_session(&model).unwrap();
+        let built = engine.session.blocking_lock().clone().unwrap();
+        let driver = &built.verification_driver;
+        assert_eq!(driver.blocking_lock().current().as_ref(), Some(&expected));
+        engine
+            .rebuild_session_context(Vec::new(), GoalBranchReload::FaithfulBranch)
+            .unwrap();
+        assert_eq!(driver.blocking_lock().current(), None);
+        engine.runtime.block_on(engine.retire_session_runtime());
+    }
+}
+
 /// A side question bills the session it ran on: one `side_question` usage
 /// row carrying the run's tokens.
 #[test]
