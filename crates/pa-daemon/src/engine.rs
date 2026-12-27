@@ -237,8 +237,7 @@ pub trait SessionEngine: Send + Sync {
     fn model_context_window(&self) -> Option<u64> {
         None
     }
-    /// The worker's turn loop started: engines hosting RLM children hold
-    /// task prompts until `on_turn_done`, unless a positive collect releases one.
+    /// The worker's turn loop started. Ordinary child prompts run independently.
     fn on_turn_start(&self) {}
     /// The worker's turn loop completed: engines hosting RLM children
     /// release prompt tasks still held from this turn. A positive collect can

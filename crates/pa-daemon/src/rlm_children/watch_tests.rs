@@ -501,6 +501,28 @@ async fn spawn_child(sessions: &SupervisorChildSessions) -> RlmSpawnHandle {
         .expect("spawn must succeed against the fake supervisor")
 }
 
+async fn spawn_factory_task(sessions: &SupervisorChildSessions, name: &str) -> RlmSpawnHandle {
+    sessions
+        .spawn(RlmSpawnRequest {
+            prompt: "f20 child task".to_string(),
+            name: Some(name.to_string()),
+            model: None,
+            thinking: None,
+            subagent_effort: None,
+            kind: RlmSpawnKind::Subagent,
+            cwd: None,
+            spawned_by_request_id: None,
+            factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
+                run_id: "run".to_string(),
+                spec_id: "spec".to_string(),
+                state_id: name.to_string(),
+                contract: None,
+            }),
+        })
+        .await
+        .expect("spawn must succeed against the fake supervisor")
+}
+
 #[tokio::test]
 async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
@@ -514,25 +536,7 @@ async fn collect_reports_factory_task_work_separately_from_turn_settlement() {
         Arc::clone(&child_state),
     )
     .await;
-    let handle = sessions
-        .spawn(RlmSpawnRequest {
-            prompt: "f20 child task".to_string(),
-            name: Some("f20-worker".to_string()),
-            model: None,
-            thinking: None,
-            subagent_effort: None,
-            kind: RlmSpawnKind::Subagent,
-            cwd: None,
-            spawned_by_request_id: None,
-            factory: Some(pa_core::session_engine::rlm_host::RlmFactoryTag {
-                run_id: "run".to_string(),
-                spec_id: "spec".to_string(),
-                state_id: "state".to_string(),
-                contract: None,
-            }),
-        })
-        .await
-        .expect("spawn must succeed against the fake supervisor");
+    let handle = spawn_factory_task(&sessions, "f20-worker").await;
 
     let busy = sessions
         .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
@@ -1342,10 +1346,8 @@ async fn a_child_spawned_while_the_parent_is_idle_runs_without_a_turn_boundary()
     );
 }
 
-/// A spawn admitted mid-turn normally holds its task prompt until that parent
-/// turn completes, unless a positive collect releases it first.
 #[tokio::test]
-async fn a_child_spawned_mid_turn_prompts_after_the_parent_turn_completes() {
+async fn a_child_spawned_mid_turn_starts_while_the_parent_keeps_working() {
     let (follow_up_tx, _follow_up_rx) = mpsc::unbounded_channel();
     let gate = Arc::new(FakePeerGate {
         armed: AtomicBool::new(true),
@@ -1364,18 +1366,12 @@ async fn a_child_spawned_mid_turn_prompts_after_the_parent_turn_completes() {
     .await;
     sessions.notify_turn_started();
     spawn_child(&sessions).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), gate.copied.notified())
-            .await
-            .is_err(),
-        "the task prompt must wait for the spawning turn"
-    );
-
-    sessions.notify_turn_done();
     tokio::time::timeout(Duration::from_secs(10), gate.copied.notified())
         .await
-        .expect("the turn boundary releases the task prompt");
+        .expect("an ordinary child must start before the parent finishes or collects");
+    assert!(sessions.inner.parent_turn.borrow().running);
     gate.release.notify_one();
+    sessions.notify_turn_done();
 }
 
 /// The recursion budget bounds subagents only: at a maxed-out depth (a

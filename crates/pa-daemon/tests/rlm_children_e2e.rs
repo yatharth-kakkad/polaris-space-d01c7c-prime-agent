@@ -1320,9 +1320,9 @@ fn worker_token(agent_dir: &Path, active_session_id: &str) -> Option<String> {
     None
 }
 
-/// A positive collect during a parent turn releases only its selected child.
+/// The real child workers must run without a collect or a parent turn boundary.
 #[tokio::test]
-async fn blocking_collect_releases_only_its_selected_task_prompt() {
+async fn children_run_during_the_parent_turn_without_collect() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");
@@ -1332,55 +1332,39 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
     let children = children(&socket, &agent_dir, &script, 0);
     children.notify_turn_started();
 
-    let selected = children
-        .spawn(spawn_request("worker-selected", "selected task"))
+    let first = children
+        .spawn(spawn_request("worker-a", "first task"))
         .await
-        .expect("spawn selected child");
-    let deferred = children
-        .spawn(spawn_request("worker-deferred", "deferred task"))
+        .expect("spawn first child");
+    let second = children
+        .spawn(spawn_request("worker-b", "second task"))
         .await
-        .expect("spawn deferred child");
-    let selected_file = child_session_file(&selected.session_dir);
-    let deferred_file = child_session_file(&deferred.session_dir);
+        .expect("spawn second child");
 
-    let selected_result = children
-        .collect(vec![selected.rlm_child_id.clone()], 10_000, false)
+    // Observe settlement passively: a blocking collect could itself release a held prompt.
+    let mut running = children.subscribe_running();
+    tokio::time::timeout(Duration::from_secs(10), running.wait_for(|active| !*active))
         .await
-        .expect("collect selected child");
-    assert_eq!(selected_result.len(), 1);
-    assert_eq!(selected_result[0].status, "done");
-    assert!(selected_result[0].settled);
-    assert_eq!(
-        selected_result[0].answer_preview.as_deref(),
-        Some("child answer")
-    );
-    assert_eq!(
-        spawn_kickoff_count(&selected_file, &selected.rlm_child_id),
-        1
-    );
-    assert_eq!(
-        spawn_kickoff_count(&deferred_file, &deferred.rlm_child_id),
-        0
-    );
+        .expect("children did not settle while the parent turn was open")
+        .expect("children registry dropped");
+    for child in [&first, &second] {
+        let results = children
+            .collect(vec![child.rlm_child_id.clone()], 0, /*wait_any*/ false)
+            .await
+            .expect("snapshot child");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].rlm_child_id, child.rlm_child_id);
+        assert_eq!(results[0].status, "done");
+        assert!(results[0].settled);
+        assert_eq!(results[0].answer_preview.as_deref(), Some("child answer"));
+    }
 
     children.notify_turn_done();
-    let deferred_result = children
-        .collect(vec![deferred.rlm_child_id.clone()], 10_000, false)
-        .await
-        .expect("collect child released at the turn boundary");
-    assert_eq!(deferred_result.len(), 1);
-    assert_eq!(deferred_result[0].status, "done");
-    assert!(deferred_result[0].settled);
-    assert_eq!(
-        deferred_result[0].answer_preview.as_deref(),
-        Some("child answer")
-    );
-
     let repeated = children
         .collect(
-            vec![selected.rlm_child_id.clone(), deferred.rlm_child_id.clone()],
-            1_000,
-            false,
+            vec![first.rlm_child_id.clone(), second.rlm_child_id.clone()],
+            0,
+            /*wait_any*/ false,
         )
         .await
         .expect("repeat collect does not resend either prompt");
@@ -1388,23 +1372,14 @@ async fn blocking_collect_releases_only_its_selected_task_prompt() {
     assert!(repeated
         .iter()
         .all(|result| result.status == "done" && result.settled));
-    assert_eq!(
-        spawn_kickoff_count(&selected_file, &selected.rlm_child_id),
-        1
-    );
-    assert_eq!(
-        spawn_kickoff_count(&deferred_file, &deferred.rlm_child_id),
-        1
-    );
-
-    children
-        .delete_subagent(selected.rlm_child_id)
-        .await
-        .expect("delete selected child");
-    children
-        .delete_subagent(deferred.rlm_child_id)
-        .await
-        .expect("delete deferred child");
+    for child in [first, second] {
+        let file = child_session_file(&child.session_dir);
+        assert_eq!(spawn_kickoff_count(&file, &child.rlm_child_id), 1);
+        children
+            .delete_subagent(child.rlm_child_id)
+            .await
+            .expect("delete child");
+    }
 }
 
 #[tokio::test]

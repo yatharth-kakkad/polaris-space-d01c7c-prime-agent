@@ -468,8 +468,7 @@ struct SupervisorChildSessionsInner {
     /// Delete-receipt tombstones: a deleted child's identity stays behind
     /// the registry so `collect` answers a just-deleted selector.
     deleted_children: std::sync::Mutex<std::collections::HashMap<String, DeletedChild>>,
-    /// The parent worker's turn boundary: prompts spawned mid-turn wait for
-    /// this boundary unless a positive collect releases that selected child.
+    /// Decision and factory prompts can wait for the parent turn boundary.
     parent_turn: tokio::sync::watch::Sender<ParentTurn>,
     /// The parent engine's child-settle hook (goal continuation resume).
     settle_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -796,8 +795,7 @@ impl SupervisorChildSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
-    /// The worker started a parent turn: spawns admitted from here on hold
-    /// their task prompt until the boundary, unless a positive collect releases it.
+    /// Mark the turn for children that require ordered kickoff.
     pub fn notify_turn_started(&self) {
         self.inner
             .parent_turn

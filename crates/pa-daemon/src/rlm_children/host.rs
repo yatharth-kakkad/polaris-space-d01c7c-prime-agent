@@ -340,8 +340,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 thinking: resolved_thinking,
                 cwd: resolved_cwd,
             });
-            // The handle returns at registration. A positive collect can
-            // release this child before the parent turn boundary.
+            // Return at registration; the detached sender owns prompt admission.
             let watcher_this = Arc::clone(&this);
             let watcher_record = Arc::clone(&record);
             // TS `spawnMessage`: the kickoff rides prompt admission as
@@ -386,16 +385,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let child_active_session_id = created.active_session_id.clone();
             let child_session_file = created.session_file.clone();
             let child_log_id = child_id.clone();
-            // Capture the spawning turn before detaching. A normal mid-turn
-            // spawn waits for this boundary, unless a positive collect releases
-            // this child first. An idle parent has no turn to wait for. The
-            // refinement child never waits on the turn: the parent engine
-            // spawns it outside the model's turn (`/refine`, the boundary's
-            // `refine.run`, the compact round). Its prompt instead stays held
-            // until the parent records its flight and releases it
-            // (`release_child_prompt`), so its settle always finds the flight.
+            // An ordinary child can work as soon as it is registered. A parent
+            // turn can span many tool calls, including work parallel to this child.
+            // Keep the existing ordering for decision and factory tasks; refinement
+            // waits for explicit release after its parent records the flight.
             let refine_child = request.kind == RlmSpawnKind::Refine;
-            let spawning_turn = if refine_child {
+            let ordinary = request.kind == RlmSpawnKind::Subagent && request.factory.is_none();
+            let spawning_turn = if ordinary || refine_child {
                 None
             } else {
                 let turn = *this.parent_turn.borrow();
