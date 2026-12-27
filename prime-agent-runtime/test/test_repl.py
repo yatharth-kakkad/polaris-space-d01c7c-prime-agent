@@ -3713,6 +3713,31 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
                 dill.load(fh)
 
 
+class ErrorEventSourceTest(unittest.TestCase):
+    def test_filtered_runtime_frames_do_not_trigger_source_reads(self):
+        import linecache
+
+        from rlm import repl
+
+        code = compile(
+            "from rlm.repl import emit\nemit({'application/json': float('nan')})",
+            "<cell-error>",
+            "exec",
+        )
+        try:
+            exec(code, {})
+        except ValueError as exc:
+            with mock.patch.object(linecache, "getline", wraps=linecache.getline) as getline:
+                event = repl._error_event("error", exc)
+        else:
+            self.fail("the non-JSON payload must raise")
+
+        self.assertEqual(event["ename"], "ValueError")
+        paths = [call.args[0] for call in getline.call_args_list]
+        self.assertIn("<cell-error>", paths)
+        self.assertNotIn(repl.__file__, paths)
+
+
 class ErrorEventCapTest(unittest.TestCase):
     """The error event's traceback must fit one protocol frame in aggregate."""
 

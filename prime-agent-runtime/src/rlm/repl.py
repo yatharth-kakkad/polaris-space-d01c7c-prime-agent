@@ -915,8 +915,10 @@ def _cap_traceback_lines(lines: list[str]) -> list[str]:
 
 
 def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
+    # Defer source reads until runtime-internal frames have been filtered, so
+    # formatting an error does not report those reads as user file activity.
     # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
-    te = traceback.TracebackException.from_exception(exc)
+    te = traceback.TracebackException.from_exception(exc, lookup_lines=False)
     stack = _cell_stack(te.stack)
     if stack is None:
         lines = traceback.format_exception_only(type(exc), exc)

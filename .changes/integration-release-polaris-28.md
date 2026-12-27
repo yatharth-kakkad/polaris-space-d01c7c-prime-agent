@@ -1,0 +1,1 @@
+- Formatting a Python error no longer reports reads of internal runtime files as workspace activity.
