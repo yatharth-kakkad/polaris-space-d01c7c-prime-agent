@@ -28,35 +28,6 @@ impl Drop for CreateNameReservation {
 }
 
 impl Supervisor {
-    /// Record one session binding (the stale-id rebind table). A supersede notifies the
-    /// attached clients through the `session_binding` event, so they re-attach.
-    pub(super) fn record_session_binding(
-        &self,
-        active_session_id: &str,
-        session_id: Option<&str>,
-        session_file: Option<&str>,
-    ) {
-        if let Some((previous_ids, binding)) =
-            self.session_bindings
-                .record(active_session_id, session_id, session_file)
-        {
-            for previous in previous_ids {
-                self.log_line(&format!(
-                    "session binding superseded: {previous} -> {} (file {:?})",
-                    binding.active_session_id, binding.session_file
-                ));
-                let event = json!({
-                    "type": "session_binding",
-                    "previousActiveSessionId": previous,
-                    "activeSessionId": binding.active_session_id,
-                    "sessionId": binding.session_id,
-                    "sessionFile": binding.session_file,
-                });
-                self.publish_session_event(&previous, &std::sync::Arc::new(event));
-            }
-        }
-    }
-
     /// Retarget one connection at a session's current resident after its selector was
     /// superseded: the connection keeps its prior attached-ness, and a previously-attached
     /// client is told where it now points. A Detach never reaches the rebind.

@@ -145,9 +145,10 @@ impl Supervisor {
         live
     }
 
-    /// Record a durable session binding while waking and migrating any passive
+    /// Only the first record of a successor returns the superseded ids. A worker
+    /// can re-register before its create reply, so every path must wake and move
     /// viewers whose subscriber bucket was pruned on idle passivation.
-    pub(super) fn record_session_binding_preserving_passivated_subscribers(
+    pub(super) fn record_session_binding(
         &self,
         active_session_id: &str,
         session_id: Option<&str>,
@@ -791,7 +792,7 @@ impl Supervisor {
             // The binding table learns the durable identity here: a create over a session
             // file another worker owned supersedes the old id, and the notification tells
             // attached clients to rebind.
-            self.record_session_binding_preserving_passivated_subscribers(
+            self.record_session_binding(
                 &worker_id,
                 descriptor.root_session_id.as_deref(),
                 descriptor.session_file.as_deref(),
@@ -1810,11 +1811,7 @@ mod tests {
         std::fs::write(&session_file, "{}\n").unwrap();
         let session_file_str = session_file.to_string_lossy().to_string();
 
-        supervisor.record_session_binding_preserving_passivated_subscribers(
-            "w-old",
-            Some("durable-1"),
-            Some(&session_file_str),
-        );
+        supervisor.record_session_binding("w-old", Some("durable-1"), Some(&session_file_str));
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let viewer =
             crate::supervisor::subscribers::ClientSubscriptions::new("conn-viewer".to_string(), tx);
@@ -1832,11 +1829,7 @@ mod tests {
         );
 
         // Waking the same durable session on `w-new` notifies and migrates the passive viewer.
-        supervisor.record_session_binding_preserving_passivated_subscribers(
-            "w-new",
-            Some("durable-1"),
-            Some(&session_file_str),
-        );
+        supervisor.record_session_binding("w-new", Some("durable-1"), Some(&session_file_str));
         let wake = rx.try_recv().expect("viewer receives session_binding wake");
         assert_eq!(wake["type"], json!("session_binding"));
         assert_eq!(wake["previousActiveSessionId"], json!("w-old"));
