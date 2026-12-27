@@ -26,6 +26,10 @@ use crate::models::{find_exact_model_reference_match, model_allowed, ModelRegist
 use crate::session_engine::auxiliary_model::{resolve_auxiliary_model, AuxiliaryModelContext};
 use crate::settings::{SettingsManager, SubagentRoutingSettings, SubagentRoutingTiers};
 
+mod diagnostics;
+use diagnostics::Fallback;
+pub use diagnostics::{diagnostic_selector, SubagentRouteReport};
+
 /// Filename of the optional benchmark snapshot inside `<agent_dir>`.
 pub const MODEL_BENCHMARKS_FILENAME: &str = "model-benchmarks.json";
 
@@ -839,6 +843,14 @@ pub fn parse_route_decision(
     raw: &str,
     candidates: &[RoutableCandidate],
 ) -> Option<SubagentRouteDecision> {
+    parse_sse_reply(raw, candidates, &mut SubagentRouteReport::default())
+}
+
+fn parse_sse_reply(
+    raw: &str,
+    candidates: &[RoutableCandidate],
+    report: &mut SubagentRouteReport,
+) -> Option<SubagentRouteDecision> {
     if candidates.is_empty() {
         return None;
     }
@@ -864,6 +876,7 @@ pub fn parse_route_decision(
 
     if let Some(tier) = parsed_tier {
         if let Some(first) = candidates.iter().find(|c| c.tier == tier) {
+            report.fallback = Some(Fallback::FirstCandidate);
             return Some(SubagentRouteDecision {
                 tier,
                 model: first.model.clone(),
@@ -887,14 +900,27 @@ fn extract_choice_str(answer: &Value) -> Option<&str> {
         .or_else(|| answer.as_str())
 }
 
+#[must_use]
 pub fn parse_typesafe_route_response(
     raw: &str,
     candidates: &[RoutableCandidate],
+) -> Option<SubagentRouteDecision> {
+    parse_typesafe_reply(raw, candidates, &mut SubagentRouteReport::default())
+}
+
+fn parse_typesafe_reply(
+    raw: &str,
+    candidates: &[RoutableCandidate],
+    report: &mut SubagentRouteReport,
 ) -> Option<SubagentRouteDecision> {
     if candidates.is_empty() {
         return None;
     }
     let parsed = parse_json_object_with_repair(raw)?;
+    if let Some(usage) = parsed.get("usage") {
+        report.router_input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+        report.router_output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    }
     let answers = parsed.get("answers")?;
 
     // 1. Two-stage single-shot response (`answers.tier` + optional `answers.pick_<tier>`).
@@ -916,7 +942,13 @@ pub fn parse_typesafe_route_response(
             .and_then(extract_choice_str)
             .and_then(|choice| match_candidate(choice, candidates, Some(tier)))
             .filter(|c| c.tier == tier)
-            .unwrap_or(tier_candidates[0]);
+            .unwrap_or_else(|| {
+                // With a single eligible model Jev isn't asked a pick question.
+                if tier_candidates.len() > 1 || answers.get(pick_key).is_some() {
+                    report.fallback = Some(Fallback::FirstCandidate);
+                }
+                tier_candidates[0]
+            });
         return Some(SubagentRouteDecision {
             tier: chosen.tier,
             model: chosen.model.clone(),
@@ -1065,6 +1097,7 @@ enum RouterBackend {
         jev_model: String,
     },
     CompleteSimple(ResolvedSseRouterTarget),
+    Unavailable,
 }
 
 struct PreparedRoutePlan {
@@ -1233,7 +1266,12 @@ fn prepare_route_plan(
     // - unset `routerModel`: prefer direct `"typesafe"` key, else `"openrouter"` key -> `typesafe/jev-1.16`
     if let Some(router_ref) = explicit_router {
         if let Some(or_jev_model) = strip_openrouter_decision_prefix(router_ref) {
-            let api_key = resolve_openrouter_api_key(&mut registry.auth)?;
+            let Some(api_key) = resolve_openrouter_api_key(&mut registry.auth) else {
+                return Some(PreparedRoutePlan {
+                    candidates,
+                    backend: RouterBackend::Unavailable,
+                });
+            };
             return Some(PreparedRoutePlan {
                 candidates,
                 backend: RouterBackend::TypeSafe {
@@ -1244,7 +1282,12 @@ fn prepare_route_plan(
             });
         }
         if let Some(jev_model) = strip_typesafe_prefix(router_ref) {
-            let api_key = resolve_typesafe_api_key(&mut registry.auth)?;
+            let Some(api_key) = resolve_typesafe_api_key(&mut registry.auth) else {
+                return Some(PreparedRoutePlan {
+                    candidates,
+                    backend: RouterBackend::Unavailable,
+                });
+            };
             return Some(PreparedRoutePlan {
                 candidates,
                 backend: RouterBackend::TypeSafe {
@@ -1283,11 +1326,11 @@ fn prepare_route_plan(
         &searchable,
         allowlist.as_deref(),
         &mut registry,
-    )?;
+    );
 
     Some(PreparedRoutePlan {
         candidates,
-        backend: RouterBackend::CompleteSimple(target),
+        backend: target.map_or(RouterBackend::Unavailable, RouterBackend::CompleteSimple),
     })
 }
 
@@ -1298,13 +1341,20 @@ async fn route_via_typesafe_endpoint(
     task_prompt: &str,
     candidates: &[RoutableCandidate],
     deadline: tokio::time::Instant,
-) -> Option<SubagentRouteDecision> {
+    report: &mut SubagentRouteReport,
+) -> Result<SubagentRouteDecision, Fallback> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return None;
+        return Err(Fallback::Timeout);
     }
 
-    let url = if base_url.trim_end_matches('/').ends_with("/api/v1/decisions") {
+    let openrouter = base_url
+        .trim_end_matches('/')
+        .ends_with("/api/v1/decisions");
+    let provider = if openrouter { "openrouter" } else { "typesafe" };
+    report.router_model =
+        diagnostic_selector(&format!("{provider}/{jev_model}")).map(str::to_owned);
+    let url = if openrouter {
         base_url.trim().trim_end_matches('/').to_string()
     } else {
         typesafe_systemone_url(base_url)
@@ -1314,9 +1364,10 @@ async fn route_via_typesafe_endpoint(
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::CONTENT_TYPE,
-        "application/json".parse().ok()?,
+        reqwest::header::HeaderValue::from_static("application/json"),
     );
-    let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}")).ok()?;
+    let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {api_key}"))
+        .map_err(|_| Fallback::MissingConfig)?;
     headers.insert(reqwest::header::AUTHORIZATION, auth_header);
 
     let response = tokio::time::timeout(
@@ -1328,23 +1379,18 @@ async fn route_via_typesafe_endpoint(
             .json(&body)
             .send(),
     )
-    .await
-    .ok()?
-    .ok()?;
+    .await??;
 
     if !response.status().is_success() {
-        return None;
+        return Err(Fallback::RequestFailed);
     }
 
     let body_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if body_remaining.is_zero() {
-        return None;
+        return Err(Fallback::Timeout);
     }
-    let reply = tokio::time::timeout(body_remaining, response.text())
-        .await
-        .ok()?
-        .ok()?;
-    parse_typesafe_route_response(&reply, candidates)
+    let reply = tokio::time::timeout(body_remaining, response.text()).await??;
+    parse_typesafe_reply(&reply, candidates, report).ok_or(Fallback::InvalidReply)
 }
 
 async fn route_via_complete_simple(
@@ -1353,12 +1399,16 @@ async fn route_via_complete_simple(
     candidates: &[RoutableCandidate],
     session_id: Option<&str>,
     deadline: tokio::time::Instant,
-) -> Option<SubagentRouteDecision> {
+    report: &mut SubagentRouteReport,
+) -> Result<SubagentRouteDecision, Fallback> {
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
-        return None;
+        return Err(Fallback::Timeout);
     }
 
+    let model = &target.request_model;
+    report.router_model =
+        diagnostic_selector(&format!("{}/{}", model.provider, model.id)).map(str::to_owned);
     let prompt = build_routing_prompt(task_prompt, candidates);
     let context = Context {
         system_prompt: Some(SSE_ROUTER_SYSTEM_PROMPT.to_string()),
@@ -1399,15 +1449,28 @@ async fn route_via_complete_simple(
         remaining,
         pa_ai::complete_simple(&target.request_model, &context, Some(stream_options)),
     )
-    .await
-    .ok()?
-    .ok()?;
+    .await?
+    .map_err(|_| Fallback::RequestFailed)?;
+
+    // Missing usage and zero-priced models share a zero default; do not report
+    // a free call without evidence. Positive totals may be catalog estimates.
+    let cost = response.usage.cost.total.as_f64();
+    if cost.is_finite() && cost > 0.0 {
+        report.router_cost_usd = Some(cost);
+    }
+    let input_tokens = response
+        .usage
+        .input
+        .saturating_add(response.usage.cache_read)
+        .saturating_add(response.usage.cache_write);
+    report.router_input_tokens = (input_tokens > 0).then_some(input_tokens);
+    report.router_output_tokens = (response.usage.output > 0).then_some(response.usage.output);
 
     if matches!(
         response.stop_reason,
         StopReason::Error | StopReason::Aborted | StopReason::ToolUse
     ) {
-        return None;
+        return Err(Fallback::RequestFailed);
     }
 
     let text = response
@@ -1420,7 +1483,7 @@ async fn route_via_complete_simple(
         .collect::<Vec<_>>()
         .join("\n");
 
-    parse_route_decision(&text, candidates)
+    parse_sse_reply(&text, candidates, report).ok_or(Fallback::InvalidReply)
 }
 
 /// Route a subagent task prompt to one of the configured, authenticated tier candidates.
@@ -1436,8 +1499,64 @@ pub async fn route_subagent_model(
     routing: &SubagentRoutingSettings,
     session_id: Option<&str>,
 ) -> Option<SubagentRouteDecision> {
+    route_subagent_model_with_report(
+        cwd,
+        agent_dir,
+        task_prompt,
+        parent_model,
+        routing,
+        session_id,
+    )
+    .await
+    .0
+}
+
+/// Route once and return a diagnostic report alongside the unchanged decision.
+/// Unsafe custom selector shapes are redacted; no prompt, credentials or reply are retained.
+pub async fn route_subagent_model_with_report(
+    cwd: &Path,
+    agent_dir: &Path,
+    task_prompt: &str,
+    parent_model: Option<&str>,
+    routing: &SubagentRoutingSettings,
+    session_id: Option<&str>,
+) -> (Option<SubagentRouteDecision>, SubagentRouteReport) {
+    let started = std::time::Instant::now();
+    let mut report = SubagentRouteReport::default();
+    let result = try_route(
+        cwd,
+        agent_dir,
+        task_prompt,
+        parent_model,
+        routing,
+        session_id,
+        &mut report,
+    )
+    .await;
+    report.latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(decision) => {
+            report.selected_tier = Some(decision.tier);
+            (Some(decision), report)
+        }
+        Err(failure) => {
+            report.fallback = Some(failure);
+            (None, report)
+        }
+    }
+}
+
+async fn try_route(
+    cwd: &Path,
+    agent_dir: &Path,
+    task_prompt: &str,
+    parent_model: Option<&str>,
+    routing: &SubagentRoutingSettings,
+    session_id: Option<&str>,
+    report: &mut SubagentRouteReport,
+) -> Result<SubagentRouteDecision, Fallback> {
     if !routing.enabled {
-        return None;
+        return Err(Fallback::Disabled);
     }
 
     let timeout_ms = routing.effective_timeout_ms();
@@ -1460,11 +1579,12 @@ pub async fn route_subagent_model(
             )
         }),
     )
-    .await
-    .ok()?
-    .ok()??;
+    .await?
+    .map_err(|_| Fallback::RequestFailed)?
+    .ok_or(Fallback::NoCandidates)?;
 
-    match plan.backend {
+    let result = match plan.backend {
+        RouterBackend::Unavailable => Err(Fallback::MissingConfig),
         RouterBackend::TypeSafe {
             base_url,
             api_key,
@@ -1477,6 +1597,7 @@ pub async fn route_subagent_model(
                 task_prompt,
                 &plan.candidates,
                 deadline,
+                report,
             )
             .await
         }
@@ -1487,10 +1608,14 @@ pub async fn route_subagent_model(
                 &plan.candidates,
                 session_id,
                 deadline,
+                report,
             )
             .await
         }
-    }
+    };
+    // Report preparation must not consume the backend's decision deadline.
+    report.set_candidates(&plan.candidates);
+    result
 }
 
 #[cfg(test)]
@@ -1983,6 +2108,7 @@ mod tests {
     #[tokio::test]
     async fn typesafe_endpoint_end_to_end_and_fail_open() {
         let candidates = sample_candidates();
+        let mut report = SubagentRouteReport::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1995,8 +2121,7 @@ mod tests {
             assert!(req
                 .to_ascii_lowercase()
                 .contains("authorization: bearer ts-test-key"));
-            let resp_body =
-                r#"{"answers":{"route":{"choice":"anthropic/claude-opus-4-6","confidence":0.95}}}"#;
+            let resp_body = r#"{"usage":{"input_tokens":12,"output_tokens":0},"answers":{"route":{"choice":"anthropic/claude-opus-4-6","confidence":0.95}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -2013,6 +2138,7 @@ mod tests {
             "Design the distributed lock protocol",
             &candidates,
             deadline,
+            &mut report,
         )
         .await
         .expect("end-to-end typesafe route");
@@ -2020,8 +2146,12 @@ mod tests {
 
         assert_eq!(decision.tier, SubagentTier::High);
         assert_eq!(decision.model.id, "claude-opus-4-6");
+        assert_eq!(report.fallback, None);
+        assert_eq!(report.router_input_tokens, Some(12));
+        assert_eq!(report.router_output_tokens, Some(0));
+        assert_eq!(report.router_cost_usd, None);
 
-        // Non-200 / unreachable endpoint fails open cleanly to None.
+        // The caller distinguishes an unavailable provider from an exhausted budget.
         let fail_open = route_via_typesafe_endpoint(
             "http://127.0.0.1:1",
             "ts-test-key",
@@ -2029,11 +2159,45 @@ mod tests {
             "any task",
             &candidates,
             tokio::time::Instant::now() + Duration::from_millis(500),
+            &mut report,
         )
         .await;
-        assert!(fail_open.is_none());
+        assert_eq!(fail_open.unwrap_err(), Fallback::RequestFailed);
+
+        let expired = route_via_typesafe_endpoint(
+            "http://127.0.0.1:1",
+            "ts-test-key",
+            "jev-latest",
+            "any task",
+            &candidates,
+            tokio::time::Instant::now(),
+            &mut report,
+        )
+        .await;
+        assert_eq!(expired.unwrap_err(), Fallback::Timeout);
     }
 
+    #[test]
+    fn diagnostics_distinguish_a_tier_default_from_a_single_valid_candidate() {
+        let mut candidates = sample_candidates();
+        let mut another = candidates[2].clone();
+        another.tier = SubagentTier::Mid;
+        candidates.push(another);
+        let mut report = SubagentRouteReport::default();
+        parse_typesafe_reply(r#"{"answers":{"tier":"high"}}"#, &candidates, &mut report)
+            .expect("sole high candidate");
+        assert_eq!(report.fallback, None);
+        let decision = parse_typesafe_reply(
+            r#"{"answers":{"tier":"mid","pick_mid":"unknown"}}"#,
+            &candidates,
+            &mut report,
+        )
+        .expect("bad pick falls back within the chosen tier");
+        assert_eq!(decision.model.id, "claude-sonnet-4-6");
+        assert_eq!(report.fallback, Some(Fallback::FirstCandidate));
+        assert!(diagnostic_selector("custom/https://user:pass@host").is_none());
+        assert!(diagnostic_selector("custom/sk-secret").is_none());
+    }
 
     #[test]
     fn openrouter_decisions_prefix_and_url_normalize_cleanly() {

@@ -1,0 +1,1 @@
+- Ordinary subagents now start work while their parent is still active, without needing a blocking collect or waiting for the parent turn to end.

@@ -167,6 +167,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     })
                 })
                 .transpose()?;
+            let started = Instant::now();
             let admission = async {
                 this.assert_name_available(&name, identity.rlm_depth + 1)
                     .await?;
@@ -187,6 +188,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // unresolvable, then resolves through the ordinary
                 // child-model path so the allowlist still gates the selector.
                 let resolver = child_model_resolver(&this, &identity);
+                let mut selection = None;
                 let model = match request.kind {
                     RlmSpawnKind::Decision => {
                         // The selector lookup loads settings synchronously
@@ -215,7 +217,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        resolver.subagent(mode.as_deref(), &request.prompt).await?
+                        let (model, source) = resolver
+                            .subagent_with_selection(mode.as_deref(), &request.prompt)
+                            .await?;
+                        selection = Some(source);
+                        model
                     }
                 };
                 let clamped_thinking = clamp_child_thinking(
@@ -316,6 +322,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 };
+                let trace = record.diagnostics().zip(selection).map(|(log, source)| {
+                    let registered = Instant::now();
+                    let active = this.parent_turn.borrow().running;
+                    log.spawned(&record, &identity, &source, started, active);
+                    (log, registered)
+                });
                 let record = Arc::new(Mutex::new(record));
                 this.children.lock().await.push(Arc::clone(&record));
                 this.refresh_running().await;
@@ -326,10 +338,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     model,
                     thinking.map(str::to_string),
                     cwd.to_string_lossy().to_string(),
+                    trace,
                 ))
             }
             .await;
-            let (record, created, model, resolved_thinking, resolved_cwd) = admission?;
+            let (record, created, model, resolved_thinking, resolved_cwd, trace) = admission?;
             this.emit_subagent_lifecycle(super::SubagentLifecycleEvent::Spawned {
                 parent_active_session_id: this.parent_active_session_id.clone(),
                 parent_session_id: identity.session_id.clone(),
@@ -340,8 +353,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 thinking: resolved_thinking,
                 cwd: resolved_cwd,
             });
-            // The handle returns at registration. A positive collect can
-            // release this child before the parent turn boundary.
+            // Return at registration; the detached sender owns prompt admission.
             let watcher_this = Arc::clone(&this);
             let watcher_record = Arc::clone(&record);
             // TS `spawnMessage`: the kickoff rides prompt admission as
@@ -386,16 +398,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let child_active_session_id = created.active_session_id.clone();
             let child_session_file = created.session_file.clone();
             let child_log_id = child_id.clone();
-            // Capture the spawning turn before detaching. A normal mid-turn
-            // spawn waits for this boundary, unless a positive collect releases
-            // this child first. An idle parent has no turn to wait for. The
-            // refinement child never waits on the turn: the parent engine
-            // spawns it outside the model's turn (`/refine`, the boundary's
-            // `refine.run`, the compact round). Its prompt instead stays held
-            // until the parent records its flight and releases it
-            // (`release_child_prompt`), so its settle always finds the flight.
+            // An ordinary child can work as soon as it is registered. A parent
+            // turn can span many tool calls, including work parallel to this child.
+            // Keep the existing ordering for decision and factory tasks; refinement
+            // waits for explicit release after its parent records the flight.
             let refine_child = request.kind == RlmSpawnKind::Refine;
-            let spawning_turn = if refine_child {
+            let ordinary = request.kind == RlmSpawnKind::Subagent && request.factory.is_none();
+            let spawning_turn = if ordinary || refine_child {
                 None
             } else {
                 let turn = *this.parent_turn.borrow();
@@ -438,6 +447,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     drop(guard);
                     wake.await;
                 };
+                let sent = Instant::now();
+                let mut outcome = "admitted";
                 if let Err(error) = watcher_this
                     .prompt_child(
                         &child_active_session_id,
@@ -455,8 +466,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         &kickoff_row_id,
                     );
                     let retried = if landed {
+                        outcome = "confirmedOnDisk";
                         Ok(())
                     } else {
+                        outcome = "retried";
                         watcher_this
                             .prompt_child(
                                 &child_active_session_id,
@@ -467,6 +480,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     };
                     if let Err(retry_error) = retried {
                         drop(prompt_guard);
+                        if let Some((log, registered)) = trace {
+                            log.kickoff(registered, sent, "failed");
+                        }
                         eprintln!(
                             "pa-daemon: RLM child task prompt failed for {child_log_id}: {error:#}; retry failed: {retry_error:#}"
                         );
@@ -487,6 +503,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     .run
                     .apply(RunEvent::PromptAdmitted);
                 drop(prompt_guard);
+                if let Some((log, registered)) = trace {
+                    log.kickoff(registered, sent, outcome);
+                }
                 watcher_this.watch_child_settle(&watcher_record).await;
             });
             Ok(RlmSpawnHandle {
@@ -811,7 +830,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                                 let deleted = &matches[0];
                                 deleted_results.push(SupervisorChildSessions::deleted_collect_result(deleted));
                                 fresh_deletion |= !deleted.collected_settled.load(Ordering::SeqCst);
-                                collected.push(Arc::clone(&deleted.collected_settled));
+                                collected.push((
+                                    Arc::clone(&deleted.collected_settled),
+                                    deleted.diagnostics.clone(),
+                                    true,
+                                ));
                             }
                             _ => bail!(
                                 "RLM child selector \"{target}\" is ambiguous in the current parent session"
@@ -945,7 +968,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     if !record.refine_child {
                         record.notice_delivered = true;
                     }
-                    collected.push(Arc::clone(&record.run.collected_settled));
+                    collected.push((
+                        Arc::clone(&record.run.collected_settled),
+                        record.diagnostics(),
+                        false,
+                    ));
                 }
                 results.push(result);
             }
@@ -968,8 +995,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     results: settled_results,
                 });
             }
-            for flag in collected {
-                flag.store(true, Ordering::SeqCst);
+            for (flag, log, deleted) in collected {
+                if let (false, Some(log)) = (flag.swap(true, Ordering::SeqCst), log) {
+                    log.collected(deleted);
+                }
             }
             Ok(results)
         })
