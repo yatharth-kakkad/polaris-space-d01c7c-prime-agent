@@ -1,0 +1,1 @@
+- Verification probes now resolve against the active host contract before running, preventing a cached command from another branch from executing or passing under a different lock.

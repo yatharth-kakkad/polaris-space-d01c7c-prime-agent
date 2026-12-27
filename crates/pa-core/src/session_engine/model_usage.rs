@@ -16,6 +16,20 @@ pub struct ModelUsage {
     pub provider: String,
     pub model_id: String,
     pub usage: Usage,
+    /// Only present on stateless inference rows. Never includes prompts or replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<QueryAttempt>,
+}
+
+/// One billed provider attempt. Slots are zero-based across all chunks of one map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryAttempt {
+    pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
+    pub attempt: usize,
+    pub outcome: String,
 }
 
 /// The usage one model call billed. A provider can report token buckets while
@@ -38,6 +52,7 @@ impl ModelUsage {
             provider: provider.to_string(),
             model_id: model_id.to_string(),
             usage,
+            query: None,
         })
     }
 

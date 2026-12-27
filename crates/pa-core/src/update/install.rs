@@ -413,29 +413,29 @@ pub fn repair_missing_sidecars(root: &Path, link: &str, fallback_source: &str) -
             releases_dir.display()
         );
     }
-    let release_dir = releases_dir.join(release_directory_name(&parsed));
-    if !std::fs::symlink_metadata(&release_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+    let linked_release = releases_dir.join(release_directory_name(&parsed));
+    if !std::fs::symlink_metadata(&linked_release).is_ok_and(|meta| meta.file_type().is_dir()) {
         anyhow::bail!(
             "refusing to repair symlinked or missing release directory {}",
-            release_dir.display()
+            linked_release.display()
         );
     }
     for asset in RELEASE_ASSETS {
-        if !release_dir.join(asset).exists() {
+        if !linked_release.join(asset).exists() {
             anyhow::bail!(
                 "refusing to repair damaged release {}: {asset} is missing",
-                release_dir.display()
+                linked_release.display()
             );
         }
     }
     let mut repaired = false;
-    let sha_path = release_dir.join(".archive-sha256");
+    let sha_path = linked_release.join(".archive-sha256");
     if write_sidecar_if_missing(&sha_path, || format!("{}\n", parsed.sha256))
         .with_context(|| format!("write {}", sha_path.display()))?
     {
         repaired = true;
     }
-    let src_path = release_dir.join(".install-source");
+    let src_path = linked_release.join(".install-source");
     if write_sidecar_if_missing(&src_path, || {
         let inherited = read_installation(root, PREVIOUS_LAUNCHER)
             .ok()

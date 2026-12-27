@@ -25,6 +25,11 @@ OPENING = 'Your agent message was cleared from '
 ENDING = "'s queue before delivery: "
 
 
+def queue_lanes(queue):
+    # get_queue also reports worker identity and recovery state. Keep those in the wire capture.
+    return {lane: queue.get(lane) for lane in ('steering', 'followUp')}
+
+
 class Provider(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -160,7 +165,7 @@ def run_case(binary, root, long_name, observed):
                                'followUp': [USER]}, cleared
             empty = clients[1].call('get_queue', activeSessionId=receiver)
             observed['receiver_after_clear'] = empty
-            assert empty == {'steering': [], 'followUp': []}, empty
+            assert queue_lanes(empty) == {'steering': [], 'followUp': []}, empty
             queue = clients[0].call('get_queue', activeSessionId=source)
             deadline = time.monotonic() + LIMIT
             while not queue['steering'] and not queue['followUp']:

@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 
-from check_agent_bounce import Client, Provider
+from check_agent_bounce import Client, Provider, queue_lanes
 from lifecycle_lib import digest, env_for
 from lifecycle_lib import OwnedProcesses, TAG, finish
 
@@ -22,7 +22,7 @@ AGENT = 'QUEUE_PRIORITY_AGENT'
 
 
 def check_order(queue, agent_preview):
-    assert queue == {'steering': [EARLIER, EDITED, agent_preview], 'followUp': []}, queue
+    assert queue_lanes(queue) == {'steering': [EARLIER, EDITED, agent_preview], 'followUp': []}, queue
 
 
 def observe(binary, root, observed):
@@ -89,7 +89,7 @@ def observe(binary, root, observed):
         assert receiver.call('mutate_queued_message', activeSessionId=target, **reverse) == {'status': 'applied'}
         reverse_queue = receiver.call('get_queue', activeSessionId=target)
         observed['reverse_after'] = reverse_queue
-        assert reverse_queue == {'steering': [EARLIER, agent_preview],
+        assert queue_lanes(reverse_queue) == {'steering': [EARLIER, agent_preview],
             'followUp': ['QUEUE_REVERSE_EARLIER', 'QUEUE_REVERSE_EDITED']}, reverse_queue
         assert not provider.release.is_set(), 'held turn was released before observations'
         observed['behavior_verified'] = True

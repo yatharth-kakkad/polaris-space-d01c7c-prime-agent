@@ -361,7 +361,9 @@ fn create_over_a_dead_workers_file_launches_and_rebinds() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let _daemon = spawn_daemon(&socket, &agent_dir, None);
 
-    let script_path = write_script(&root, &["first scripted", "second scripted"]);
+    // The scripted engine cannot passivate. Run the session engine with a faux provider.
+    let script_path = root.join("script.json");
+    std::fs::write(&script_path, r#"{"engine":"faux"}"#).expect("write faux script");
     let create_config = json!({
         "cwd": root.to_string_lossy(),
         "sessionDir": agent_dir.join("sessions").to_string_lossy(),
@@ -372,7 +374,11 @@ fn create_over_a_dead_workers_file_launches_and_rebinds() {
     let (first_id, _created) = create_session(&mut first_pane, "c1", &create_config);
     first_pane.send_command(
         "a1",
-        &json!({ "type": "attach", "activeSessionId": first_id }),
+        &json!({
+            "type": "attach",
+            "activeSessionId": first_id,
+            "capabilities": ["attach_snapshot", "event_sequence", "idle_evict_attached"],
+        }),
     );
     let attached = first_pane.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
@@ -383,11 +389,26 @@ fn create_over_a_dead_workers_file_launches_and_rebinds() {
         .to_string();
     let session_file = session_file_of(&mut first_pane, &old_id, "s1");
 
-    // The worker dies (registry entry and descriptor gone): the binding is stale.
+    // Passivation retires the worker but keeps the pane subscribed. A kill archives it.
+    let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
+    let (_, worker) = pa_daemon::descriptor::load_descriptors(&descriptor_dir, &socket)
+        .into_iter()
+        .find(|(_, worker)| worker.root_active_session_id == old_id)
+        .expect("the attached worker's descriptor");
     let mut driver = Client::connect(&socket);
-    driver.send_command("k1", &json!({ "type": "kill", "activeSessionId": old_id }));
-    let killed = driver.read_response("k1");
-    assert_eq!(killed["success"], true, "kill failed: {killed}");
+    driver.send_command(
+        "passivate",
+        &json!({
+            "type": "worker_idle_passivation",
+            "workerToken": worker.authentication_token,
+            "idleMinutes": pa_core::settings::DEFAULT_IDLE_EVICTION_MINUTES,
+        }),
+    );
+    let passivated = driver.read_response("passivate");
+    assert_eq!(
+        passivated["success"], true,
+        "passivation failed: {passivated}"
+    );
 
     // The open of the superseded file succeeds and mints the successor binding.
     driver.send_command(

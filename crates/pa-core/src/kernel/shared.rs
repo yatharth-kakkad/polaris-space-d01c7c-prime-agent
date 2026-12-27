@@ -299,9 +299,7 @@ pub struct BackgroundCellOutcome {
     pub cell_id: String,
     pub reason: DetachReason,
     pub result: ExecuteResult,
-    /// True when a newer user `python_repl` cell started after this cell detached.
-    /// Idle sessions suppress stale wakes from superseded cells so they never
-    /// overwrite a newer completed final answer.
+    /// True only after a newer user cell succeeded in the foreground since detachment.
     pub superseded: bool,
 }
 

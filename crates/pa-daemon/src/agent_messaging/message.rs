@@ -266,6 +266,16 @@ impl LinkAgentMessageController {
             }
             DirectDelivery::Failed(error) => return Err(anyhow::anyhow!(error)),
         };
+        if let (Some(children), Some(AgentFamilyRelationship::Child)) =
+            (&self.children, receipt.receiver_role)
+        {
+            children.observe_parent_follow_up(
+                receipt
+                    .target_session_id
+                    .as_deref()
+                    .unwrap_or(&receipt.target),
+            );
+        }
         Ok(receipt)
     }
 

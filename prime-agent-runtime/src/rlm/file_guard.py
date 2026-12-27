@@ -278,7 +278,10 @@ def _get_cross_session_ignored_prefixes() -> tuple[str, ...]:
         return cached[1]
     candidates: list[str] = []
     try:
-        candidates.append(tempfile.gettempdir())
+        # The first gettempdir() creates a probe file. It is not a user edit
+        # and must not invalidate a check in progress.
+        with suppress():
+            candidates.append(tempfile.gettempdir())
     except Exception:
         pass
     try:

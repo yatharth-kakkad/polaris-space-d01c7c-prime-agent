@@ -395,8 +395,10 @@ mod tests {
 
     #[test]
     fn reasoning_budget_leaves_headroom_for_thoughts_and_title_text() {
-        assert!(AUTO_TITLE_REASONING_MAX_TOKENS >= 1_024);
-        assert!(AUTO_TITLE_REASONING_RETRY_MAX_TOKENS > AUTO_TITLE_REASONING_MAX_TOKENS);
+        const {
+            assert!(AUTO_TITLE_REASONING_MAX_TOKENS >= 1_024);
+            assert!(AUTO_TITLE_REASONING_RETRY_MAX_TOKENS > AUTO_TITLE_REASONING_MAX_TOKENS);
+        }
     }
 
     #[test]

@@ -727,7 +727,10 @@ pub async fn create_session_for_client(
         on_background_cell.as_ref(),
         python_cell_timeout_ms,
     );
+    // Invalidate in-flight checks synchronously, before the async ledger update.
+    let write_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let verify_file_activity: Option<crate::kernel::shared::FileActivityCallback> = {
+        let writes = Arc::clone(&write_epoch);
         let upstream = config.on_file_activity.clone();
         let verify_driver = Arc::clone(wiring.runtime.verification_driver());
         let verify_flag = wiring.runtime.has_verification_obligations_flag();
@@ -736,6 +739,7 @@ pub async fn create_session_for_client(
         let verify_telemetry = config.telemetry.as_ref().map(|t| t.client.clone());
         Some(Arc::new(move |activity| {
             if !activity.paths.is_empty() {
+                writes.fetch_add(1, std::sync::atomic::Ordering::Release);
                 let paths = activity.paths.clone();
                 let driver = Arc::clone(&verify_driver);
                 let flag = Arc::clone(&verify_flag);
@@ -747,7 +751,13 @@ pub async fn create_session_for_client(
                         let mutation = {
                             let mut d = driver.lock().await;
                             let mut s = session.lock().await;
-                            let res = d.observe_file_writes(&paths, Some(&mut s)).ok().flatten();
+                            let res = match d.observe_file_writes(&paths, Some(&mut s)) {
+                                Ok(result) => result,
+                                Err(error) => {
+                                    tracing::warn!(%error, "failed to persist verification invalidation");
+                                    None
+                                }
+                            };
                             flag.store(
                                 d.has_attention_items(),
                                 std::sync::atomic::Ordering::Relaxed,
@@ -755,30 +765,18 @@ pub async fn create_session_for_client(
                             res
                         };
                         if let Some(persisted) = mutation {
-                            if let Some(client) = telemetry {
-                                if let Some(state) = persisted.state.as_ref() {
-                                    pa_telemetry::VerificationUpdated {
-                                        action: pa_telemetry::VerificationAction::Invalidate,
-                                        status: Some(
-                                            pa_types::verification::ObligationStatus::Stale
-                                                .as_str(),
-                                        ),
-                                        scope: None,
-                                        total_obligations: state.counts.total as u64,
-                                        open_obligations: state.counts.open_count() as u64,
-                                        stale_obligations: state.counts.stale as u64,
-                                        challenge_runs: u64::from(state.challenge_runs),
-                                    }
-                                    .track(&client);
-                                }
+                            if let (Some(client), Some(state)) =
+                                (telemetry, persisted.state.as_ref())
+                            {
+                                crate::verification::telemetry_snapshot(
+                                    pa_telemetry::VerificationAction::Invalidate,
+                                    Some(pa_types::verification::ObligationStatus::Stale.as_str()),
+                                    /*scope*/ None,
+                                    Some(state),
+                                )
+                                .track(&client);
                             }
-                            let hook = hook_slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            if let Some(hook) = hook {
-                                hook(persisted);
-                            }
+                            super::runtime::notify_verification_mutation(&hook_slot, persisted);
                         }
                     });
                 }
@@ -1213,118 +1211,116 @@ pub async fn create_session_for_client(
         let passive_verify_flag = wiring.runtime.has_verification_obligations_flag();
         let passive_verify_hook = wiring.runtime.verification_mutation_hook_handle();
         let passive_verify_session = Arc::clone(&wiring.session);
-        let pending_repl_codes: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        // Match tool starts and receipts by ID. Only a completed check needs
+        // the ledger or session locks, never a streaming delta or ordinary read.
+        let pending = std::sync::Mutex::new(std::collections::HashMap::new());
         agent
             .subscribe(move |event, _signal| {
-                let spin_detector = std::sync::Arc::clone(&spin_detector);
+                use pa_agent::types::{AgentEvent, ToolResultContent};
+                use std::sync::atomic::Ordering;
+
+                if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                    spin_detector
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .reset();
+                }
+                let (id, result, is_error) = match event {
+                    AgentEvent::MessageEnd { message } if message.role() == "user" => {
+                        let is_autonomous = match &message {
+                            pa_agent::types::AgentMessage::Standard(
+                                pa_agent::types::Message::User(u),
+                            ) => match &u.content {
+                                pa_agent::types::UserContent::Text(s) => {
+                                    s.trim_start().starts_with("[autonomous-continuation")
+                                }
+                                pa_agent::types::UserContent::Parts(parts) => {
+                                    parts.iter().any(|p| match p {
+                                        pa_agent::types::UserPart::Text(tc) => tc
+                                            .text
+                                            .trim_start()
+                                            .starts_with("[autonomous-continuation"),
+                                        _ => false,
+                                    })
+                                }
+                            },
+                            _ => false,
+                        };
+                        if !is_autonomous {
+                            let driver = Arc::clone(&passive_verify_driver);
+                            return Box::pin(async move {
+                                driver.lock().await.begin_request();
+                                Ok(())
+                            });
+                        }
+                        return Box::pin(std::future::ready(Ok(())));
+                    }
+                    AgentEvent::ToolExecutionStart {
+                        tool_call_id,
+                        tool_name,
+                        mut args,
+                    } if tool_name == PYTHON_TOOL_NAME => {
+                        if let Some(serde_json::Value::String(code)) = args.get_mut("code") {
+                            let started = write_epoch.load(Ordering::Acquire);
+                            pending
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(tool_call_id, (std::mem::take(code), started));
+                        }
+                        return Box::pin(std::future::ready(Ok(())));
+                    }
+                    AgentEvent::ToolExecutionEnd {
+                        tool_call_id,
+                        tool_name,
+                        result,
+                        is_error,
+                    } if tool_name == PYTHON_TOOL_NAME => (tool_call_id, result, is_error),
+                    _ => return Box::pin(std::future::ready(Ok(()))),
+                };
+                let started = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&id);
+                let (Some((code, started)), Some(check)) = (started, result.details.get("check"))
+                else {
+                    return Box::pin(std::future::ready(Ok(())));
+                };
+                let is_error = is_error || result.details["status"] != "ok";
+                let mut output = String::new();
+                if is_error || check["passed"].as_bool() == Some(false) {
+                    for block in result.content {
+                        if let ToolResultContent::Text(tc) = block {
+                            if !output.is_empty() {
+                                output.push('\n');
+                            }
+                            output.push_str(&tc.text);
+                        }
+                    }
+                }
                 let verify_driver = Arc::clone(&passive_verify_driver);
                 let verify_flag = Arc::clone(&passive_verify_flag);
                 let verify_hook = Arc::clone(&passive_verify_hook);
                 let verify_session = Arc::clone(&passive_verify_session);
-                let pending_codes = Arc::clone(&pending_repl_codes);
+                let writes = Arc::clone(&write_epoch);
                 Box::pin(async move {
-                    if crate::tools::busy_wait::should_reset_spin_detector(&event) {
-                        spin_detector
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .reset();
-                    }
-                    match &event {
-                        pa_agent::types::AgentEvent::MessageEnd { message }
-                            if message.role() == "user" =>
-                        {
-                            let is_autonomous = match message {
-                                pa_agent::types::AgentMessage::Standard(
-                                    pa_agent::types::Message::User(u),
-                                ) => match &u.content {
-                                    pa_agent::types::UserContent::Text(s) => {
-                                        s.trim_start().starts_with("[autonomous-continuation")
-                                    }
-                                    pa_agent::types::UserContent::Parts(parts) => {
-                                        parts.iter().any(|p| match p {
-                                            pa_agent::types::UserPart::Text(tc) => tc
-                                                .text
-                                                .trim_start()
-                                                .starts_with("[autonomous-continuation"),
-                                            _ => false,
-                                        })
-                                    }
-                                },
-                                _ => false,
-                            };
-                            if !is_autonomous {
-                                verify_driver.lock().await.begin_request();
-                            }
+                    let mutation = {
+                        let mut driver = verify_driver.lock().await;
+                        let mut session = verify_session.lock().await;
+                        if started != writes.load(Ordering::Acquire) {
+                            return Ok(());
                         }
-                        pa_agent::types::AgentEvent::ToolExecutionStart {
-                            tool_call_id,
-                            tool_name,
-                            args,
-                        } if tool_name == "python_repl" => {
-                            if let Some(code) = args.get("code").and_then(serde_json::Value::as_str)
-                            {
-                                pending_codes
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .insert(tool_call_id.clone(), code.to_string());
-                            }
-                        }
-                        pa_agent::types::AgentEvent::ToolExecutionEnd {
-                            tool_call_id,
-                            tool_name,
-                            result,
+                        let receipt = driver.observe_repl_execution(
+                            &code,
+                            &output,
+                            &result.details["check"],
                             is_error,
-                        } if tool_name == "python_repl" => {
-                            let code = pending_codes
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(tool_call_id)
-                                .unwrap_or_default();
-                            let had_kernel_error = result
-                                .details
-                                .get("status")
-                                .and_then(serde_json::Value::as_str)
-                                == Some("error");
-                            let mut output = String::new();
-                            for block in &result.content {
-                                if let pa_agent::types::ToolResultContent::Text(tc) = block {
-                                    if !output.is_empty() {
-                                        output.push('\n');
-                                    }
-                                    output.push_str(&tc.text);
-                                }
-                            }
-                            let mutation = {
-                                let mut d = verify_driver.lock().await;
-                                let mut s = verify_session.lock().await;
-                                let res = d
-                                    .observe_repl_execution(
-                                        &code,
-                                        &output,
-                                        *is_error,
-                                        had_kernel_error,
-                                        Some(&mut s),
-                                    )
-                                    .ok()
-                                    .flatten();
-                                verify_flag.store(
-                                    d.has_attention_items(),
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                res
-                            };
-                            if let Some(persisted) = mutation {
-                                let hook = verify_hook
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .clone();
-                                if let Some(hook) = hook {
-                                    hook(persisted);
-                                }
-                            }
-                        }
-                        _ => {}
+                            Some(&mut session),
+                        )?;
+                        verify_flag.store(driver.has_attention_items(), Ordering::Relaxed);
+                        receipt
+                    };
+                    if let Some(persisted) = mutation {
+                        super::runtime::notify_verification_mutation(&verify_hook, persisted);
                     }
                     Ok(())
                 })
@@ -1372,6 +1368,7 @@ pub async fn create_session_for_client(
     session.set_usage_store(std::sync::Arc::clone(&wiring.usage_store));
     session.set_plan_driver(std::sync::Arc::clone(wiring.runtime.plan_driver()));
     session.set_verification_driver(std::sync::Arc::clone(wiring.runtime.verification_driver()));
+    session.verification_attention = Some(wiring.runtime.has_verification_obligations_flag());
     if let Some(pending_file_shifts) = pending_file_shifts {
         session.set_pending_file_shifts(pending_file_shifts);
     }

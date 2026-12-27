@@ -244,6 +244,15 @@ struct PublishedChildOutcome {
 }
 
 impl ChildRecord {
+    fn finish_run(&mut self) {
+        if !self.run.apply(RunEvent::Funnel) {
+            return;
+        }
+        if let Some(log) = self.diagnostics() {
+            log.settled(self);
+        }
+    }
+
     fn snapshot_value(&self) -> Value {
         let mut snapshot = json!({
             "id": self.rlm_child_id,
@@ -332,6 +341,7 @@ async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
 #[derive(Debug, Clone)]
 struct DeletedChild {
     rlm_child_id: String,
+    diagnostics: Option<diagnostics::Diagnostics>,
     collected_settled: Arc<std::sync::atomic::AtomicBool>,
     active_session_id: String,
     session_id: Option<String>,
@@ -450,8 +460,8 @@ struct SupervisorChildSessionsInner {
     /// Active `session`-mode skill triggers marked `inheritChildren: true`, forwarded
     /// into spawned children (`depth > 0`) via `DaemonCommand::Create`.
     inheritable_skill_triggers: std::sync::Mutex<Vec<pa_types::skill_triggers::SkillTriggerSpec>>,
-    /// Optional session-level subagent model override (`provider/id`); used
-    /// when `rlm.spawn` omits `model=`, falling back to `identity.model` when `None`.
+    /// Session selection for ordinary children: fixed model, Inherit, Auto, or
+    /// unset (use the routing settings). The child resolver enforces the allowlist.
     subagent_model: std::sync::Mutex<Option<String>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent
@@ -468,8 +478,7 @@ struct SupervisorChildSessionsInner {
     /// Delete-receipt tombstones: a deleted child's identity stays behind
     /// the registry so `collect` answers a just-deleted selector.
     deleted_children: std::sync::Mutex<std::collections::HashMap<String, DeletedChild>>,
-    /// The parent worker's turn boundary: prompts spawned mid-turn wait for
-    /// this boundary unless a positive collect releases that selected child.
+    /// Decision and factory prompts can wait for the parent turn boundary.
     parent_turn: tokio::sync::watch::Sender<ParentTurn>,
     /// The parent engine's child-settle hook (goal continuation resume).
     settle_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -796,8 +805,7 @@ impl SupervisorChildSessions {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
 
-    /// The worker started a parent turn: spawns admitted from here on hold
-    /// their task prompt until the boundary, unless a positive collect releases it.
+    /// Mark the turn for children that require ordered kickoff.
     pub fn notify_turn_started(&self) {
         self.inner
             .parent_turn
@@ -1460,7 +1468,7 @@ impl SupervisorChildSessionsInner {
     pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
         {
             let mut record = record.lock().await;
-            record.run.apply(RunEvent::Funnel);
+            record.finish_run();
             if !record.run.funnel_fired() {
                 return false;
             }
@@ -1760,6 +1768,7 @@ impl SupervisorChildSessionsInner {
     }
 }
 
+mod diagnostics;
 mod host;
 mod lifecycle;
 mod registry;

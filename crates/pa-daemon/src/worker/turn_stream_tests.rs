@@ -31,7 +31,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         eviction_blocking_client_ids: std::collections::HashSet::new(),
         abort_requested: false,
         turn_cancelled: false,
-        turn_completed: false,
+        turn_end: None,
         last_turn_error: None,
         last_user_refine_error: None,
         suppress_aborted_row: false,

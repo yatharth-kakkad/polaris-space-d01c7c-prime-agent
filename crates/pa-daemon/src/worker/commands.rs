@@ -1490,10 +1490,11 @@ fn stage_plan_driver(driver: &pa_core::plan::PlanDriver) -> pa_core::plan::PlanD
     let current = driver.current();
     let revision = driver.revision();
     let prior = (revision > 0 || current.is_some()).then(|| {
-        let (updated_at, updated_by) = current.as_ref().map_or(
-            (0, pa_types::plan::PlanUpdatedBy::User),
-            |plan| (plan.updated_at, plan.updated_by),
-        );
+        let (updated_at, updated_by) = current
+            .as_ref()
+            .map_or((0, pa_types::plan::PlanUpdatedBy::User), |plan| {
+                (plan.updated_at, plan.updated_by)
+            });
         pa_types::plan::PersistedPlanState {
             plan: current,
             revision,
@@ -1590,12 +1591,18 @@ mod bounce_text_tests {
             worker.plan_driver.lock().await.current().unwrap().items[0].content,
             "First step"
         );
-        assert!(event_rx.try_recv().is_err(), "must not broadcast plan_changed");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "must not broadcast plan_changed"
+        );
 
         let failed_clear = worker.dispatch("plan_clear", &json!({})).await;
         assert!(!failed_clear.success, "unpersisted plan_clear must fail");
         assert_eq!(worker.plan_driver.lock().await.revision(), initial_rev);
         assert!(worker.plan_driver.lock().await.current().is_some());
-        assert!(event_rx.try_recv().is_err(), "must not broadcast plan_changed");
+        assert!(
+            event_rx.try_recv().is_err(),
+            "must not broadcast plan_changed"
+        );
     }
 }

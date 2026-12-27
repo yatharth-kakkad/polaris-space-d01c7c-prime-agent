@@ -36,7 +36,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
 <!-- feature:attach-video -->
 - `attach_video(*paths: str) -> str`: loads short MP4/WebM clips directly into context if the agent's model declares video input, errors otherwise; only OpenAI-compatible chat-completions providers receive the video, others see a placeholder
 <!-- /feature -->
-- `rlm.end_turn()`: async; the sanctioned terminal programmatic call — returns the turn to the user; the turn ends when the batch's end-turn call finishes Ok (any other tool calls in the same message still execute first, one end-turn is enough, no further assistant response follows); background work keeps running after the turn returns, and the remaining jobs' completion notices collect the results; raises where the host does not support it, never a silent no-op
+- `rlm.end_turn()`: async handoff, not answer submission. It sends no reply and does not turn tool output into one. For a final answer, respond directly instead. One successful call ends the turn after the tool batch; background jobs continue and report completion. Raises if unavailable.
 <!-- feature:inbox -->
 - `rlm.inbox.read(sender: str | None = None, inbox_class: str | None = None, since_ms: int | None = None, before_ms: int | None = None, key: str | None = None) -> list[RLMInboxMessage]`: drains and returns the messages waiting in this session's inbox, oldest first; when traffic is low, an inbox notice shows one or two items in full and marks them read; otherwise it summarizes what waits; only available to daemon-backed sessions; each given filter narrows the read (exact `sender` of an agent message, exact `inbox_class`, exact `key` together with `inbox_class`, arrival time from `since_ms` inclusive to `before_ms` exclusive, in epoch milliseconds) and only the matching messages leave the inbox; read messages are gone from the inbox, so assign the result
 - `rlm.inbox.count() -> RLMInboxCount`: the waiting count, oldest arrival, and per-class counts, without draining
@@ -54,14 +54,14 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `classes: dict[str, int]`
 <!-- /feature -->
 - `rlm.bash_watchdog.status() -> dict` / `rlm.bash_watchdog.snooze(target: int | str | BashHandle | BashSnapshot, minutes: float = 10.0, *, reason: str = "") -> dict` / `rlm.bash_watchdog.resolve(target: int | str | BashHandle | BashSnapshot, *, note: str = "") -> dict`: synchronous; inspect or manage live/stalled background bash commands by `pid`, `activity_id`, or handle (see `BashHandle.snooze`/`.resolve_stall`)
-- `rlm.query(prompt: str, *, data=None, schema=None, system=None, max_tokens=None) -> Any`: fast stateless typed LLM call on the active model (no kernel boot, no tools, zero wakes) for structured extraction or sub-questions without polluting parent context.
-- `rlm.map(items, prompt, *, schema=None, max_concurrency=8) -> list`: parallel stateless `rlm.query` fan-out over `items` (bounded concurrency, input order preserved).
+- `rlm.query(prompt, data=None, *, schema=None, system=None, max_tokens=None, thinking=None, return_meta=False)`: one tool-free model call. Returns text or the schema-checked JSON value itself, including scalars. `return_meta=True` includes model and usage.
+- `rlm.map(items, prompt=None, *, schema=None, system=None, max_concurrency=8, max_tokens=None, thinking=None, return_meta=False)`: parallel queries in input order, with the same return types. Failed slots contain `{"ok": False, "error": ...}`.
 <!-- coordinator-only:start -->
 <!-- feature:ask -->
 - `rlm.ask(title: str, questions: list[dict] | dict | str | None = None, *, options=None, multi_select: bool = False, allow_other: bool = True, placeholder: str | None = None, timeout_s: float | None = None) -> dict`: ask 1-10 structured questions -> `{"answers", "custom", "dismissed"}` (plus `"reason"` on dismiss/timeout); mandatory instead of plain-text questions whenever you need blocking user input, a decision, a choice, or confirmation before proceeding (e.g., `await rlm.ask("Deploy", "Proceed with deploy?", options=["Yes", "No"])`)
 <!-- /feature -->
 - `rlm.plan.write(steps: list) -> dict` / `rlm.plan.advance(step: int | None = None) -> dict` / `rlm.plan.done(*steps: int, start_next: bool = False) -> dict` / `rlm.plan.start(*steps: int, complete_previous: bool = False) -> dict` / `rlm.plan.move_to(step: int) -> dict` / `rlm.plan.skip(*steps: int, reason: str | None = None) -> dict` / `rlm.plan.append(*steps, start: bool = False) -> dict` / `rlm.plan.insert(step: int, *steps, start: bool = False) -> dict` / `rlm.plan.insert_next(*steps, start: bool = False) -> dict` / `rlm.plan.edit(step: int, content: str, *, title: str | None = None, active_form: str | None = None, note: str | None = None) -> dict` / `rlm.plan.remove(*steps: int) -> dict` / `rlm.plan.show() -> dict | None` / `rlm.plan.clear() -> None`: session roadmap (1-24 steps; `active_form`, `note`, parallel `in_progress`; coordinator-only writes). For complex steps, use a short `title` (max 80 chars) with technical details in `content`. Write short, plain, conversational step names (3–8 words, understandable at a glance, never multi-clause technical essays or parenthetical lists). **Mandatory for any actionable work** (notifications fire per step where supported). `append`, `insert`, `insert_next` default to `pending`; `start=True` starts all new non-terminal steps. `insert_next` goes before the first pending step or appends.
-- `rlm.verify.status() -> dict` / `rlm.verify.expect(name: str, statement: str, *, check=None, watch=None) -> dict` / `rlm.verify.waive(name: str, reason: str) -> dict`: passive background verification tracks workspace edits, test/check outcomes, mock scope, and post-edit staleness automatically (coordinator-only writes, read-only `status()` in children).
+- `rlm.verify.status()` / `rlm.verify.expect(name, statement, *, check=None, watch=None, scope="real", run_now=False)` / `rlm.verify.run(name, check=None, *, scope=None)` / `rlm.verify.waive(name, reason)`: durable checks, watched edits, and explicit waivers. Coordinator writes; children read status only.
 <!-- coordinator-only:end -->
 <!-- child-only: - `rlm.plan.show() -> dict | None`: read-only access to the coordinator's session plan when available -->
 <!-- child-only: - `rlm.verify.status() -> dict`: read-only access to the coordinator's verification obligations when available -->
@@ -82,22 +82,23 @@ The harness occasionally delivers system runtime notifications (such as backgrou
 
 Spawning is optional and subject to the current depth limit. A root is at depth 0. A child runs one level deeper, with its own context and a short, meaningful name unique among its siblings. In inline print runs, children live only within the run.
 
-- `rlm.spawn(prompt: str, *, name: str, thinking: str | None = None, cwd: str | None = None, isolate: bool = False) -> RLMSpawnHandle`: admits a child and returns its handle immediately, not its answer; errors if the child cannot be started. Give it a distinct question or deliverable. Omit `model`: the host selects it from session settings (fixed, Inherit, or Auto). `handle.model` reports the resolved model. Thinking defaults to the parent's level subject to model support. `cwd` loads project context from an existing directory (relative to the session cwd if not absolute). Pass `isolate=True` to give the child its own ephemeral zero-pollution Git worktree or copy-on-write sandbox so parallel workers never clobber files (inspect/merge/cleanup via `rlm.sandbox.diff(handle)` / `rlm.sandbox.apply(handle)` / `rlm.sandbox.cleanup(handle)`). Request an explicit reply or an output file when needed; check settlement with `rlm.collect`.
-- `rlm.spawn_many(specs, *, max_concurrency: int = 8) -> list[RLMSpawnHandle]`: spawn a fan-out of children from a list of `{prompt, name, ...}` mappings (same kwargs as `rlm.spawn`; omit `model` in every spec), bounded by the concurrency semaphore and preserving input order; raises when any spec is invalid or any spawn fails
+- `rlm.spawn(prompt: str, *, name: str, thinking=None, subagent_effort=None, cwd=None, kind=None, isolate: bool = False) -> RLMSpawnHandle`: admits a child; use `rlm.collect` for results. Omit `model`: the host selects it. Thinking inherits the parent level subject to model support. Delegation effort steps down by default. Relative `cwd` resolves from the session working directory. `isolate=True` gives a temporary Git worktree or directory copy, not a security boundary. Use `rlm.sandbox.diff(handle)`, `rlm.sandbox.apply(handle)` or `rlm.sandbox.cleanup(handle)`.
+- `rlm.spawn_many(specs, *, max_concurrency=8) -> list[RLMSpawnHandle]`: accepts mappings with `prompt`, `name` and optional spawn arguments. Handles follow input order. On error, already admitted children may still run.
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
 - To rename a direct child with `rlm.rename`, pass its spawn handle, `list_subagents()` row, or session id as `session_id`, never its name. Names must be unique among siblings; a transcript line records the change.
-- `rlm.collect(targets=None, *, timeout_ms: int = 0, wait_any: bool = False) -> list[RLMChildResult]`: typed snapshots of direct children (status, settled flag, answer preview, error) without steering anyone; each row also carries optional per-child telemetry — `tool_uses`, `duration_ms`, `input_tokens`, `output_tokens`, `cost_usd`, and swarm-board `board_posts` — `None` where not reported; `timeout_ms=0` returns a non-blocking snapshot; a positive timeout blocks only this call until the children settle or the deadline passes; `wait_any=True` (with a positive timeout) returns as soon as the FIRST selected child settles instead of waiting for all of them
+- `rlm.collect(targets=None, *, timeout_ms=0, wait_any=False) -> list[RLMChildResult]`: snapshots direct children without steering them. Check `name` (`session_name`), `status`, `settled`, `answer` (`answer_text`), `answer_preview`, `error` and optional usage. A positive timeout waits for all, or with `wait_any=True` the first newly settled child; expiry returns current snapshots.
 - `RLMSpawnHandle`
   - `rlm_child_id: str`
   - `name: str`
   - `session_dir: Path`
   - `model: str`: provider/model, full resolved model name
+  - `sandbox_id: str | None` and `sandbox_dir: str | None`: set for isolated children
 - `RLMSubagent`
   - `rlm_child_id: str`
   - `active_session_id: str | None`
   - `session_id: str | None`
-  - `session_name: str`
+  - `session_name: str` (also `name`)
   - `session_dir: Path`
   - `status: Literal["running", "completed", "error"]`
   - rows may also carry activity detail, tool use count, duration, answer preview and the latest progress note where available

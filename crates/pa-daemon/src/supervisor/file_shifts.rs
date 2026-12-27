@@ -98,8 +98,9 @@ pub(crate) fn is_cross_session_ignored(path: &str) -> bool {
         return true;
     }
     let normalized = normalize_slashes(path);
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".pyc") || lower.ends_with(".pyo") {
+    if normalized.rsplit_once('.').is_some_and(|(_, suffix)| {
+        suffix.eq_ignore_ascii_case("pyc") || suffix.eq_ignore_ascii_case("pyo")
+    }) {
         return true;
     }
     if IGNORED_POSIX_PREFIXES
@@ -403,6 +404,28 @@ mod tests {
         assert!(!is_cross_session_ignored(
             "/workspace/worktree-b/src/lib.rs"
         ));
+    }
+
+    #[test]
+    fn ignore_filter_matches_bytecode_suffixes_case_insensitively() {
+        for path in [
+            "/workspace/src/cache.pyc",
+            "/workspace/src/cache.PyC",
+            "/workspace/src/cache.pyo",
+            "/workspace/src/cache.PyO",
+            "/workspace/src/.pYc",
+            "/workspace/src/.PYO",
+        ] {
+            assert!(is_cross_session_ignored(path), "{path}");
+        }
+        for path in [
+            "/workspace/src/cache.py",
+            "/workspace/src/cache.pyc/",
+            "/workspace/src/cache.pyc.bak",
+            "/workspace/src/cache.pycx",
+        ] {
+            assert!(!is_cross_session_ignored(path), "{path}");
+        }
     }
 
     #[test]

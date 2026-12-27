@@ -199,20 +199,13 @@ fn stale_active_id_rebinds_after_worker_replacement() {
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let _daemon = spawn_daemon(&socket, &agent_dir);
 
-    let script_path = root.join("script.json");
-    std::fs::write(
-        &script_path,
-        serde_json::json!({ "responses": [
-            { "text": "first scripted" },
-            { "text": "second scripted" },
-        ] })
-        .to_string(),
-    )
-    .expect("write script");
-    let create_config = serde_json::json!({
+    // The scripted engine cannot passivate. Run the first worker with a faux provider.
+    let idle_script = root.join("idle.json");
+    std::fs::write(&idle_script, r#"{"engine":"faux"}"#).expect("write faux script");
+    let mut create_config = serde_json::json!({
         "cwd": root.to_string_lossy(),
         "sessionDir": agent_dir.join("sessions").to_string_lossy(),
-        "script": script_path.to_string_lossy(),
+        "script": idle_script.to_string_lossy(),
     });
 
     let mut attached_client = Client::connect(&socket);
@@ -229,7 +222,11 @@ fn stale_active_id_rebinds_after_worker_replacement() {
         .to_string();
     attached_client.send_command(
         "a1",
-        &serde_json::json!({ "type": "attach", "activeSessionId": created_id }),
+        &serde_json::json!({
+            "type": "attach",
+            "activeSessionId": created_id,
+            "capabilities": ["attach_snapshot", "event_sequence", "idle_evict_attached"],
+        }),
     );
     let attached = attached_client.read_response("a1");
     assert_eq!(attached["success"], true, "attach failed: {attached}");
@@ -249,16 +246,39 @@ fn stale_active_id_rebinds_after_worker_replacement() {
         .expect("session file in stats")
         .to_string();
 
-    // Forced replacement: kill the worker (registry entry and descriptor
-    // gone), then re-open the same session file; the new worker mints a
-    // new active id over the same durable session.
+    // Passivation retires the worker but keeps the pane subscribed. A kill archives it.
+    let descriptor_dir = pa_daemon::descriptor::descriptor_dir(&agent_dir, &socket);
+    let (_, worker) = pa_daemon::descriptor::load_descriptors(&descriptor_dir, &socket)
+        .into_iter()
+        .find(|(_, worker)| worker.root_active_session_id == old_id)
+        .expect("the attached worker's descriptor");
     let mut driver = Client::connect(&socket);
     driver.send_command(
-        "k1",
-        &serde_json::json!({ "type": "kill", "activeSessionId": old_id }),
+        "passivate",
+        &serde_json::json!({
+            "type": "worker_idle_passivation",
+            "workerToken": worker.authentication_token,
+            "idleMinutes": pa_core::settings::DEFAULT_IDLE_EVICTION_MINUTES,
+        }),
     );
-    let killed = driver.read_response("k1");
-    assert_eq!(killed["success"], true, "kill failed: {killed}");
+    let passivated = driver.read_response("passivate");
+    assert_eq!(
+        passivated["success"], true,
+        "passivation failed: {passivated}"
+    );
+
+    // Reopen the same durable session with scripted responses for the two prompt routes.
+    let script_path = root.join("script.json");
+    std::fs::write(
+        &script_path,
+        serde_json::json!({ "responses": [
+            { "text": "first scripted" },
+            { "text": "second scripted" },
+        ] })
+        .to_string(),
+    )
+    .expect("write script");
+    create_config["script"] = serde_json::json!(script_path.to_string_lossy());
     driver.send_command(
         "c2",
         &serde_json::json!({

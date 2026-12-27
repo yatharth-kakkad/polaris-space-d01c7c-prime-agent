@@ -195,7 +195,7 @@ def run_case(binary, root, observation):
                     sock.close()
                     threading.Event().wait(0.025)
             assert client is not None, 'Daemon socket readiness deadline'
-            created = client.request({'type': 'create', 'config': {
+            created = client.request({'type': 'create', 'name': 'model-facts-fixture', 'config': {
                 'cwd': str(root), 'sessionDir': str(root / 'agent/sessions'),
                 'provider': 'fixture', 'model': 'facts-text'}})
             session_id = created.get('activeSessionId') or created.get('id')

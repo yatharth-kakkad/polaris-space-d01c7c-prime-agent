@@ -619,7 +619,7 @@ impl Worker {
             core.abort_requested = false;
             core.abort_suspended_queue = false;
             core.turn_cancelled = false;
-            core.turn_completed = false;
+            core.turn_end = None;
             core.last_turn_error = None;
             core.last_user_refine_error = None;
             // A fresh session starts live: the previous close ends with

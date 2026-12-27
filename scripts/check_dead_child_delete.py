@@ -52,7 +52,8 @@ def observe(binary, root, observed):
             stderr=subprocess.STDOUT, start_new_session=True)
         scope.register(daemon, command)
         control = Client(path, daemon)
-        created = control.call('create', config={'cwd': str(root), 'agentDir': str(root / 'agent'),
+        created = control.call('create', name='delete-fixture-parent', config={
+            'cwd': str(root), 'agentDir': str(root / 'agent'),
             'provider': 'parity-local', 'model': 'parity-1', 'telemetryDisabled': True})
         active = created.get('activeSessionId') or created.get('id')
         assert active, created

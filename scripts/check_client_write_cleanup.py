@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 
-from check_agent_bounce import Client, Provider, Handler, LIMIT
+from check_agent_bounce import Client, Provider, Handler, LIMIT, queue_lanes
 from lifecycle_lib import digest, env_for, stop
 
 FIRST = 'WRITE_CLEANUP_INITIAL_BUSY_TURN'
@@ -159,7 +159,7 @@ def run_case(binary, root, observed):
                   'provider': 'parity-local', 'model': 'parity-1',
                   'noExtensions': True, 'noSkills': True, 'noTools': True,
                   'noContextFiles': True, 'telemetryDisabled': True}
-        created = observer.call('create', config=config)
+        created = observer.call('create', name='write-cleanup-initial', config=config)
         active = created.get('activeSessionId') or created.get('id')
         assert active, created
         a = WireClient(path, process)
@@ -206,7 +206,7 @@ def run_case(binary, root, observed):
         provider.wait_for(SECOND)
         responses['settle_second_client'] = b.call('wait_for_idle', activeSessionId=active)
         responses['queue_after_drain'] = b.call('get_queue', activeSessionId=active)
-        assert responses['queue_after_drain'] == {'steering': [], 'followUp': []}, responses
+        assert queue_lanes(responses['queue_after_drain']) == {'steering': [], 'followUp': []}, responses
         observed['action_responses'] = responses
         observed['hello'] = observer.hello
         observed['provider_requests'] = provider.requests

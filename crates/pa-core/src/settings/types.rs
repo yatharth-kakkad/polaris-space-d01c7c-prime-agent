@@ -385,13 +385,17 @@ pub struct SubagentRoutingTiers {
     pub low: Vec<String>,
 }
 
-/// Opt-in task-aware model routing for `rlm.spawn` when no explicit `model` is passed.
+/// Task-aware child model routing. Auto opts in; an unset mode honors `enabled`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SubagentRoutingSettings {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(rename = "routerModel", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "routerModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub router_model: Option<String>,
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -421,7 +425,11 @@ pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub subagent_default_model: Option<String>,
-    #[serde(rename = "subagentRouting", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "subagentRouting",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub subagent_routing: Option<SubagentRoutingSettings>,
     pub update_channel: Option<UpdateChannel>,
     pub recent_models: Option<Vec<String>>,

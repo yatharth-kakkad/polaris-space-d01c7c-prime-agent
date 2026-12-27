@@ -693,7 +693,11 @@ async fn a_parent_rename_after_a_revival_and_second_passivation_reaches_the_chil
     let (mut fresh, _hello) = Client::connect(&socket);
     fresh.send_command(
         "revive-attach",
-        &json!({ "type": "attach", "activeSessionId": child_session_id }),
+        &json!({
+            "type": "attach",
+            "activeSessionId": child_session_id,
+            "capabilities": ["attach_snapshot", "event_sequence", "idle_evict_attached"],
+        }),
     );
     let revived = fresh.read_response("revive-attach");
     assert_eq!(

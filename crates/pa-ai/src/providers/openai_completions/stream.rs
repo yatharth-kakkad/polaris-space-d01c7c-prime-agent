@@ -786,7 +786,10 @@ fn handle_event(
         return Ok(());
     };
     if event.event.as_deref() == Some("error") {
-        let payload = chunk.get("error").filter(|e| e.is_object()).unwrap_or(&chunk);
+        let payload = chunk
+            .get("error")
+            .filter(|e| e.is_object())
+            .unwrap_or(&chunk);
         return Err(openai_stream_error(payload, response.headers.clone()));
     }
     if let Some(error) = chunk.get("error").filter(|error| error.is_object()) {

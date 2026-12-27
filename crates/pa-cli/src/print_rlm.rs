@@ -865,13 +865,13 @@ impl RlmSubagentHost for InlineHost {
                     config.agent_dir.join("models.json"),
                 );
                 let all: Vec<Model> = registry.get_all().to_vec();
-                let resolved = crate::print_runtime::resolve_cli_model_warning_to_stderr(
+                let outcome = crate::print_runtime::resolve_cli_model_warning_to_stderr(
                     /*cli_provider*/ None, &selector, &all,
                 );
-                if let Some(error) = resolved.error {
+                if let Some(error) = outcome.error {
                     return Err(anyhow::Error::msg(error));
                 }
-                let Some(model) = resolved.model else {
+                let Some(model) = outcome.model else {
                     return Err(anyhow::Error::msg("No matching model found."));
                 };
                 let thinking = pa_ai::models::clamp_thinking_level(&model, thinking);

@@ -286,7 +286,7 @@ fn abort_compaction_cancels_a_prompt_route_compact() {
     let mut client = Client::connect(&socket);
     client.send_command(
         "c1",
-        &json!({"type": "create", "config": {
+        &json!({"type": "create", "name": "manual-compaction", "config": {
             "cwd": dir.path().to_string_lossy(), "sessionDir": session_dir.to_string_lossy(),
             "provider": "prime-inference", "model": "mock-1"
         }}),
@@ -539,6 +539,7 @@ fn abort_compaction_mid_threshold_run_records_the_cancelled_outcome() {
         "c1",
         &json!({
             "type": "create",
+            "name": "threshold-abort",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),
@@ -880,6 +881,7 @@ fn wedged_worker_abort_acks_immediately_and_declares_terminal() {
         "c1",
         &json!({
             "type": "create",
+            "name": "wedged-worker-abort",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

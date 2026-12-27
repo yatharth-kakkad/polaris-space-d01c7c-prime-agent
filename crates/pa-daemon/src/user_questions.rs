@@ -880,7 +880,7 @@ mod tests {
         // verify either it queued or already delivered onto the session store.
         let woke = {
             let core = worker.core.lock().unwrap();
-            !core.steering.is_empty() || core.busy || core.turn_completed
+            !core.steering.is_empty() || core.busy || core.turn_end.is_some()
         };
         assert!(woke, "idle question resolution must wake the session");
 

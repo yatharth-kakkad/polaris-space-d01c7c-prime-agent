@@ -204,8 +204,9 @@ def run_case(binary, root, observation):
                                    start_new_session=True)
         try:
             client = Client(path, process)
-            created = client.request({'type': 'create', 'config': {'cwd': str(cwd),
-                'sessionDir': str(root / 'sessions'), 'provider': 'fixture', 'model': 'mcp-fixture'}})
+            created = client.request({'type': 'create', 'name': 'live-mcp-fixture', 'config': {
+                'cwd': str(cwd), 'sessionDir': str(root / 'sessions'),
+                'provider': 'fixture', 'model': 'mcp-fixture'}})
             active = created.get('activeSessionId') or created.get('sessionId') or created.get('id')
             assert active, created
             client.request({'type': 'attach', 'activeSessionId': active})

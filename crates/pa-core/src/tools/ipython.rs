@@ -87,6 +87,8 @@ pub struct ExecuteResult {
     /// the host marked the execution, and this result terminates the tool
     /// batch (the "turn ended" note on the tool-result text).
     pub ended_turn: bool,
+    /// Optional completed-check evidence from the kernel, not inferred from stdout.
+    pub check: Option<serde_json::Value>,
 }
 
 /// The wire form of one sent agent message (TS `KernelSentAgentMessage`):
@@ -429,11 +431,10 @@ fn background_cell_message(detached: &crate::kernel::shared::DetachedCell) -> St
     };
     format!(
         "{cause}; the cell was auto-backgrounded (cell {}) and keeps running — nothing was killed. \
-Answer the incoming message or continue the turn: a new cell can run while it waits at an await \
-point, but not while it runs synchronous code. Read the cell's results only after its completion notice arrives (the inbox carries it, or a full \
-session row when it carries rich output). The user can cancel \
-backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired, which may \
-lose unsnapshotted state.",
+Handle the incoming message or independent work. If only waiting, end this turn; don't schedule \
+sleeps, poll, or relaunch. New cells can run at await points, not during synchronous work. Read \
+results after the completion notice (inbox or a full session row for rich output). Cancelling a \
+cell that ignores interrupts retires the kernel and may lose unsnapshotted state.",
         detached.cell_id
     )
 }
@@ -609,6 +610,9 @@ pub async fn execute_ipython(
         "status": status,
         "kernelRestarted": kernel_restarted,
     });
+    if let Some(detached) = &r.detached {
+        details["detachedCellId"] = json!(detached.cell_id);
+    }
     if let Some(duration) = r.duration_ms {
         details["durationMs"] = json!(duration);
     }
@@ -628,6 +632,9 @@ pub async fn execute_ipython(
         details["backgroundOutput"] = json!(background);
     }
     settled_cell_details(&mut details, &r);
+    if let Some(check) = &r.check {
+        details["check"] = check.clone();
+    }
 
     // The flagged cell ends the turn: the batch rule terminates the run's
     // turn once every call in the message has executed.

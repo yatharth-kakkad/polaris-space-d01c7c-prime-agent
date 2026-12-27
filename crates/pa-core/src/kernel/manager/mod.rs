@@ -183,8 +183,8 @@ unsnapshotted state may be lost."
 
 /// `ExecuteResult` plus the raw fields of the request's `done` event (state ops).
 pub(crate) struct InternalExecuteResult {
-    result: ExecuteResult,
-    done_fields: Option<Value>,
+    pub(crate) result: ExecuteResult,
+    pub(crate) done_fields: Option<Value>,
 }
 
 impl InternalExecuteResult {
@@ -213,19 +213,14 @@ impl InternalExecuteResult {
         }
     }
 
-    /// The early return of a detached call: the cell keeps running; the
-    /// result carries the partial output so far and the detach marker.
-    fn detached(
-        started: Instant,
-        reason: crate::kernel::shared::DetachReason,
-        cell_id: String,
-        stdout: String,
-        stderr: String,
-    ) -> Self {
+    /// Snapshot the foreground result after closing end-turn admission. An
+    /// already accepted handoff belongs to this batch, not a later wake.
+    fn detached(execution: &ActiveExecution, reason: crate::kernel::shared::DetachReason) -> Self {
+        let buffers = lock(&execution.buffers);
         Self {
             result: ExecuteResult {
-                stdout,
-                stderr,
+                stdout: buffers.stdout.snapshot(execution.max_chars),
+                stderr: buffers.stderr.snapshot(execution.max_chars),
                 stdout_truncated: false,
                 stderr_truncated: false,
                 result: None,
@@ -236,11 +231,14 @@ impl InternalExecuteResult {
                 transcript_reads: None,
                 inbox_messages: None,
                 background_output: None,
-                ended_turn: false,
+                ended_turn: buffers.ended_turn,
                 status: ExecuteStatus::Ok,
                 error: None,
-                duration_ms: started.elapsed().as_millis() as u64,
-                detached: Some(crate::kernel::shared::DetachedCell { reason, cell_id }),
+                duration_ms: execution.started.elapsed().as_millis() as u64,
+                detached: Some(crate::kernel::shared::DetachedCell {
+                    reason,
+                    cell_id: execution.request_id.clone(),
+                }),
             },
             done_fields: None,
         }
@@ -497,9 +495,8 @@ pub(crate) struct Inner {
     /// Serializes `execute()` calls. A call that detached has released it, so
     /// a user cell can run beside the backgrounded one.
     execution_queue: tokio::sync::Mutex<()>,
-    /// Monotonic counter incremented when each non-internal user cell begins.
-    /// Used to tag late auto-backgrounded completions whose turn was superseded.
-    cell_exec_seq: std::sync::atomic::AtomicU64,
+    /// Successful foreground user cells, sampled when a cell detaches.
+    foreground_successes: std::sync::atomic::AtomicU64,
     shutdown_memo: Mutex<Option<Arc<MemoSlot>>>,
     rebootstrap_memo: Mutex<Option<Arc<MemoSlot>>>,
     flush_memo: Mutex<Option<Arc<MemoSlot>>>,
@@ -685,7 +682,7 @@ impl ReplKernelManager {
             child: Mutex::new(None),
             busy_notify: Notify::new(),
             execution_queue: tokio::sync::Mutex::new(()),
-            cell_exec_seq: std::sync::atomic::AtomicU64::new(0),
+            foreground_successes: std::sync::atomic::AtomicU64::new(0),
             shutdown_memo: Mutex::new(None),
             rebootstrap_memo: Mutex::new(None),
             flush_memo: Mutex::new(None),
@@ -977,6 +974,19 @@ impl ReplKernelManager {
         opts: ExecuteOptions,
         execution_timeout_ms: Option<u64>,
     ) -> anyhow::Result<ExecuteResult> {
+        Ok(self
+            .execute_with_fields(code, opts, execution_timeout_ms)
+            .await?
+            .result)
+    }
+
+    /// Retain the kernel's terminal receipt for the session tool, never for a detached snapshot.
+    pub(crate) async fn execute_with_fields(
+        &self,
+        code: &str,
+        opts: ExecuteOptions,
+        execution_timeout_ms: Option<u64>,
+    ) -> anyhow::Result<InternalExecuteResult> {
         self.wait_for_protocol_repair(opts.signal.as_ref()).await?;
         let result = self
             .enqueue_execute(code, opts, execution_timeout_ms)
@@ -988,7 +998,7 @@ impl ReplKernelManager {
         if result.result.status == ExecuteStatus::Ok && result.result.detached.is_none() {
             self.schedule_snapshot();
         }
-        Ok(result.result)
+        Ok(result)
     }
 
     /// Queue and run a cell, serializing against all other executions.

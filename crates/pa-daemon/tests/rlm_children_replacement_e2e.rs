@@ -661,14 +661,26 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
         .join(&child_id)
         .join(format!("{child_session_id}.jsonl"));
     let display_file = child_file.parent().unwrap().join("rlm-subagent.json");
-    if delay_ms > 0 {
-        wait_until(&mut client, Duration::from_secs(30), |client| {
+    let interrupted = if delay_ms > 0 {
+        // Registration alone does not prove the detached kickoff was admitted.
+        Some(wait_until(&mut client, Duration::from_secs(30), |client| {
             let rows = rlm_children_rows(client, "g-running", &parent_id);
-            rows.iter()
+            if !rows
+                .iter()
                 .any(|row| row["id"] == child_id && row["status"] == "running")
-                .then_some(())
-        });
-    }
+            {
+                return None;
+            }
+            client.send_command(
+                "child-running",
+                &json!({ "type": "get_state", "activeSessionId": child_session_id }),
+            );
+            let state = client.read_response("child-running");
+            (state["data"]["isStreaming"] == true).then_some(state)
+        }))
+    } else {
+        None
+    };
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let display: Value =
@@ -738,6 +750,50 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
         .expect("parent active session id")
         .to_string();
 
+    if let Some(previous) = interrupted {
+        // The held scripted response never accepted the task into the transcript.
+        // Only an explicit review may release it; the parent's ping cannot do that.
+        let queue = wait_until(&mut client, Duration::from_secs(30), |client| {
+            client.send_command(
+                "child-review",
+                &json!({ "type": "get_queue", "activeSessionId": child_session_id }),
+            );
+            let response = client.read_response("child-review");
+            (response["success"] == true).then_some(response)
+        });
+        let data = &queue["data"];
+        assert_eq!(data["recoveryReviewRequired"], true, "{queue}");
+        assert_ne!(
+            data["workerInstanceId"],
+            previous["data"]["workerInstanceId"]
+        );
+        assert!(
+            data["steering"]
+                .as_array()
+                .expect("steering")
+                .iter()
+                .any(|item| {
+                    item.as_str()
+                        .is_some_and(|text| text.contains("run the lane task"))
+                }),
+            "missing interrupted kickoff: {queue}"
+        );
+        assert_eq!(data["followUp"], json!([]));
+        let token = data["recoveryReviewToken"].as_str().expect("review token");
+        client.send_command(
+            "child-resume",
+            &json!({
+                "type": "resume_queue", "activeSessionId": child_session_id,
+                "recoveryReviewToken": token,
+            }),
+        );
+        let resumed = client.read_response("child-resume");
+        assert_eq!(
+            resumed["success"], true,
+            "reviewed resume failed: {resumed}"
+        );
+    }
+
     run_turn(
         &mut client,
         &new_parent_id,
@@ -788,6 +844,7 @@ fn restart_relists_child(delay_ms: u64, display_status: &str) {
     );
     let state = client.read_response("gs");
     assert_eq!(state["success"], true, "get_state failed: {state}");
+    assert_eq!(state["data"]["recoveryReviewRequired"], false, "{state}");
     assert_eq!(state["data"]["rlmChildId"], json!(child_id));
     assert_eq!(state["data"]["rlmDepth"], json!(1));
     assert_eq!(state["data"]["parentSessionPath"], json!(parent_file));

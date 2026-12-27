@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use pa_ai::models::{clamp_thinking_level, get_supported_thinking_levels, thinking_level_from_str};
 use pa_core::kernel::rlm_runtime::{find_rlm_model_matches, RlmModelInfo};
+use pa_core::session_engine::subagent_router::{
+    route_subagent_model_with_report, SubagentRouteReport,
+};
 
 /// Close matches listed in model-resolution errors.
 const MODEL_ERROR_SUGGESTION_LIMIT: usize = 3;
@@ -53,6 +56,19 @@ pub struct ChildModelResolver<'a> {
     pub telemetry: Option<&'a crate::model_allowlist::ModelRefusalTelemetry>,
 }
 
+/// How the final resolved selector was obtained. Only the Auto path contacts a router.
+#[derive(serde::Serialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub(crate) enum Selection {
+    Fixed,
+    Inherit,
+    Disabled,
+    Auto {
+        router: SubagentRouteReport,
+        fallback: Option<&'static str>,
+    },
+}
+
 impl ChildModelResolver<'_> {
     /// Resolve a trusted role or session selector, including parent inheritance.
     ///
@@ -94,13 +110,23 @@ impl ChildModelResolver<'_> {
     /// A bad fixed pin or disallowed parent fails admission. An unavailable
     /// routing decision falls back to the parent through the same final gate.
     pub async fn subagent(&self, mode: Option<&str>, prompt: &str) -> Result<String> {
+        Ok(self.subagent_with_selection(mode, prompt).await?.0)
+    }
+
+    pub(crate) async fn subagent_with_selection(
+        &self,
+        mode: Option<&str>,
+        prompt: &str,
+    ) -> Result<(String, Selection)> {
         let mode = mode.map(str::trim).filter(|s| !s.is_empty());
         match mode {
             Some(mode) if mode.eq_ignore_ascii_case("inherit") => {
-                return self.resolve(/*reference*/ None, "spawn", "subagent").await;
+                let model = self.resolve(None, "spawn", "subagent").await?;
+                return Ok((model, Selection::Inherit));
             }
             Some(selector) if !selector.eq_ignore_ascii_case("auto") => {
-                return self.resolve(Some(selector), "spawn", "subagent").await;
+                let model = self.resolve(Some(selector), "spawn", "subagent").await?;
+                return Ok((model, Selection::Fixed));
             }
             Some(_) | None => {}
         }
@@ -117,24 +143,42 @@ impl ChildModelResolver<'_> {
         })
         .await
         .context("the subagent routing settings task join failed")?;
-        if let Some(routing) = routing {
-            let decision = pa_core::session_engine::subagent_router::route_subagent_model(
-                self.cwd,
-                self.agent_dir,
-                prompt,
-                self.parent,
-                &routing,
-                self.session_id,
-            )
-            .await;
-            if let Some(decision) = decision {
-                let selector = format!("{}/{}", decision.model.provider, decision.model.id);
-                if let Ok(model) = self.resolve(Some(&selector), "spawn", "subagent").await {
-                    return Ok(model);
-                }
+        let Some(routing) = routing else {
+            let model = self.resolve(None, "spawn", "subagent").await?;
+            return Ok((model, Selection::Disabled));
+        };
+        let (decision, router) = route_subagent_model_with_report(
+            self.cwd,
+            self.agent_dir,
+            prompt,
+            self.parent,
+            &routing,
+            self.session_id,
+        )
+        .await;
+        let fallback = if let Some(decision) = decision {
+            let selector = format!("{}/{}", decision.model.provider, decision.model.id);
+            if let Ok(model) = self.resolve(Some(&selector), "spawn", "subagent").await {
+                return Ok((
+                    model,
+                    Selection::Auto {
+                        router,
+                        fallback: None,
+                    },
+                ));
             }
-        }
-        self.resolve(/*reference*/ None, "spawn", "subagent").await
+            "modelRejected"
+        } else {
+            "noDecision"
+        };
+        let model = self.resolve(None, "spawn", "subagent").await?;
+        Ok((
+            model,
+            Selection::Auto {
+                router,
+                fallback: Some(fallback),
+            },
+        ))
     }
 }
 

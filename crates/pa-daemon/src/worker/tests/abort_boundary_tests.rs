@@ -493,6 +493,11 @@ async fn abort_and_clear_queue_suspends_plain_prompts() {
 /// and the settle clears the admission.
 #[tokio::test]
 async fn cancel_owned_admission_aborts_the_running_prompt() {
+    // Keep the large command future out of both the test and its two waiter tasks.
+    async fn dispatch(worker: &Worker, command: &str, payload: &Value) -> DaemonResponse {
+        Box::pin(worker.dispatch(command, payload)).await
+    }
+
     let dir = std::env::temp_dir().join(format!("pa-worker-cancel-owned-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = WorkerConfig {
@@ -507,27 +512,27 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         script: Some(json!({ "responses": [{ "text": "held reply", "delayMs": 60000 }] })),
     };
     let worker = Arc::new(Worker::new(config, None));
-    let created = worker
-        .dispatch(
-            "create",
-            &json!({ "noSession": true, "cwd": "/tmp", "name": "cancel-owned" }),
-        )
-        .await;
+    let created = dispatch(
+        &worker,
+        "create",
+        &json!({ "noSession": true, "cwd": "/tmp", "name": "cancel-owned" }),
+    )
+    .await;
     assert!(created.success, "create failed: {created:?}");
     let mut subscription = worker.events.subscribe();
     let wait = tokio::spawn({
         let worker = Arc::clone(&worker);
         async move {
-            worker
-                .dispatch(
-                    "prompt_and_wait",
-                    &json!({
-                        "activeSessionId": "cancel-owned-session",
-                        "message": "go",
-                        "admissionId": "adm-1",
-                    }),
-                )
-                .await
+            dispatch(
+                &worker,
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "cancel-owned-session",
+                    "message": "go",
+                    "admissionId": "adm-1",
+                }),
+            )
+            .await
         }
     });
     // The turn commits its admission before it emits `agent_start`.
@@ -545,16 +550,16 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
     let queued_wait = tokio::spawn({
         let worker = Arc::clone(&worker);
         async move {
-            worker
-                .dispatch(
-                    "prompt_and_wait",
-                    &json!({
-                        "activeSessionId": "cancel-owned-session",
-                        "message": "queued behind the held turn",
-                        "admissionId": "adm-2",
-                    }),
-                )
-                .await
+            dispatch(
+                &worker,
+                "prompt_and_wait",
+                &json!({
+                    "activeSessionId": "cancel-owned-session",
+                    "message": "queued behind the held turn",
+                    "admissionId": "adm-2",
+                }),
+            )
+            .await
         }
     });
     // The queued prompt has been accepted while its response waits on the
@@ -571,59 +576,55 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         "activeSessionId": "cancel-owned-session",
         "admissionId": "adm-2",
     });
-    let queued_owned = worker
-        .dispatch("cancel_prompt_admission", &queued_cancel)
-        .await;
+    let queued_owned = dispatch(&worker, "cancel_prompt_admission", &queued_cancel).await;
     assert_eq!(
         queued_owned.data,
         Some(json!({ "status": "owned" })),
         "{queued_owned:?}"
     );
     // Without cancelOwned, the queued prompt remains queued.
-    let queue = worker.dispatch("get_queue", &json!({})).await;
+    let queue = dispatch(&worker, "get_queue", &json!({})).await;
     assert!(serde_json::to_string(&queue.data)
         .unwrap()
         .contains("queued behind the held turn"));
-    let queued_removed = worker
-        .dispatch(
-            "cancel_prompt_admission",
-            &json!({"activeSessionId": "cancel-owned-session", "admissionId": "adm-2", "cancelOwned": true}),
-        )
-        .await;
+    let queued_removed = dispatch(
+        &worker,
+        "cancel_prompt_admission",
+        &json!({"activeSessionId": "cancel-owned-session", "admissionId": "adm-2", "cancelOwned": true}),
+    )
+    .await;
     assert_eq!(
         queued_removed.data,
         Some(json!({ "status": "owned" })),
         "{queued_removed:?}"
     );
-    let cleared_queued = worker
-        .dispatch("cancel_prompt_admission", &queued_cancel)
-        .await;
+    let cleared_queued = dispatch(&worker, "cancel_prompt_admission", &queued_cancel).await;
     assert_eq!(cleared_queued.data, Some(json!({ "status": "unknown" })));
     // clear_queue withdraws the drained row: its admission clears with it (TS clearAdmission).
-    let queued_three = worker
-        .dispatch(
-            "prompt",
-            &json!({
-                "activeSessionId": "cancel-owned-session",
-                "message": "cleared by clear_queue",
-                "admissionId": "adm-3",
-            }),
-        )
-        .await;
+    let queued_three = dispatch(
+        &worker,
+        "prompt",
+        &json!({
+            "activeSessionId": "cancel-owned-session",
+            "message": "cleared by clear_queue",
+            "admissionId": "adm-3",
+        }),
+    )
+    .await;
     assert!(
         queued_three.success,
         "queued adm-3 failed: {queued_three:?}"
     );
     assert!(
-        worker.dispatch("clear_queue", &json!({})).await.success,
+        dispatch(&worker, "clear_queue", &json!({})).await.success,
         "clear_queue failed"
     );
-    let drained_cancel = worker
-        .dispatch(
-            "cancel_prompt_admission",
-            &json!({"activeSessionId": "cancel-owned-session", "admissionId": "adm-3"}),
-        )
-        .await;
+    let drained_cancel = dispatch(
+        &worker,
+        "cancel_prompt_admission",
+        &json!({"activeSessionId": "cancel-owned-session", "admissionId": "adm-3"}),
+    )
+    .await;
     assert_eq!(
         drained_cancel.data,
         Some(json!({ "status": "unknown" })),
@@ -638,12 +639,12 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
     // exists in the registry, but this different turn is now running.
     worker.register_prompt_admission("stale-owned", None);
     assert!(worker.prompt_admissions.commit("stale-owned"));
-    let stale = worker
-        .dispatch(
-            "cancel_prompt_admission",
-            &json!({"activeSessionId": "cancel-owned-session", "admissionId": "stale-owned", "cancelOwned": true}),
-        )
-        .await;
+    let stale = dispatch(
+        &worker,
+        "cancel_prompt_admission",
+        &json!({"activeSessionId": "cancel-owned-session", "admissionId": "stale-owned", "cancelOwned": true}),
+    )
+    .await;
     assert_eq!(stale.data, Some(json!({ "status": "owned" })));
     assert!(
         !worker.core.lock().unwrap().abort_requested,
@@ -654,12 +655,12 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         "admissionId": "adm-1",
         "cancelOwned": true,
     });
-    let owned = worker.dispatch("cancel_prompt_admission", &cancel).await;
+    let owned = dispatch(&worker, "cancel_prompt_admission", &cancel).await;
     assert_eq!(owned.data, Some(json!({ "status": "owned" })), "{owned:?}");
     wait.await.unwrap();
-    let idle = worker.dispatch("wait_for_idle", &json!({})).await;
+    let idle = dispatch(&worker, "wait_for_idle", &json!({})).await;
     assert!(idle.success, "never went idle: {idle:?}");
-    let messages = worker.dispatch("get_messages", &json!({})).await;
+    let messages = dispatch(&worker, "get_messages", &json!({})).await;
     let messages = serde_json::to_string(&messages.data).unwrap();
     assert!(
         !messages.contains("queued behind the held turn"),
@@ -669,7 +670,7 @@ async fn cancel_owned_admission_aborts_the_running_prompt() {
         !messages.contains("held reply"),
         "the turn ran to the end: {messages}"
     );
-    let cleared = worker.dispatch("cancel_prompt_admission", &cancel).await;
+    let cleared = dispatch(&worker, "cancel_prompt_admission", &cancel).await;
     assert_eq!(
         cleared.data,
         Some(json!({ "status": "unknown" })),

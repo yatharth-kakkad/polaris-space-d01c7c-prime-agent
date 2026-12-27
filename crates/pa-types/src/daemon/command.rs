@@ -1552,8 +1552,6 @@ mod tests {
         rt::<DaemonCommand>(
             r#"{"type":"set_subagent_model","activeSessionId":"s1","model":"anthropic/claude-sonnet-4-6"}"#,
         );
-        rt::<DaemonCommand>(
-            r#"{"type":"set_subagent_model","activeSessionId":"s1","model":null}"#,
-        );
+        rt::<DaemonCommand>(r#"{"type":"set_subagent_model","activeSessionId":"s1","model":null}"#);
     }
 }

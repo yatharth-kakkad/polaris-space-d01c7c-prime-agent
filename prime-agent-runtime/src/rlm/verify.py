@@ -1,21 +1,12 @@
-"""Native durable verification obligations and clean-room challenge API (`rlm.verify`).
+"""Verification contracts and opt-in clean-room challenges (``rlm.verify``).
 
-Backed by the Prime Agent host's `verify_*` host requests, which persist
-tamper-evident obligation ledgers (`session_verification_state`) durably across
-compaction and broadcast `verification_changed` daemon events.
+``expect`` declares a durable obligation. ``run`` executes the registered
+probe, or accepts the same probe again after a kernel restart. The host stores
+the probe identity and watches, not executable Python. ``record`` cannot pass
+a locked check. ``status`` checks watched digests; ``waive`` records a reason.
 
-Three composable primitives:
-1. Immutable acceptance contracts (`expect`, `run`, `record`, `waive`, `status`):
-   lock requirements and probes before editing, catch silent test weakening,
-   separate real-runtime checks from mocks, and invalidate passing checks when
-   watched files change.
-2. Single-shot blind clean-room challenge (`challenge`):
-   spawns a fresh child given the raw spec and either a proposed test contract
-   or candidate artifact(s), without the author's reasoning, to find concrete
-   counterexamples or spec ambiguities. Challenges are bounded per
-   obligation/session so agents never get stuck in ping-pong loops.
-3. Competing implementations (`branch`) checked directly by the runtime,
-   returning child-only patches and execution receipts rather than prose.
+``challenge`` starts a bounded independent review only when explicitly called.
+A review is not a passing execution receipt.
 """
 
 from __future__ import annotations
@@ -27,15 +18,40 @@ import os
 import re
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-CheckFn = Callable[[], Any] | Callable[[], Awaitable[Any]]
+# Task-local: probes wait for actual command exits and cannot delegate a verdict.
+_in_probe = ContextVar("rlm_in_probe", default=False)
 
-# Session-local probe registry: obligation_id -> (check_callable_or_cmd, watch_files, probe_hash)
-_LOCAL_PROBES: dict[str, tuple[Any, list[str], str]] = {}
-# Session-local watch paths for obligations declared without an inline check
-_LOCAL_WATCH: dict[str, list[str]] = {}
+CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
+
+# The host owns the active contract (existence, watches, probeHash).
+# Python caches only local executables keyed by obligation id and probeHash.
+_LOCAL_PROBES: dict[str, dict[str, str | CheckFn]] = {}
+
+
+def _cache_probe(key: str, probe_hash: str | None, check: str | CheckFn | None) -> None:
+    if check is not None and probe_hash:
+        _LOCAL_PROBES.setdefault(key, {})[probe_hash] = check
+
+
+async def _contract(key: str) -> tuple[list[str], str | None]:
+    """Read the active, non-waived obligation contract from the host."""
+    from . import host_request
+
+    state = await host_request("verify_get", {})
+    for item in state.get("obligations", ()):
+        if item.get("id") == key and item.get("status") != "waived":
+            return list(item.get("watchFiles", [])), item.get("probeHash")
+    raise ValueError(f"No active verification obligation {key!r}.")
+
+
+def _obligation_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must be a non-empty string.")
+    return name.strip()
 
 
 def _normalize_watch(watch: str | Sequence[str] | None) -> list[str]:
@@ -92,9 +108,10 @@ def _digest_files(watch_files: Sequence[str]) -> str | None:
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         try:
-            data = p.read_bytes()
+            with p.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").digest()
             h.update(b"F:")
-            h.update(hashlib.sha256(data).digest())
+            h.update(digest)
         except OSError:
             h.update(b"M")
         h.update(b"\n")
@@ -124,14 +141,15 @@ async def expect(
     """
     from . import host_request
 
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("name must be a non-empty string.")
+    key = _obligation_name(name)
     if not isinstance(statement, str) or not statement.strip():
         raise ValueError("statement must be a non-empty string.")
+    if run_now and check is None:
+        raise ValueError("run_now=True requires check to be provided.")
     watch_files = _normalize_watch(watch)
     probe_hash = _hash_probe(check) if check is not None else None
     payload: dict[str, Any] = {
-        "id": name.strip(),
+        "id": key,
         "statement": statement.strip(),
         "scope": scope,
         "watchFiles": watch_files,
@@ -139,16 +157,27 @@ async def expect(
     if probe_hash is not None:
         payload["probeHash"] = probe_hash
     state = await host_request("verify_declare", payload)
-    key = name.strip()
-    if check is not None and probe_hash is not None:
-        _LOCAL_PROBES[key] = (check, watch_files, probe_hash)
-    if watch_files:
-        _LOCAL_WATCH[key] = watch_files
+    _cache_probe(key, probe_hash, check)
     if run_now:
-        if check is None:
-            raise ValueError("run_now=True requires check to be provided.")
         return await run(key, scope=scope)
     return state
+
+
+async def _submit_receipt(
+    key: str, *, passed: bool, observation: str, had_traceback: bool,
+    scope: str | None, digest: str | None, probe_hash: str | None = None,
+) -> dict[str, Any]:
+    from . import host_request
+
+    payload: dict[str, Any] = {"id": key, "passed": passed, "hadTraceback": had_traceback}
+    if probe_hash is not None:
+        payload["probeHash"] = probe_hash
+    payload["observation"] = observation
+    if scope is not None:
+        payload["scope"] = scope
+    if digest is not None:
+        payload["artifactDigest"] = digest
+    return await host_request("verify_record", payload)
 
 
 async def run(
@@ -157,84 +186,59 @@ async def run(
     *,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    """Execute a locked verification probe (Python callable or shell command) and record its receipt."""
+    """Run a locked shell command or local callable returning bool or raising on failure.
+
+    Generate model inputs separately. A callable may return None after assertions.
+    """
     from . import bash as rlm_bash
-    from . import host_request
 
-    key = name.strip() if isinstance(name, str) else ""
-    if not key:
-        raise ValueError("name must be a non-empty string.")
+    key = _obligation_name(name)
+    watch_files, locked = await _contract(key)
+    registered = _LOCAL_PROBES.get(key, {}).get(locked) if locked else None
+    active_check = registered if check is None else check
+    if active_check is None:
+        raise ValueError(f"No check registered in this kernel for obligation '{key}'; pass check=...")
+    probe_hash = _hash_probe(active_check)
+    if locked and probe_hash != locked:
+        raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
 
-    stored = _LOCAL_PROBES.get(key)
-    watch_files = list(stored[1]) if stored is not None else list(_LOCAL_WATCH.get(key, []))
-    if check is None:
-        if stored is None:
-            raise ValueError(
-                f"No check registered in this kernel for obligation '{key}'; pass check=..."
-            )
-        active_check = stored[0]
-        probe_hash = stored[2]
-    else:
-        active_check = check
-        probe_hash = _hash_probe(check)
-
-    passed = False
+    before = _digest_files(watch_files)
     had_traceback = False
-    observation = ""
-
-    if isinstance(active_check, str):
-        wrapped = _wrap_shell_command(active_check)
-        res = await rlm_bash(wrapped)
-        exit_code = getattr(res, "exit_code", None)
-        output = str(getattr(res, "output", "") or "").strip()
-        tail = output[-200:] if len(output) > 200 else output
-        if exit_code is None:
-            passed = False
-            observation = f"command still running / timed out: {tail}"
-        elif exit_code == 0:
-            passed = True
-            observation = f"exit 0{(': ' + tail) if tail else ''}"
-        else:
-            passed = False
-            observation = f"exit {exit_code}{(': ' + tail) if tail else ''}"
-    elif callable(active_check):
-        try:
-            result = active_check()
-            if inspect.isawaitable(result):
-                result = await result
-            if result is False:
+    token = _in_probe.set(True)
+    try:
+        if isinstance(active_check, str):
+            res = await rlm_bash(_wrap_shell_command(active_check))
+            tail = res.output.strip()[-200:]
+            passed = res.exit_code == 0
+            observation = f"exit {res.exit_code}{(': ' + tail) if tail else ''}"
+        elif callable(active_check):
+            try:
+                result = active_check()
+                if inspect.isawaitable(result):
+                    result = await result
+                if result is not None and not isinstance(result, bool):
+                    raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
+                passed = result is not False
+                observation = "ok" if passed else "check returned False"
+            except Exception as exc:
                 passed = False
-                observation = "check returned False"
-            else:
-                passed = True
-                observation = "ok" if result in (None, True) else str(result)[:200]
-        except BaseException as exc:  # noqa: BLE001 - capture assertion/runtime check failures
-            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-                raise
-            passed = False
-            had_traceback = True
-            tb_last = traceback.format_exception_only(type(exc), exc)[-1].strip()
-            observation = tb_last[:220]
-    else:
-        raise TypeError("check must be a shell command string or a zero-argument callable.")
+                had_traceback = True
+                observation = traceback.format_exception_only(type(exc), exc)[-1].strip()[:220]
+        else:
+            raise TypeError("check must be a shell command string or a zero-argument callable.")
+    finally:
+        _in_probe.reset(token)
 
     digest = _digest_files(watch_files)
-    payload: dict[str, Any] = {
-        "id": key,
-        "passed": passed,
-        "hadTraceback": had_traceback,
-        "probeHash": probe_hash,
-        "observation": observation,
-    }
-    if scope is not None:
-        payload["scope"] = scope
-    if digest is not None:
-        payload["artifactDigest"] = digest
-
-    state = await host_request("verify_record", payload)
-    # Keep local probe cache in sync once host accepted the probe hash.
-    if key not in _LOCAL_PROBES:
-        _LOCAL_PROBES[key] = (active_check, watch_files, probe_hash)
+    if passed and before != digest:
+        passed = False
+        observation = "Watched files changed during the check; rerun on the final revision."
+    state = await _submit_receipt(
+        key, passed=passed, observation=observation, had_traceback=had_traceback,
+        scope=scope, digest=digest, probe_hash=probe_hash,
+    )
+    # Cache only a probe the host accepted.
+    _cache_probe(key, probe_hash, active_check)
     return state
 
 
@@ -246,36 +250,33 @@ async def record(
     scope: str | None = None,
     had_traceback: bool = False,
 ) -> dict[str, Any]:
-    """Record a verification outcome observed from an external tool (e.g. Lean, pytest, cargo)."""
-    from . import host_request
-
+    """Record an external result. Passing a locked probe requires run(), not a manual verdict."""
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
-    key = name.strip() if isinstance(name, str) else ""
-    if not key:
-        raise ValueError("name must be a non-empty string.")
-    watch_files = _LOCAL_WATCH.get(key) or (
-        _LOCAL_PROBES[key][1] if key in _LOCAL_PROBES else []
+    key = _obligation_name(name)
+    watch_files, _ = await _contract(key)
+    return await _submit_receipt(
+        key, passed=passed, observation=str(observation or ""), had_traceback=bool(had_traceback),
+        scope=scope, digest=_digest_files(watch_files),
     )
-    digest = _digest_files(watch_files)
-    payload: dict[str, Any] = {
-        "id": key,
-        "passed": passed,
-        "hadTraceback": bool(had_traceback),
-        "observation": str(observation or ""),
-    }
-    if scope is not None:
-        payload["scope"] = scope
-    if digest is not None:
-        payload["artifactDigest"] = digest
-    return await host_request("verify_record", payload)
 
 
 async def waive(name: str, reason: str) -> dict[str, Any]:
     """Explicitly waive an obligation with an audited reason (cannot silently delete/weaken)."""
     from . import host_request
 
-    return await host_request("verify_waive", {"id": name.strip(), "reason": reason.strip()})
+    key = _obligation_name(name)
+    state = await host_request("verify_waive", {"id": key, "reason": reason.strip()})
+    item = next((o for o in state.get("obligations", ()) if o.get("id") == key), None)
+    if item and item.get("probeHash"):
+        entries = _LOCAL_PROBES.get(key)
+        if entries is not None:
+            entries.pop(item["probeHash"], None)
+            if not entries:
+                _LOCAL_PROBES.pop(key, None)
+    else:
+        _LOCAL_PROBES.pop(key, None)
+    return state
 
 
 async def invalidate(*paths: str) -> dict[str, Any]:
@@ -288,24 +289,20 @@ async def invalidate(*paths: str) -> dict[str, Any]:
 async def status() -> dict[str, Any]:
     """Inspect current verification obligations, checking watched file digests for staleness."""
     from . import host_request
-
     state = await host_request("verify_get", {})
     obligations = state.get("obligations") if isinstance(state, dict) else None
-    if isinstance(obligations, list):
-        stale_paths: list[str] = []
-        for item in obligations:
-            if not isinstance(item, dict) or item.get("status") != "passed":
-                continue
-            watch_files = item.get("watchFiles") or []
-            recorded_digest = item.get("artifactDigest")
-            if watch_files and recorded_digest:
-                current_digest = _digest_files(watch_files)
-                if current_digest != recorded_digest:
-                    stale_paths.extend(watch_files)
-        if stale_paths:
-            state = await host_request(
-                "verify_invalidate", {"paths": _normalize_watch(stale_paths)}
-            )
+    if not isinstance(obligations, list):
+        return state
+    stale_paths: list[str] = []
+    for item in obligations:
+        if not isinstance(item, dict) or item.get("status") != "passed":
+            continue
+        watch_files = item.get("watchFiles")
+        digest = item.get("artifactDigest")
+        if watch_files and digest and _digest_files(watch_files) != digest:
+            stale_paths.extend(watch_files)
+    if stale_paths:
+        return await host_request("verify_invalidate", {"paths": _normalize_watch(stale_paths)})
     return state
 
 
@@ -313,9 +310,9 @@ async def clear() -> dict[str, Any]:
     """Clear all verification obligations when starting a fresh unrelated task."""
     from . import host_request
 
+    state = await host_request("verify_clear", {})
     _LOCAL_PROBES.clear()
-    _LOCAL_WATCH.clear()
-    return await host_request("verify_clear", {})
+    return state
 
 
 _ChallengeArtifacts = (
@@ -689,9 +686,7 @@ async def challenge(
 
     results = await collect([handle], timeout_ms=timeout_ms)
     row = results[0] if results else None
-    reply_text = None
-    if row is not None:
-        reply_text = getattr(row, "answer_text", None) or getattr(row, "answer_preview", None)
+    reply_text = getattr(row, "answer_text", None) or getattr(row, "answer_preview", None)
     parsed = parse_challenge_verdict(reply_text)
     if parsed["verdict"] == "unknown":
         try:
@@ -707,8 +702,8 @@ async def challenge(
             pass
     parsed["handle"] = handle
     parsed["name"] = handle.name
-    parsed["status"] = getattr(row, "status", "unknown") if row is not None else "unknown"
-    parsed["settled"] = bool(getattr(row, "settled", False)) if row is not None else False
+    parsed["status"] = getattr(row, "status", "unknown")
+    parsed["settled"] = bool(getattr(row, "settled", False))
     parsed["challenge_runs"] = run_num
     if selected_mode == "artifact":
         # Only run the caller's command. A child reply is untrusted text, not shell input.

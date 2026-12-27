@@ -43,7 +43,7 @@ impl AgentSession {
         &self,
         message: &pa_types::session::CustomMessage,
     ) -> anyhow::Result<PromptOutcome> {
-        let state = self.agent.state().await;
+        let state = self.agent.run_status().await;
         let busy = state.is_streaming;
         if busy {
             return Err(anyhow::Error::new(pa_agent::agent::AgentContinueError::busy(
@@ -120,7 +120,7 @@ impl AgentSession {
             }
             Ok(())
         };
-        let state = self.agent.state().await;
+        let state = self.agent.run_status().await;
         // The busy decision consults the active-run slot beside the stream
         // state: the slot is taken before `is_streaming` flips and released
         // after it clears, so neither window misreads an active run as idle.
@@ -261,7 +261,7 @@ impl AgentSession {
             return Ok(PromptOutcome::SessionCommand(command));
         }
 
-        let state = self.agent.state().await;
+        let state = self.agent.run_status().await;
         // The busy sample consults the active-run slot beside the stream
         // state (the slot is taken before `is_streaming` flips and released
         // after it clears): neither window misreads an active run as idle.
@@ -383,7 +383,7 @@ impl AgentSession {
                         return Ok(PromptOutcome::Queued);
                     }
                 }
-                if !self.agent.state().await.is_streaming {
+                if !self.agent.run_status().await.is_streaming {
                     if let Some(router) = self.image_model_router.as_ref() {
                         (router.swap_target)(None);
                         self.agent.set_model_override(None);
@@ -416,7 +416,7 @@ impl AgentSession {
             // survive. The unwind only happens while NO run streams (the
             // winner keeps its target); TS's single-threaded commit cannot
             // see this race.
-            if !self.agent.state().await.is_streaming {
+            if !self.agent.run_status().await.is_streaming {
                 if let Some(router) = self.image_model_router.as_ref() {
                     (router.swap_target)(None);
                     self.agent.set_model_override(None);

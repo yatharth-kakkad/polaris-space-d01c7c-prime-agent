@@ -29,6 +29,7 @@ from typing import Any, NoReturn, cast
 
 from . import _winjob
 from .inbox_lifecycle import NoticeLifecycle
+from .verify import _in_probe
 
 _IS_POSIX = os.name == "posix"
 
@@ -1230,6 +1231,13 @@ class BashHandle:
             "outputTail": tail_snippet,
             "activityId": self._activity_id,
         }
+        # A foreground await can finish after a stall but before its queued
+        # warning is delivered. Such a handle never emits bash.completed.
+        # Arm the same withdrawal before yielding to the awaiting cell.
+        with self._callback_lock:
+            if self._notice_state is not NoticeLifecycle.QUEUED:
+                return
+            self._consumed_notice = functools.partial(self._notify_result_consumed, payload["command"])
         try:
             await repl.host_request(payload)
         except (OSError, RuntimeError):
@@ -2047,7 +2055,9 @@ class BashHandle:
         cancelled = False
         self._begin_await()
         try:
-            if _completion_notices_wired and self._result is None:
+            # A verification probe owns the verdict. Its outer REPL cell can
+            # detach normally while this await waits for a terminal exit.
+            if _completion_notices_wired and self._result is None and not _in_probe.get():
                 try:
                     bound: float | None = yield from _effective_yield_after_seconds(
                         exclude=self
@@ -2083,6 +2093,9 @@ class BashHandle:
                 self._awaited_by_creating_cell = True
             if completed:
                 self._note_result_consumed()
+                from . import repl
+
+                repl.record_check(self._activity_id, self.command, result.exit_code)
             self._end_await()
         if degraded:
             snapshot = self._degrade_snapshot()
@@ -2489,7 +2502,7 @@ def bash(
         route = (
             "launch the command (bash() returns immediately and "
             "auto-backgrounds it) and end the turn; a [bash-done] "
-            "notification resumes you. An await always yields after 1 second."
+            "notification resumes you. An await may return a snapshot while the command runs."
             if _completion_notices_wired
             else "launch the command (bash() returns immediately) and read "
             "the handle in a later cell; this session has no [bash-done] "
@@ -2516,6 +2529,7 @@ def bash(
         handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
     from . import repl
 
+    repl.record_check(handle._activity_id, command, None)
     repl.emit(
         {
             _BASH_COMMAND_MIME: {

@@ -1050,6 +1050,20 @@ fn new_session(client: &mut AcpChild) -> String {
         .to_string()
 }
 
+// Name HTTP-backed sessions before prompting so auto-title cannot consume a scripted turn.
+fn rename_session(client: &mut AcpChild, session_id: &str, title: &str) {
+    let rename = client.request(
+        "_session/rename",
+        &json!({ "sessionId": session_id, "title": title }),
+    );
+    let (rename_response, _) = client.wait_response(rename, TIMEOUT);
+    assert_eq!(
+        rename_response["result"],
+        json!({ "title": title }),
+        "_session/rename answers the applied title: {rename_response}"
+    );
+}
+
 fn assert_prompt_ends_turn(client: &mut AcpChild, session_id: &str, text: &str) -> Vec<Value> {
     let prompt = client.request(
         "session/prompt",
@@ -3774,6 +3788,7 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
     let mut client = AcpChild::wrap(child, Some(home), socket);
 
     let session_id = initialize_and_new_session(&mut client);
+    rename_session(&mut client, &session_id, "Rapid stream probe");
     let prompt = client.request(
         "session/prompt",
         &json!({
@@ -4137,6 +4152,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     .stderr(Stdio::piped());
     let mut client = AcpChild::wrap(cmd.spawn().expect("binary present"), Some(home), socket);
     let session_id = initialize_and_new_session(&mut client);
+    rename_session(&mut client, &session_id, "HTTP usage and correlation");
 
     // Turn 1
     let p1 = client.request(
@@ -4380,16 +4396,7 @@ fn acp_session_rename_extension_updates_daemon_session_name() {
         "blank title is invalid params: {bad_response}"
     );
 
-    let rename = client.request(
-        "_session/rename",
-        &json!({ "sessionId": session_id, "title": "Renamed ACP Title" }),
-    );
-    let (rename_response, _) = client.wait_response(rename, TIMEOUT);
-    assert_eq!(
-        rename_response["result"],
-        json!({ "title": "Renamed ACP Title" }),
-        "_session/rename answers the applied title: {rename_response}"
-    );
+    rename_session(&mut client, &session_id, "Renamed ACP Title");
 
     let sessions = live_sessions(&socket);
     assert_eq!(

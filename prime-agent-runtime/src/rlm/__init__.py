@@ -100,6 +100,10 @@ class RLMSubagent:
     last_activity_at: float | None = None
     activity_stale_ms: float | None = None
 
+    @property
+    def name(self) -> str:
+        return self.session_name
+
 
 @dataclass(frozen=True)
 class RLMProgressNoteResult:
@@ -154,6 +158,15 @@ class RLMChildResult:
     board_posts: int | None = None
     replied_since_task: bool | None = None
     factory_task_busy: bool | None = None
+
+    @property
+    def name(self) -> str | None:
+        return self.session_name
+
+    @property
+    def answer(self) -> str | None:
+        """The settled answer, never a truncated roster preview."""
+        return self.answer_text
 
 
 @dataclass(frozen=True)
@@ -275,7 +288,7 @@ def emit(data: dict[str, Any]) -> None:
 
 
 async def end_turn() -> dict[str, Any]:
-    """End the turn: the sanctioned terminal programmatic call.
+    """Hand back control without submitting an answer. Cell output stays tool output.
 
     The host marks the calling cell (a task the cell started counts as that
     cell, also when another cell runs beside it), the cell's tool result
@@ -318,16 +331,15 @@ async def spawn(
 
     ``name`` is required and must be unique among siblings.
     Omit ``model``. The host uses session settings; ``handle.model`` reports its selection.
-    ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
-    defaults to the parent level; levels invalid for the resolved model fail the spawn.
+    ``thinking`` defaults to the parent level, subject to the selected model's support.
     ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
     effort; when omitted the child inherits the parent's effort stepped down one rung
     (high -> medium -> low -> off).
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
-    ``isolate=True`` creates an ephemeral zero-pollution Git worktree (or copy-on-write
-    sandbox for non-Git folders) so parallel workers edit files without colliding; inspect
-    or merge changes with ``rlm.sandbox.diff(handle)`` / ``rlm.sandbox.apply(handle)``.
+    ``isolate=True`` uses a temporary Git worktree or a directory copy. It isolates
+    edits, not untrusted code. Inspect and apply eligible changes with
+    ``rlm.sandbox.diff(handle)`` and ``rlm.sandbox.apply(handle)``.
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
@@ -449,17 +461,16 @@ async def spawn_many(
     """Spawn a fan-out of children from ``specs`` and await every admission.
 
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
-    optional ``thinking``, ``subagent_effort``, ``cwd`` or ``kind``. Omit
-    ``model`` in every spec: the host selects each child's model.
+    optional ``thinking``, ``subagent_effort``, ``cwd``, ``kind`` or ``isolate``.
+    Omit ``model`` in every spec: the host selects each child's model.
     Each spec's shape is validated before the first spawn runs (a
     sequence of mappings, known keys, string fields, and names unique
     within the batch); everything else — thinking levels, name policy,
     model allowlists, live sibling collisions — is validated by the host
     and surfaces from the individual ``spawn`` calls. At most
     ``max_concurrency`` spawns are in flight at once, the returned handles
-    keep the input order, and a failed spawn raises (errors are never
-    swallowed) after the still-pending spawns are cancelled, so a failure
-    never admits further children without returned handles.
+    keep input order. On failure, pending admissions are cancelled. Already
+    admitted children may still run; recover them with ``list_subagents()``.
     """
     if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
         raise TypeError(f"specs must be a sequence of mappings, got {type(specs).__name__}")

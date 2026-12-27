@@ -301,6 +301,40 @@ async fn host_requests_round_trip_to_registered_handlers() {
 }
 
 #[tokio::test]
+async fn detaching_after_end_turn_keeps_the_acknowledged_handoff() {
+    use std::sync::Arc;
+
+    let Some(options) = test_options(None) else {
+        return;
+    };
+    let manager = started_manager(options).await;
+    let wake = Arc::new(pa_core::kernel::CellWake::new());
+    let result = manager
+        .execute(
+            "import asyncio\nassert (await rlm.end_turn())['endedTurn']\nprint('accepted', flush=True)\nawait asyncio.Event().wait()",
+            ExecuteOptions {
+                wake: Some(Arc::clone(&wake)),
+                on_stream: Some(Arc::new(move |text, _| {
+                    if text.contains("accepted") {
+                        wake.request();
+                    }
+                })),
+                cell_timeout_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("detach after the host reply");
+    manager.kill();
+    assert_eq!(
+        result.detached.as_ref().map(|cell| cell.reason),
+        Some(pa_core::kernel::shared::DetachReason::Interrupted),
+        "{result:?}"
+    );
+    assert!(result.ended_turn, "{result:?}");
+}
+
+#[tokio::test]
 async fn kill9_then_restart_revives_snapshot_and_reports_unserializable() {
     let dir = tempfile::tempdir().expect("tempdir");
     let Some(options) = test_options(Some(dir.path())) else {

@@ -108,13 +108,10 @@ fn package_provided_skill_appears_in_created_session_skill_list() {
     assert_eq!(code, 0, "stderr: {stderr}");
     let text = assistant_text(&stdout);
     assert!(
-        text.contains("<name>e-greeting</name>"),
+        text.contains(
+            "<skill><name>e-greeting</name><type>markdown</type><description>Greets from a package</description></skill>"
+        ),
         "system prompt lists the package skill:\n{text}"
-    );
-    assert!(text.contains("<description>Greets from a package</description>"));
-    assert!(
-        text.contains("fixture-pkg/skills/e-greeting/SKILL.md"),
-        "location points into the package"
     );
 
     // An explicit empty skills filter disables the package's skills.

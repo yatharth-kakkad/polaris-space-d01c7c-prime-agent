@@ -124,10 +124,26 @@ impl BusyWaitSpinDetector {
             // not count as spins; repeated or alternating probes (A/B, A/B/C,
             // or identical list_subagents() calls) hit the recent set and count.
             let mut key = DefaultHasher::new();
-            code.trim().hash(&mut key);
+            let probe = code.trim();
+            // Varying a plain timer is not a new target. Keep distinct job IDs,
+            // transcript pages and all other probes separate.
+            let delay = probe
+                .strip_prefix("await asyncio.sleep(")
+                .or_else(|| probe.strip_prefix("time.sleep("))
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            if delay.is_some() {
+                "sleep".hash(&mut key);
+            } else {
+                probe.hash(&mut key);
+            }
             for r in &result.transcript_reads {
-                r.get("first").and_then(|v| v.as_i64()).hash(&mut key);
-                r.get("returned").and_then(|v| v.as_u64()).hash(&mut key);
+                r.get("first")
+                    .and_then(serde_json::Value::as_i64)
+                    .hash(&mut key);
+                r.get("returned")
+                    .and_then(serde_json::Value::as_u64)
+                    .hash(&mut key);
                 r.get("agent").and_then(|v| v.as_str()).hash(&mut key);
                 r.get("role").and_then(|v| v.as_str()).hash(&mut key);
                 if let Some(roles) = r.get("roles").and_then(|v| v.as_array()) {
@@ -151,11 +167,11 @@ impl BusyWaitSpinDetector {
                 }
             }
         }
-        if cell != Cell::Work {
-            self.streak += 1;
-        } else {
+        if cell == Cell::Work {
             self.streak = 0;
             self.warned = false;
+        } else {
+            self.streak += 1;
         }
         self.last_skeleton = skeleton;
         // Only live probes enter the eight-cell window; idle prints and
@@ -861,6 +877,20 @@ mod tests {
         assert_eq!(actions[4], SpinAction::Warn);
         assert_eq!(actions[6], SpinAction::EndTurn);
         assert_eq!(actions[7], SpinAction::None);
+    }
+
+    #[test]
+    fn changing_only_a_sleep_duration_is_not_progress() {
+        let mut detector = BusyWaitSpinDetector::new();
+        let actions: Vec<_> = (1..=WARN_STREAK)
+            .map(|n| {
+                detector.observe(
+                    &format!("await asyncio.sleep({n})"),
+                    /*has_bg_work*/ true,
+                )
+            })
+            .collect();
+        assert_eq!(actions.last(), Some(&SpinAction::Warn));
     }
 
     #[test]

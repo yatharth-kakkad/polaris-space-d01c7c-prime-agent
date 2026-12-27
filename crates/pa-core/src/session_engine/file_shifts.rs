@@ -398,13 +398,13 @@ Re-read before editing or reasoning from earlier snippets.\n\
         }
 
         impl AgentTool for ShiftInjectingTool {
-            fn name(&self) -> &str {
+            fn name(&self) -> &'static str {
                 "python_repl"
             }
-            fn label(&self) -> &str {
+            fn label(&self) -> &'static str {
                 "python_repl"
             }
-            fn description(&self) -> &str {
+            fn description(&self) -> &'static str {
                 "test tool"
             }
             fn parameters(&self) -> &serde_json::Value {

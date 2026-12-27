@@ -28,6 +28,12 @@ pub(crate) struct FinalizedToolCallOutcome {
     pub(crate) is_error: bool,
 }
 
+enum TaskOrOutcome {
+    Task(tokio::task::JoinHandle<anyhow::Result<FinalizedToolCallOutcome>>),
+    // The ordered argument map in a finalized outcome dwarfs a join handle.
+    Outcome(Box<FinalizedToolCallOutcome>),
+}
+
 /// Tool lookup by name; exact matches win over alias-based dispatch.
 pub(crate) fn find_tool<'a>(
     tools: &'a [Arc<dyn AgentTool>],
@@ -37,6 +43,18 @@ pub(crate) fn find_tool<'a>(
         return Some(tool);
     }
     tools.iter().find(|t| t.accepts_alias(name))
+}
+
+async fn emit_tool_execution_start(
+    tool_call: &ToolCall,
+    emit: &AgentEventSink,
+) -> anyhow::Result<()> {
+    emit(AgentEvent::ToolExecutionStart {
+        tool_call_id: tool_call.id.clone(),
+        tool_name: tool_call.name.clone(),
+        args: tool_call.arguments.clone(),
+    })
+    .await
 }
 
 pub(crate) async fn execute_tool_calls(
@@ -96,12 +114,7 @@ async fn execute_tool_calls_sequential(
             break;
         }
 
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: tool_call.arguments.clone(),
-        })
-        .await?;
+        emit_tool_execution_start(tool_call, emit).await?;
 
         let preparation = prepare_tool_call(
             current_context,
@@ -177,25 +190,12 @@ async fn execute_tool_calls_parallel(
     signal: Option<&AbortSignal>,
     emit: &AgentEventSink,
 ) -> anyhow::Result<ExecutedToolCallBatch> {
-    enum TaskOrOutcome {
-        Task(tokio::task::JoinHandle<anyhow::Result<FinalizedToolCallOutcome>>),
-        // Boxed: the finalized outcome holds the tool call's ordered
-        // argument map (insertion-ordered for wire parity), which dwarfs
-        // the join handle and would trip `large_enum_variant`.
-        Outcome(Box<FinalizedToolCallOutcome>),
-    }
-
     let mut entries: Vec<TaskOrOutcome> = Vec::new();
     let hook_context = (config.before_tool_call.is_some() || config.after_tool_call.is_some())
         .then(|| lightweight_hook_context(current_context));
 
     for tool_call in tool_calls {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: tool_call.arguments.clone(),
-        })
-        .await?;
+        emit_tool_execution_start(tool_call, emit).await?;
 
         let preparation = prepare_tool_call(
             current_context,
@@ -272,15 +272,13 @@ async fn execute_tool_calls_parallel(
     // Promise.all semantics: await every entry; results stay in source order.
     let mut ordered_finalized_calls: Vec<FinalizedToolCallOutcome> = Vec::new();
     for entry in entries {
-        match entry {
-            TaskOrOutcome::Outcome(finalized) => ordered_finalized_calls.push(*finalized),
-            TaskOrOutcome::Task(handle) => {
-                let finalized = handle.await.map_err(|error| {
-                    anyhow::anyhow!("Parallel tool execution task failed: {error}")
-                })??;
-                ordered_finalized_calls.push(finalized);
-            }
-        }
+        let finalized = match entry {
+            TaskOrOutcome::Outcome(finalized) => *finalized,
+            TaskOrOutcome::Task(handle) => handle.await.map_err(|error| {
+                anyhow::anyhow!("Parallel tool execution task failed: {error}")
+            })??,
+        };
+        ordered_finalized_calls.push(finalized);
     }
 
     let mut messages: Vec<ToolResultMessage> = Vec::new();

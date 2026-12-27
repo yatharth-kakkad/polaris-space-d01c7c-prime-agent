@@ -1312,6 +1312,89 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
         code = "from rlm.repl import host_request\nawait host_request({'type': 'demo', 'blob': 'x' * 17_000_000})"
         self.assertEqual(one(self.repl.execute("hr-big", code), "error")["ename"], "ValueError")
 
+    def test_verification_requires_completed_checks(self):
+        def evidence(code):
+            return one(self.repl.execute("check", code), "done").get("check")
+
+        self.assertIsNone(evidence("print('pytest: 5 passed')"))
+        self.assertIsNone(evidence("if False:\n    assert False"))
+        self.assertTrue(evidence("value = 2\nassert value + 2 == 4")["passed"])
+        self.assertFalse(evidence("assert 2 + 2 == 5")["passed"])
+        self.repl.execute("setup", "from rlm import bash")
+        self.assertIsNone(evidence("await bash('echo pytest passed')"))
+        self.assertIsNone(evidence("await bash('python3 -m unittest --help')"))
+        self.assertIsNone(evidence("await bash('python -m unittest missing_test | cat')"))
+        self.assertFalse(evidence("await bash('python -m unittest missing_test')")["passed"])
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "test_ok.py"), "w", encoding="utf-8") as f:
+                f.write("import unittest\nclass Case(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2+2, 4)\n")
+            command = f'cd "{folder}" && python3 -m unittest test_ok'
+            self.assertTrue(evidence(f"await bash({command!r})")["passed"])
+            self.assertTrue(evidence(f"assert True\nawait bash({command!r})")["passed"])
+        self.assertIsNone(evidence("h = bash('python -m unittest missing_test')"))
+        self.assertIsNone(evidence("await h"))  # Old command, potentially different edits.
+
+    def test_verification_rejects_vacuous_assertion_successes(self):
+        vacuous = [
+            "assert True",
+            "assert 2 + 2 == 4",
+            "assert (1, 'x', None) == (1, 'x', None)",
+            "assert not False",
+            "assert absent == 3 if False else True",
+            "value = 0\nassert value or True",
+            "value = 0\nassert True if value else True",
+            "value = 0\nassert [value == 1]",
+        ]
+        for index, code in enumerate(vacuous):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"vacuous-{index}", code), "done")
+                self.assertEqual(done["status"], "ok")
+                self.assertNotIn("check", done)
+
+        live = [
+            "value = 3\nassert True\nassert value == 3",
+            "value = (1, 'x', None)\nassert (1, 'x', None) == value",
+            "value = True\nassert value if True else False",
+            "values = [1]\nassert [*values]",
+        ]
+        for index, code in enumerate(live):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"live-{index}", code), "done")
+                self.assertTrue(done["check"]["passed"])
+        for index, code in enumerate(["assert False", "assert True\nraise ValueError('failure')"]):
+            with self.subTest(code=code):
+                done = one(self.repl.execute(f"failed-{index}", code), "done")
+                self.assertEqual(done["status"], "error")
+                self.assertFalse(done["check"]["passed"])
+
+    def test_verification_does_not_certify_inference(self):
+        for call, result in [("query('review')", {"text": "tests passed"}),
+                             ("map(['review'])", {"results": [{"text": "tests passed"}]})]:
+            code = f"import rlm\nanswer = await rlm.{call}\nassert answer\nprint(answer)"
+            self.repl.send({"type": "execute", "id": "inference", "code": code})
+            request = wait_for_host_request(self.repl, [])
+            self.repl.send({"type": "host_reply", "id": request["id"],
+                            "data": {"status": "ok", "result": result}})
+            done = one(self.repl.until_done("inference"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertNotIn("check", done)
+
+    def test_await_withdraws_stall_before_cell_done(self):
+        with tempfile.TemporaryDirectory() as folder:
+            gate = os.path.join(folder, "finish")
+            command = f'while [ ! -f "{gate}" ]; do sleep 0.02; done'
+            self.repl.send({"type": "execute", "id": "stall", "code":
+                f"from rlm import bash\nh = bash({command!r}, stall_timeout_s=0.1)\nawait h"})
+            stalled = wait_for_host_request(self.repl, [])
+            self.assertEqual(stalled["data"]["type"], "bash.stalled")
+            reply_ok(self.repl, stalled)
+            with open(gate, "w", encoding="utf-8"):
+                pass
+            events = self.repl.until_done("stall")
+            self.assertEqual([e["data"] for e in events if e["event"] == "host_request"], [
+                {"type": "bash.consumed", "pid": stalled["data"]["pid"], "command": command}
+            ])
+
     def test_bash_integration(self):
         events = self.repl.execute(
             "sh1", "from rlm import bash\nresult = await bash('echo repl-bash')\nresult.output.strip()"
@@ -3628,6 +3711,31 @@ class SnapshotPairConsistencyTest(unittest.TestCase):
             self.assertEqual(fh.read(len(_SNAPSHOT_MAGIC)), _SNAPSHOT_MAGIC)
             with self.assertRaises(Exception):
                 dill.load(fh)
+
+
+class ErrorEventSourceTest(unittest.TestCase):
+    def test_filtered_runtime_frames_do_not_trigger_source_reads(self):
+        import linecache
+
+        from rlm import repl
+
+        code = compile(
+            "from rlm.repl import emit\nemit({'application/json': float('nan')})",
+            "<cell-error>",
+            "exec",
+        )
+        try:
+            exec(code, {})
+        except ValueError as exc:
+            with mock.patch.object(linecache, "getline", wraps=linecache.getline) as getline:
+                event = repl._error_event("error", exc)
+        else:
+            self.fail("the non-JSON payload must raise")
+
+        self.assertEqual(event["ename"], "ValueError")
+        paths = [call.args[0] for call in getline.call_args_list]
+        self.assertIn("<cell-error>", paths)
+        self.assertNotIn(repl.__file__, paths)
 
 
 class ErrorEventCapTest(unittest.TestCase):

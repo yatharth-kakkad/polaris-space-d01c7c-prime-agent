@@ -610,7 +610,7 @@ impl TurnBoundaryRequests {
         let Some(runtime) = self.bound() else {
             anyhow::bail!("session runtime is not yet bound");
         };
-        let agent_state = runtime.agent.state().await;
+        let agent_state = runtime.agent.run_status().await;
         let local = self
             .local_model_state
             .lock()
@@ -714,7 +714,8 @@ impl TurnBoundaryRequests {
         };
 
         if let Some(model) = &resolved_model {
-            let current_thinking = model_thinking_level(runtime.agent.state().await.thinking_level);
+            let current_thinking =
+                model_thinking_level(runtime.agent.run_status().await.thinking_level);
             let desired_thinking = change.thinking.unwrap_or(current_thinking);
             let effective_thinking = clamp_thinking_level(model, desired_thinking);
             let wire_model: pa_agent::types::Model =

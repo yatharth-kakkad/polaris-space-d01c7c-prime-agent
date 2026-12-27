@@ -1149,8 +1149,14 @@ impl Supervisor {
                     session_id.as_deref(),
                     session_file.as_deref(),
                 );
-                self.complete_routed_attach(&resident, client_id, attached, attach_gate, &active_id)
-                    .await;
+                self.complete_routed_attach(
+                    &resident,
+                    client_id,
+                    attached,
+                    attach_gate,
+                    &active_id,
+                )
+                .await;
             }
             let line = spliced_client_line(&command_id, payload);
             if let Some(raw_out) = raw_out {
@@ -1250,10 +1256,7 @@ impl Supervisor {
                     // forward too; the marker-carrying child closes keep the success gate.
                     if plain_kill {
                         let settled = self.finish_plain_kill_stop(&resident, rest).await;
-                        if !settled
-                            && rest.get("rlmLedgerDelete").is_some()
-                            && response.success
-                        {
+                        if !settled && rest.get("rlmLedgerDelete").is_some() && response.success {
                             response = response_failure(
                                 Some(&command_id),
                                 &type_name,
@@ -1646,10 +1649,10 @@ impl Supervisor {
             });
         if descendant_live
             || self
-            .registry
-            .find_by_session_file(&session_file)
-            .await
-            .is_some()
+                .registry
+                .find_by_session_file(&session_file)
+                .await
+                .is_some()
         {
             anyhow::bail!(
                 "RLM subagent \"{selector}\" has a live resident covering its session tree; retry after stopping the live worker"
@@ -1866,8 +1869,11 @@ mod tests {
             "consecutiveFailures": 0,
         }))
         .unwrap();
-        let resident =
-            ResidentWorker::new("w-attach".to_string(), descriptor, dir.path().join("w.json"));
+        let resident = ResidentWorker::new(
+            "w-attach".to_string(),
+            descriptor,
+            dir.path().join("w.json"),
+        );
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerRequest>(4);
         resident
             .install_command_channel(resident.begin_connection(), cmd_tx)
@@ -1980,7 +1986,10 @@ mod tests {
                 crate::rlm_ledger::RlmLedgerDeleteReason::User,
             )
             .await;
-        assert!(err.is_err(), "archive failure must propagate as error: {err:?}");
+        assert!(
+            err.is_err(),
+            "archive failure must propagate as error: {err:?}"
+        );
         assert!(
             artifacts.join("keep.txt").exists(),
             "failed finalization must not sweep artifacts prematurely"

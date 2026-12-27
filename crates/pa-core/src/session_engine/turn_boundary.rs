@@ -306,7 +306,7 @@ impl TurnBoundaryRequests {
                             "no active turn; compaction can only be requested while a turn is running",
                         ));
                     };
-                    let state = runtime.agent.state().await;
+                    let state = runtime.agent.run_status().await;
                     if !state.is_streaming {
                         return Ok(no_active_turn(
                             "no active turn; compaction can only be requested while a turn is running",
@@ -381,7 +381,7 @@ impl TurnBoundaryRequests {
                             "no active turn; refine can only be requested while a turn is running",
                         ));
                     };
-                    let state = runtime.agent.state().await;
+                    let state = runtime.agent.run_status().await;
                     if !state.is_streaming {
                         return Ok(no_active_turn(
                             "no active turn; refine can only be requested while a turn is running",

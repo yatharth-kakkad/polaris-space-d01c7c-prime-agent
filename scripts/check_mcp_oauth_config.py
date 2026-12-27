@@ -121,7 +121,8 @@ def observe(binary, root, observed):
         scope.register(daemon, command)
         client = Client(path, daemon)
         observed['hello'] = client.hello
-        created = client.call('create', config={'cwd': str(root), 'agentDir': str(root / 'agent'),
+        created = client.call('create', name='mcp-oauth-config-fixture', config={
+            'cwd': str(root), 'agentDir': str(root / 'agent'),
             'provider': 'fixture', 'model': 'oauth-config-fixture', 'telemetryDisabled': True})
         active = created.get('activeSessionId') or created.get('sessionId') or created.get('id')
         assert active, created

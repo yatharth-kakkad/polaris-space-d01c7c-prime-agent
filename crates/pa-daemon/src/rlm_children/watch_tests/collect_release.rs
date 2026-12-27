@@ -22,7 +22,7 @@ async fn a_blocking_collect_mid_turn_releases_the_held_task_prompt() {
     )
     .await;
     sessions.notify_turn_started();
-    let handle = spawn_child(&sessions).await;
+    let handle = spawn_factory_task(&sessions, "held").await;
 
     let poll = sessions
         .collect(vec![handle.rlm_child_id.clone()], 0, false)
@@ -91,34 +91,8 @@ async fn a_blocking_collect_releases_all_selected_prompts_before_waiting() {
     )
     .await;
     sessions.notify_turn_started();
-    let first = sessions
-        .spawn(RlmSpawnRequest {
-            prompt: "first task".to_string(),
-            name: Some("batch-first".to_string()),
-            model: None,
-            thinking: None,
-            subagent_effort: None,
-            kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
-            cwd: None,
-            spawned_by_request_id: None,
-            factory: None,
-        })
-        .await
-        .expect("spawn first child");
-    let second = sessions
-        .spawn(RlmSpawnRequest {
-            prompt: "second task".to_string(),
-            name: Some("batch-second".to_string()),
-            model: None,
-            thinking: None,
-            subagent_effort: None,
-            kind: pa_core::session_engine::rlm_host::RlmSpawnKind::Subagent,
-            cwd: None,
-            spawned_by_request_id: None,
-            factory: None,
-        })
-        .await
-        .expect("spawn second child");
+    let first = spawn_factory_task(&sessions, "batch-first").await;
+    let second = spawn_factory_task(&sessions, "batch-second").await;
 
     let collect_sessions = sessions.clone();
     let first_id = first.rlm_child_id.clone();
@@ -174,7 +148,7 @@ async fn a_blocking_collect_does_not_release_a_prompt_during_delete() {
     )
     .await;
     sessions.notify_turn_started();
-    let handle = spawn_child(&sessions).await;
+    let handle = spawn_factory_task(&sessions, "held").await;
     let delete_sessions = sessions.clone();
     let delete_id = handle.rlm_child_id.clone();
     let delete = tokio::spawn(async move { delete_sessions.delete_subagent(delete_id).await });
@@ -227,7 +201,7 @@ async fn a_blocking_collect_waiter_wakes_when_delete_begins() {
     )
     .await;
     sessions.notify_turn_started();
-    let handle = spawn_child(&sessions).await;
+    let handle = spawn_factory_task(&sessions, "held").await;
     let record = Arc::clone(&sessions.inner.children.lock().await[0]);
     let rename_lock = record.lock().await.rename_lock.clone();
     let held = rename_lock.lock().await;
@@ -337,10 +311,11 @@ async fn a_queued_prompt_does_not_start_during_delete() {
             sessions.notify_turn_started();
             let handle = spawn_child(&sessions).await;
             let record = Arc::clone(&sessions.inner.children.lock().await[0]);
-            let delete_sessions = sessions.clone();
-            let child_id = handle.rlm_child_id.clone();
-            let mut delete =
-                tokio::spawn(async move { delete_sessions.delete_subagent(child_id).await });
+            // Poll the delete before yielding to the eager sender so the delete
+            // wins the admission lock. The inverse ordering is covered above.
+            let mut delete = sessions.delete_subagent(handle.rlm_child_id.clone());
+            assert!(futures::poll!(&mut delete).is_pending());
+            let mut delete = tokio::spawn(delete);
             tokio::time::timeout(Duration::from_secs(10), kill_rx.recv())
                 .await
                 .expect("delete sends its kill")
