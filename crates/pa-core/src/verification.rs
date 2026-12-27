@@ -991,7 +991,7 @@ impl VerificationDriver {
                     || new_watches)
             {
                 item.status = status;
-                item.statement = statement.to_owned();
+                statement.clone_into(&mut item.statement);
                 item.scope = scope;
                 item.probe_hash = Some(probe.to_owned());
                 item.last_result = Some(observation);
@@ -1078,13 +1078,13 @@ impl VerificationDriver {
 pub fn open_obligation_summary_for(state: Option<&SessionVerificationState>) -> Option<String> {
     let state = state?;
     let mut failed = Vec::new();
-    let mut stale = Vec::new();
+    let mut stale_ids = Vec::new();
     let mut pending = Vec::new();
     let mut mock_only = Vec::new();
     for item in &state.obligations {
         let group = match item.status {
             ObligationStatus::Failed => &mut failed,
-            ObligationStatus::Stale => &mut stale,
+            ObligationStatus::Stale => &mut stale_ids,
             ObligationStatus::Pending => &mut pending,
             ObligationStatus::Passed if item.scope == CheckScope::Mock => &mut mock_only,
             ObligationStatus::Passed | ObligationStatus::Waived => continue,
@@ -1094,7 +1094,7 @@ pub fn open_obligation_summary_for(state: Option<&SessionVerificationState>) -> 
     let mut parts = Vec::new();
     for (label, ids) in [
         ("failed", failed),
-        ("stale", stale),
+        ("stale", stale_ids),
         ("pending", pending),
         ("mock-only", mock_only),
     ] {

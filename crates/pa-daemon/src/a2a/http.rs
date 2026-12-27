@@ -564,12 +564,7 @@ mod tests {
             1,
             "AGENT.EXAMPLE.COM:8443"
         ));
-        assert!(!host_allowed(
-            &public_gate,
-            bound_v4,
-            1,
-            "192.168.1.4:7800"
-        ));
+        assert!(!host_allowed(&public_gate, bound_v4, 1, "192.168.1.4:7800"));
         assert!(!host_allowed(
             &public_gate,
             bound_v4,

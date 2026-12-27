@@ -798,6 +798,15 @@ impl RlmSubagentHost for SupervisorChildSessions {
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
+            struct CollectTargetGuards(Vec<Arc<std::sync::atomic::AtomicUsize>>);
+            impl Drop for CollectTargetGuards {
+                fn drop(&mut self) {
+                    for counter in &self.0 {
+                        counter.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+
             let _waiter_guard = super::WaiterGuard::enter(&this.active_waiters);
             // Resolve targets outside the registry lock: `resolve_record`
             // takes it too, and the tokio mutex is not re-entrant.
@@ -847,14 +856,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
             }
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let mut reported = Vec::new();
-            struct CollectTargetGuards(Vec<Arc<std::sync::atomic::AtomicUsize>>);
-            impl Drop for CollectTargetGuards {
-                fn drop(&mut self) {
-                    for counter in &self.0 {
-                        counter.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-            }
             let mut active_collector_counters = Vec::new();
             if timeout_ms > 0 {
                 // Resolve every selector before this point, then release the
@@ -1404,7 +1405,7 @@ mod tests {
             let _sock_dir = sock_dir;
             while let Ok(stream) = listener.accept().await {
                 let calls = Arc::clone(&calls_srv);
-                let inflight = Arc::clone(&inflight_srv);
+                let active_requests = Arc::clone(&inflight_srv);
                 let max_seen = Arc::clone(&max_srv);
                 let barrier = Arc::clone(&barrier_srv);
                 tokio::spawn(async move {
@@ -1427,10 +1428,10 @@ mod tests {
                         let command_type = command["type"].as_str().unwrap_or_default();
                         let response = if command_type == "get_state" {
                             calls.fetch_add(1, Ordering::SeqCst);
-                            let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                            let cur = active_requests.fetch_add(1, Ordering::SeqCst) + 1;
                             max_seen.fetch_max(cur, Ordering::SeqCst);
                             barrier.wait().await;
-                            inflight.fetch_sub(1, Ordering::SeqCst);
+                            active_requests.fetch_sub(1, Ordering::SeqCst);
                             response_success(
                                 Some(&id),
                                 command_type,

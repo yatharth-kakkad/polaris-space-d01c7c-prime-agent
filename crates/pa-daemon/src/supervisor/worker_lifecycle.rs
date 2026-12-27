@@ -22,8 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex as StdMutex, OnceLock, Weak};
 
-type LiveSubscriptionMap =
-    HashMap<PathBuf, Vec<Weak<super::subscribers::ClientSubscriptions>>>;
+type LiveSubscriptionMap = HashMap<PathBuf, Vec<Weak<super::subscribers::ClientSubscriptions>>>;
 
 fn live_client_subscriptions() -> &'static StdMutex<LiveSubscriptionMap> {
     static MAP: OnceLock<StdMutex<LiveSubscriptionMap>> = OnceLock::new();
@@ -934,6 +933,7 @@ impl Supervisor {
     /// passivation), so the passivated worker's row stays visible and
     /// its next prompt (or an attach by durable id) wakes a fresh worker
     /// over the session file.
+    #[cfg(test)]
     pub(crate) async fn handle_worker_idle_passivation(
         self: &Arc<Self>,
         command_id: &str,
@@ -1695,7 +1695,8 @@ mod tests {
         }))
         .expect("descriptor");
         persist_worker(&descriptor_path, &descriptor).expect("persist descriptor");
-        let resident = ResidentWorker::new("w-parked".to_string(), descriptor, descriptor_path.clone());
+        let resident =
+            ResidentWorker::new("w-parked".to_string(), descriptor, descriptor_path.clone());
 
         assert!(
             !crate::journal::WorkerRecoveryJournal::read_interrupted(&journal_path),
@@ -1707,8 +1708,14 @@ mod tests {
                 .retire_worker_after_stop(&resident, /*keep_interrupted_work*/ true)
                 .await
         );
-        assert!(journal_path.exists(), "parked journal must survive clean shutdown");
-        assert!(descriptor_path.exists(), "descriptor must survive for next-open reconnect");
+        assert!(
+            journal_path.exists(),
+            "parked journal must survive clean shutdown"
+        );
+        assert!(
+            descriptor_path.exists(),
+            "descriptor must survive for next-open reconnect"
+        );
         let found = supervisor
             .find_dormant_retained_descriptor("/tmp", &session_file.to_string_lossy())
             .await

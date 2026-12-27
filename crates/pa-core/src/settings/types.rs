@@ -391,7 +391,11 @@ pub struct SubagentRoutingTiers {
 pub struct SubagentRoutingSettings {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(rename = "routerModel", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "routerModel",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub router_model: Option<String>,
     #[serde(rename = "timeoutMs", default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -421,7 +425,11 @@ pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub subagent_default_model: Option<String>,
-    #[serde(rename = "subagentRouting", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "subagentRouting",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub subagent_routing: Option<SubagentRoutingSettings>,
     pub update_channel: Option<UpdateChannel>,
     pub recent_models: Option<Vec<String>>,

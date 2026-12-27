@@ -138,8 +138,12 @@ impl BusyWaitSpinDetector {
                 probe.hash(&mut key);
             }
             for r in &result.transcript_reads {
-                r.get("first").and_then(|v| v.as_i64()).hash(&mut key);
-                r.get("returned").and_then(|v| v.as_u64()).hash(&mut key);
+                r.get("first")
+                    .and_then(serde_json::Value::as_i64)
+                    .hash(&mut key);
+                r.get("returned")
+                    .and_then(serde_json::Value::as_u64)
+                    .hash(&mut key);
                 r.get("agent").and_then(|v| v.as_str()).hash(&mut key);
                 r.get("role").and_then(|v| v.as_str()).hash(&mut key);
                 if let Some(roles) = r.get("roles").and_then(|v| v.as_array()) {
@@ -163,11 +167,11 @@ impl BusyWaitSpinDetector {
                 }
             }
         }
-        if cell != Cell::Work {
-            self.streak += 1;
-        } else {
+        if cell == Cell::Work {
             self.streak = 0;
             self.warned = false;
+        } else {
+            self.streak += 1;
         }
         self.last_skeleton = skeleton;
         // Only live probes enter the eight-cell window; idle prints and

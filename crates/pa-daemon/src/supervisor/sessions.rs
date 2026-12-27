@@ -247,7 +247,7 @@ impl Supervisor {
                     match usage.reconcile_family(&info.path) {
                         Ok(sessions) => moved.extend(sessions),
                         Err(error) => {
-                            eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}")
+                            eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
                         }
                     }
                 }

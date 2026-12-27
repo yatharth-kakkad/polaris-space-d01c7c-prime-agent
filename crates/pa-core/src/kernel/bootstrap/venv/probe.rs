@@ -175,8 +175,7 @@ with out:
     let framed = raw
         .split_once("__PA_PROBE_JSON_START__")
         .and_then(|(_, rest)| rest.split_once("__PA_PROBE_JSON_END__"))
-        .map(|(body, _)| body.trim())
-        .unwrap_or_else(|| raw.trim());
+        .map_or_else(|| raw.trim(), |(body, _)| body.trim());
     let report: ProbeReport = serde_json::from_str(framed)
         .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
     if report.runtime_ready()
@@ -246,10 +245,11 @@ mod skill_probe_tests {
         let runtime = super::super::require_runtime_source_dir()
             .unwrap()
             .join("src");
+        let escaped_dir = dir.to_string_lossy().replace('\'', "'\\''");
         std::fs::write(
             &interpreter,
             format!(
-                "#!/bin/sh\necho run >> {dir:?}/calls\nPYTHONPATH=\"{}:{}\" exec {python} -B -S \"$@\"\n",
+                "#!/bin/sh\necho run >> '{escaped_dir}/calls'\nPYTHONPATH=\"{}:{}\" exec {python} -B -S \"$@\"\n",
                 site.display(), runtime.display()
             ),
         )

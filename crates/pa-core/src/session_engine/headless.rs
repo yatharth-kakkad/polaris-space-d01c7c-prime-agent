@@ -236,10 +236,6 @@ fn recover_preceding_substantive_assistant(
     while scan > 0 {
         scan -= 1;
         match &messages[scan] {
-            AgentMessage::User(_)
-            | AgentMessage::CompactionSummary(_)
-            | AgentMessage::BranchSummary(_)
-            | AgentMessage::BashExecution(_) => break,
             AgentMessage::Custom(custom) if is_post_notice_custom_type(&custom.custom_type) => {
                 saw_notice = true;
             }
@@ -253,7 +249,11 @@ fn recover_preceding_substantive_assistant(
                         | crate::plan::LIVE_PLAN_CONTEXT_CUSTOM_TYPE
                         | super::file_shifts::EXTERNAL_FILE_CHANGE_CUSTOM_TYPE
                 ) => {}
-            AgentMessage::Custom(_) => break,
+            AgentMessage::User(_)
+            | AgentMessage::CompactionSummary(_)
+            | AgentMessage::BranchSummary(_)
+            | AgentMessage::BashExecution(_)
+            | AgentMessage::Custom(_) => break,
             AgentMessage::ToolResult(_) => {
                 if !saw_notice {
                     break;

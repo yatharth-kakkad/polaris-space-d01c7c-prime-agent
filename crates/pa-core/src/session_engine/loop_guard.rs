@@ -14,6 +14,7 @@
 //! preserved.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use pa_agent::agent_loop::{AfterToolCallFn, BeforeToolCallFn};
@@ -217,11 +218,15 @@ impl LoopGuard {
             .and_then(|v| v.as_array())
         {
             for r in reads {
-                let first = r.get("first").and_then(|v| v.as_i64()).unwrap_or(-1);
-                let returned = r.get("returned").and_then(|v| v.as_u64()).unwrap_or(0);
+                let first = r.get("first").and_then(Value::as_i64).unwrap_or(-1);
+                let returned = r.get("returned").and_then(Value::as_u64).unwrap_or(0);
                 let agent = r.get("agent").and_then(|v| v.as_str()).unwrap_or("");
                 let role = r.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                fingerprint_output.push_str(&format!("\0tr:{first}:{returned}:{agent}:{role}"));
+                write!(
+                    &mut fingerprint_output,
+                    "\0tr:{first}:{returned}:{agent}:{role}"
+                )
+                .expect("writing to a String cannot fail");
             }
         }
         let canonical_args = canonicalize_args(&context.args);
@@ -1001,11 +1006,11 @@ mod tests {
     }
 
     impl pa_agent::types::AgentTool for CountingTool {
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "python_repl"
         }
 
-        fn description(&self) -> &str {
+        fn description(&self) -> &'static str {
             "counting test tool"
         }
 
@@ -1020,7 +1025,7 @@ mod tests {
             })
         }
 
-        fn label(&self) -> &str {
+        fn label(&self) -> &'static str {
             "python_repl"
         }
 

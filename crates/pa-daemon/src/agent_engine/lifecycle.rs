@@ -436,6 +436,10 @@ impl AgentSessionEngine {
 
     /// Installs the worker's pending-input veto so queued human follow-ups
     /// prevent hidden verification continuations from jumping ahead of them.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the verification input veto slot's mutex is poisoned.
     pub fn set_verification_input_veto(
         &self,
         veto: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,

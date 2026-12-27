@@ -202,6 +202,10 @@ fn read_latest_active_branch_custom_from_open_file<T>(
 
 /// Read the latest active session plan persisted along the active branch of a
 /// session JSONL file, respecting `plan: null` clear tombstones.
+///
+/// # Panics
+///
+/// Panics if an entry found while the plan cache is locked cannot be removed.
 #[must_use]
 pub fn read_persisted_plan_from_file(path: &Path) -> Option<SessionPlan> {
     let mut file = std::fs::File::open(path).ok()?;
