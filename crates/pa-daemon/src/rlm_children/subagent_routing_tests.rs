@@ -121,6 +121,7 @@ async fn setup_sessions(
         String::new(),
     );
     sessions.set_identity(ParentIdentity {
+        session_id: Some("routing-parent".to_string()),
         model: Some("testroute/parent-model".to_string()),
         thinking: parent_thinking.map(str::to_string),
         cwd: Some(cwd.to_string_lossy().to_string()),
@@ -128,6 +129,37 @@ async fn setup_sessions(
     });
     sessions.set_subagent_model(subagent_override.map(str::to_string));
     (sessions, seen_rx)
+}
+
+async fn diagnostic(handle: &RlmSpawnHandle, event: &str) -> Value {
+    let path = Path::new(&handle.session_dir).join(diagnostics::FILE_NAME);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(log) = std::fs::read_to_string(&path) {
+                for line in log.lines() {
+                    let Ok(row) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    if row["event"] == event {
+                        assert!(!line.contains("inspect the workspace"));
+                        assert!(!line.contains("test-route-key"));
+                        assert!(!line.contains("private reason"));
+                        return row;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {event} diagnostic"))
+}
+
+async fn selection(handle: &RlmSpawnHandle) -> Value {
+    let row = diagnostic(handle, "spawned").await;
+    assert_eq!(row["model"], handle.model);
+    assert_eq!(row["parentModel"], "testroute/parent-model");
+    row["selection"].clone()
 }
 
 fn spawn_req(name: &str, model: Option<&str>) -> RlmSpawnRequest {
@@ -166,23 +198,52 @@ async fn disabled_routing_preserves_subagent_override_and_parent_fallback() {
     // With subagent_override set, disabled routing uses subagent_override.
     let (sessions, mut seen_rx) =
         setup_sessions(&agent_dir, &cwd, None, Some("testroute/sub-default")).await;
-    sessions
+    let handle = sessions
         .spawn(spawn_req("worker-override", None))
         .await
         .expect("spawn admission");
+    assert_eq!(selection(&handle).await, json!({"mode": "fixed"}));
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("sub-default"));
 
     // Without subagent_override, disabled routing inherits parent model.
     sessions.set_subagent_model(None);
-    sessions
+    let handle = sessions
         .spawn(spawn_req("worker-parent", None))
         .await
         .expect("spawn admission");
+    assert_eq!(selection(&handle).await, json!({"mode": "disabled"}));
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("parent-model"));
+}
+
+#[tokio::test]
+async fn trace_separates_collection_from_a_later_parent_message() {
+    let env = tempfile::tempdir().unwrap();
+    let (sessions, _seen) = setup_sessions(env.path(), env.path(), None, Some("inherit")).await;
+    let handle = sessions.spawn(spawn_req("follow-up", None)).await.unwrap();
+    let id = &handle.rlm_child_id;
+    let rows = sessions
+        .collect(vec![id.clone()], 5_000, false)
+        .await
+        .unwrap();
+    assert!(rows[0].settled);
+    sessions.observe_parent_follow_up(id);
+    assert_eq!(diagnostic(&handle, "collected").await["deleted"], false);
+    assert_eq!(
+        diagnostic(&handle, "parentFollowUp").await["collected"],
+        true
+    );
+
+    let record = sessions.inner.children.lock().await[0].clone();
+    let mut record = record.lock().await;
+    record.run = RunState::reseeded(RunVerdict::Done);
+    assert!(
+        record.diagnostics().is_none(),
+        "a restore is not a fresh run"
+    );
 }
 
 #[tokio::test]
@@ -257,10 +318,16 @@ async fn enabled_routing_empty_pool_falls_back_to_parent_model() {
     // Without an explicit session subagent_model override, router failure/empty pool
     // falls back cleanly to inheriting the parent model.
     let (sessions, mut seen_rx) = setup_sessions(&agent_dir, &cwd, None, None).await;
-    sessions
+    let handle = sessions
         .spawn(spawn_req("worker-fallback", None))
         .await
         .expect("spawn admission");
+    let record = selection(&handle).await;
+    assert_eq!(record["mode"], "auto");
+    assert_eq!(record["fallback"], "noDecision");
+    assert_eq!(record["router"]["fallback"], "noCandidates");
+    assert_eq!(record["router"]["candidates"], json!([]));
+    assert!(record["router"]["routerCostUsd"].is_null());
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("parent-model"));
@@ -284,8 +351,8 @@ async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
             let sse = concat!(
                 r#"data: {"id":"1","object":"chat.completion.chunk","#,
                 r#""choices":[{"index":0,"delta":{"role":"assistant","#,
-                r#""content":"{\"tier\":\"low\",\"model\":\"testroute/low-non-reasoning\"}"},"#,
-                r#""finish_reason":"stop"}]}"#,
+                r#""content":"{\"tier\":\"low\",\"model\":\"testroute/low-non-reasoning\",\"reason\":\"private reason\"}"},"#,
+                r#""finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"cost":0.012}}"#,
                 "\n\n",
                 "data: [DONE]\n\n"
             );
@@ -330,17 +397,32 @@ async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
             "subagentRouting": {
                 "enabled": false,
                 "routerModel": "testroute/router-model",
-                "tiers": { "low": ["testroute/low-non-reasoning"] }
+                "tiers": { "low": ["testroute/low-non-reasoning", "absent/unknown"] }
             }
         })
         .to_string(),
     )
     .unwrap();
     let (sessions, mut seen_rx) = setup_sessions(&agent_dir, &cwd, Some("max"), Some("auto")).await;
-    sessions
+    let handle = sessions
         .spawn(spawn_req("worker-auto", None))
         .await
         .expect("spawn with auto mode");
+    let record = selection(&handle).await;
+    assert_eq!(record["mode"], "auto");
+    assert!(record["fallback"].is_null());
+    let report = &record["router"];
+    assert_eq!(report["routerModel"], "testroute/router-model");
+    assert_eq!(report["selectedTier"], "low");
+    assert_eq!(report["candidateCount"], 1);
+    assert_eq!(report["routerInputTokens"], 20);
+    assert_eq!(report["routerOutputTokens"], 10);
+    assert_eq!(report["routerCostUsd"], 0.012);
+    assert!(report["latencyMs"].is_u64());
+    assert_eq!(
+        report["candidates"],
+        json!([{"tier":"low","selector":"testroute/low-non-reasoning"}])
+    );
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("low-non-reasoning"));
@@ -372,10 +454,11 @@ async fn auto_and_inherit_session_modes_override_legacy_routing_enabled_flag() {
     )
     .unwrap();
     sessions.set_subagent_model(Some("inherit".to_string()));
-    sessions
+    let handle = sessions
         .spawn(spawn_req("worker-inherit", None))
         .await
         .expect("spawn with inherit mode");
+    assert_eq!(selection(&handle).await, json!({"mode": "inherit"}));
     let created = seen_rx.recv().await.expect("create command");
     assert_eq!(created["config"]["provider"], json!("testroute"));
     assert_eq!(created["config"]["model"], json!("parent-model"));

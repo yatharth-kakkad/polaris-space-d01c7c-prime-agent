@@ -30,6 +30,7 @@ impl SupervisorChildSessionsInner {
     pub(super) fn remember_deleted_child(&self, record: &ChildRecord) {
         let deleted = DeletedChild {
             rlm_child_id: record.rlm_child_id.clone(),
+            diagnostics: record.diagnostics(),
             collected_settled: Arc::clone(&record.run.collected_settled),
             active_session_id: record.active_session_id.clone(),
             session_id: record.session_id.clone(),
@@ -421,7 +422,7 @@ impl SupervisorChildSessionsInner {
         self.refresh_running().await;
         let notify_hook = {
             let mut row = record.lock().await;
-            row.run.apply(RunEvent::Funnel);
+            row.finish_run();
             row.retirement
                 .apply(RetirementEvent::Claim(FinishStep::Finished));
             deleted

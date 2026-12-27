@@ -1375,6 +1375,28 @@ async fn children_run_during_the_parent_turn_without_collect() {
     for child in [first, second] {
         let file = child_session_file(&child.session_dir);
         assert_eq!(spawn_kickoff_count(&file, &child.rlm_child_id), 1);
+        let trace = Path::new(&child.session_dir).join("rlm-diagnostics.ndjson");
+        let events = wait_until(Duration::from_secs(5), || {
+            let text = std::fs::read_to_string(&trace).ok()?;
+            let rows = text
+                .lines()
+                .map(serde_json::from_str::<Value>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            (rows.len() >= 4).then_some(rows)
+        });
+        assert_eq!(events.len(), 4);
+        let event = |name: &str| events.iter().find(|row| row["event"] == name).unwrap();
+        assert_eq!(event("spawned")["parentTurnActive"], true);
+        assert_eq!(event("kickoff")["outcome"], "admitted");
+        assert!(event("kickoff")["dispatchDelayMs"].is_u64());
+        assert_eq!(event("settled")["status"], "done");
+        assert!(event("collected")["atMs"].is_u64());
+        assert!(!events
+            .iter()
+            .any(|row| row.to_string().contains("child answer")));
+        #[cfg(unix)]
+        assert_eq!(pa_core::platform::file_mode(&trace), Some(0o600));
         children
             .delete_subagent(child.rlm_child_id)
             .await

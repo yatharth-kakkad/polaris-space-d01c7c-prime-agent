@@ -244,6 +244,15 @@ struct PublishedChildOutcome {
 }
 
 impl ChildRecord {
+    fn finish_run(&mut self) {
+        if !self.run.apply(RunEvent::Funnel) {
+            return;
+        }
+        if let Some(log) = self.diagnostics() {
+            log.settled(self);
+        }
+    }
+
     fn snapshot_value(&self) -> Value {
         let mut snapshot = json!({
             "id": self.rlm_child_id,
@@ -332,6 +341,7 @@ async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
 #[derive(Debug, Clone)]
 struct DeletedChild {
     rlm_child_id: String,
+    diagnostics: Option<diagnostics::Diagnostics>,
     collected_settled: Arc<std::sync::atomic::AtomicBool>,
     active_session_id: String,
     session_id: Option<String>,
@@ -1458,7 +1468,7 @@ impl SupervisorChildSessionsInner {
     pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
         {
             let mut record = record.lock().await;
-            record.run.apply(RunEvent::Funnel);
+            record.finish_run();
             if !record.run.funnel_fired() {
                 return false;
             }
@@ -1758,6 +1768,7 @@ impl SupervisorChildSessionsInner {
     }
 }
 
+mod diagnostics;
 mod host;
 mod lifecycle;
 mod registry;
