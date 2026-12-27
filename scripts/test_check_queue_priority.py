@@ -4,9 +4,11 @@ from check_queue_priority import check_order, EARLIER, EDITED, AGENT
 
 class QueuePriorityGuardTest(unittest.TestCase):
     def test_edited_item_keeps_priority_over_the_later_agent_message(self):
-        check_order({'steering': [EARLIER, EDITED, AGENT], 'followUp': []}, AGENT)
+        queue = {'steering': [EARLIER, EDITED, AGENT], 'followUp': [],
+                 'workerInstanceId': 'fixture-worker', 'recoveryReviewRequired': False}
+        check_order(queue, AGENT)
         with self.assertRaises(AssertionError):
-            check_order({'steering': [EARLIER, AGENT, EDITED], 'followUp': []}, AGENT)
+            check_order({**queue, 'steering': [EARLIER, AGENT, EDITED]}, AGENT)
 
     def test_does_not_ignore_missing_duplicate_or_wrong_lane_items(self):
         for queue in [

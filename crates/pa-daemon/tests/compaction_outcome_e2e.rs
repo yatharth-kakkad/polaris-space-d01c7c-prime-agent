@@ -448,6 +448,7 @@ fn drive_failed_auto_compaction(mode: SummarizerMode) -> FailedCompactionRun {
         "c1",
         &json!({
             "type": "create",
+            "name": "compaction-outcome",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

@@ -363,6 +363,7 @@ fn a_live_daemon_serves_a_reauthenticated_credential_without_restart() {
         "c1",
         &json!({
             "type": "create",
+            "name": "reauth-live",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

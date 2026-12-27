@@ -15,8 +15,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
     let _daemon = spawn_daemon(&socket, &agent_dir);
     let (mut client, hello) = Client::connect(&socket);
     assert_eq!(hello["type"], "daemon_hello");
-    // Differential goldens captured from the TS supervisor
-    // (`prime-agent --mode daemon`, protocol 7, schema 29).
+    // Protocol 7 hello with the default (factory disabled) capability set.
     assert_eq!(
         hello["protocol"],
         serde_json::json!({
@@ -44,6 +43,7 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "client_owned_sessions",
             "elide_snapshot_images",
             "windowed_snapshot",
+            "idle_evict_attached",
             "delete_rlm_subagent",
             "heartbeat_catalog",
             "heartbeat_management",
@@ -74,6 +74,8 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "file_activity_events",
             "subagent_lifecycle_events",
             "session_model_control",
+            "set_subagent_model",
+            "session_subagent_model",
         ])
     );
 

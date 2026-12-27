@@ -396,7 +396,7 @@ async fn tui_reopen_renders_the_old_history() {
         .to_string(),
     )
     .expect("write script");
-    let mut supervisor = spawn_supervisor(dir.path());
+    let supervisor = spawn_supervisor(dir.path());
     wait_for_daemon(&supervisor.socket).await;
     let mut options = tui_options(&supervisor.socket, &session_dir, &script_path);
     options.cwd = dir.path().to_path_buf();
@@ -429,18 +429,20 @@ async fn tui_reopen_renders_the_old_history() {
         "the session file holds the turns"
     );
 
-    // The cold reopen: the daemon (and its live worker) are gone; a fresh
-    // supervisor boots against the same store.
-    stop_supervisor(&mut supervisor);
-    // The killed supervisor's session workers can outlive it (unix's
-    // PDEATHSIG kills only the supervisor's own child; Windows has no
-    // equivalent - the worker exits on its supervisor-lost watchdog),
-    // and a lingering worker holds the session's runtime lease: a
-    // reopen before it exits answers the session-hold refusal, not the
-    // stored history. Drain the lease first (the first windows-runner
-    // run of this battery caught exactly this class: the reopen came
-    // back with an empty session id).
+    // A cold reopen needs the old worker gone. Prevent a surviving worker
+    // from launching a replacement while we drain its lease. The explicit
+    // Windows pipe has no filesystem sibling for a replacement lock.
+    #[cfg(unix)]
+    let replacement_lock = {
+        let file = std::fs::File::create_new(supervisor.socket.with_extension("lock"))
+            .expect("create daemon.lock");
+        pa_core::platform::try_lock_exclusive(&file).expect("block supervisor replacement");
+        file
+    };
+    drop(supervisor);
     drain_session_lease(&agent_dir, &session_path);
+    #[cfg(unix)]
+    drop(replacement_lock);
     let second_supervisor = spawn_supervisor(dir.path());
     wait_for_daemon(&second_supervisor.socket).await;
 

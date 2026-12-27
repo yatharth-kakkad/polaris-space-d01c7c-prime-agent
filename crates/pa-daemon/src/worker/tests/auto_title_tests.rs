@@ -14,6 +14,14 @@ struct AutoTitleEngine {
     finished: Arc<tokio::sync::Notify>,
 }
 
+type GatedTitleFixture = (
+    Arc<AutoTitleEngine>,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
 impl AutoTitleEngine {
     fn immediate(title: Option<&str>) -> (Arc<Self>, Arc<AtomicUsize>, Arc<tokio::sync::Notify>) {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -28,15 +36,7 @@ impl AutoTitleEngine {
         (engine, calls, finished)
     }
 
-    fn gated(
-        title: Option<&str>,
-    ) -> (
-        Arc<Self>,
-        Arc<AtomicUsize>,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
-        Arc<tokio::sync::Notify>,
-    ) {
+    fn gated(title: Option<&str>) -> GatedTitleFixture {
         let calls = Arc::new(AtomicUsize::new(0));
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());

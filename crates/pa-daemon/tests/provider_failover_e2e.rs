@@ -427,6 +427,7 @@ fn setup(
         "c1",
         &json!({
             "type": "create",
+            "name": name,
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),
@@ -809,6 +810,7 @@ fn failover_switch_and_restore_rebind_the_kernel_model_facts() {
         "c1",
         &json!({
             "type": "create",
+            "name": "facts-failover",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

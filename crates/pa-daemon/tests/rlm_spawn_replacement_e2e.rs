@@ -1,6 +1,6 @@
 //! RLM child admission vs worker replacement: concurrent spawns stay
 //! admitted, a child whose worker is replaced after admission still
-//! receives its task prompt exactly once and keeps its answer, and no
+//! receives its reviewed task prompt exactly once and keeps its answer, and no
 //! admitted child is torn down.
 // Stack-resident futures by design on the daemon's hot paths.
 #![allow(clippy::large_futures)]
@@ -195,7 +195,9 @@ fn write_script(dir: &Path, answer: &str) -> PathBuf {
     let script = dir.join("script.json");
     std::fs::write(
         &script,
-        json!({ "responses": [ { "text": answer, "delayMs": 30 } ] }).to_string(),
+        // Hold the scripted answer before transcript admission so the test can
+        // interrupt a running turn, not race a completed one.
+        json!({ "responses": [ { "text": answer, "delayMs": 5_000 } ] }).to_string(),
     )
     .expect("write script");
     script
@@ -262,6 +264,20 @@ fn child_session_file(agent_dir: &Path, child_id: &str) -> PathBuf {
     )
 }
 
+fn kickoff_count(content: &str, marker: &str) -> usize {
+    content
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("custom_message")
+                && entry
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.contains(marker))
+        })
+        .count()
+}
+
 fn worker_pid(agent_dir: &Path, socket: &Path, worker_id: &str) -> u32 {
     let descriptor_dir = pa_daemon::descriptor::descriptor_dir(agent_dir, socket);
     let path = descriptor_dir.join(format!("{worker_id}.json"));
@@ -289,11 +305,9 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
     let script = write_script(dir.path(), "replacement kid answer");
     let children = children(&socket, &agent_dir, &script);
 
+    let kid_a_task = "ship the marker-replacement-e2e-a task";
     let (a, b, c, d) = tokio::join!(
-        children.spawn(spawn_request(
-            "kid-a",
-            "ship the marker-replacement-e2e-a task"
-        )),
+        children.spawn(spawn_request("kid-a", kid_a_task)),
         children.spawn(spawn_request(
             "kid-b",
             "ship the marker-replacement-e2e-b task"
@@ -334,21 +348,27 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
         );
     }
 
-    // The replacement: kill kid-a's worker after its admission. No parent
-    // turn is running, so the detached task prompt fires at spawn and the
-    // kill can land before the prompt, during the turn, or after the answer;
-    // every order must keep the prompt and the answer.
-    let kid_a_worker_id = {
-        let row = wait_until(Duration::from_mins(1), "kid-a roster row", || {
-            roster_summaries(&mut client, "l1")
+    // A registered child can still be waiting for its detached prompt. Kill
+    // only after the worker has admitted the task and started the turn.
+    let (kid_a_worker_id, first_instance) =
+        wait_until(Duration::from_mins(1), "kid-a running its task", || {
+            let row = roster_summaries(&mut client, "l1")
                 .into_iter()
-                .find(|summary| summary["sessionName"] == json!("kid-a"))
+                .find(|summary| summary["sessionName"] == "kid-a")?;
+            let worker_id = row["activeSessionId"].as_str().expect("kid-a worker id");
+            client.send_command(
+                "running",
+                &json!({ "type": "get_state", "activeSessionId": worker_id }),
+            );
+            let state = client.read_response("running");
+            let data = &state["data"];
+            if data["isStreaming"] != true {
+                return None;
+            }
+            assert_eq!(data["rlmChildId"], child_ids[0]);
+            let instance = data["workerInstanceId"].as_str().expect("kid-a instance");
+            Some((worker_id.to_string(), instance.to_string()))
         });
-        row["activeSessionId"]
-            .as_str()
-            .expect("kid-a worker id")
-            .to_string()
-    };
     let kid_a_pid = worker_pid(&agent_dir, &socket, &kid_a_worker_id);
     let killed = Command::new("kill")
         .arg("-9")
@@ -365,19 +385,51 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
         let marker = format!("marker-replacement-e2e-{}", name.trim_start_matches("kid-"));
         let session_file = child_session_file(&agent_dir, child_id);
         let deadline = Instant::now() + Duration::from_secs(150);
+        if *name == "kid-a" {
+            let queue = wait_until(
+                deadline.saturating_duration_since(Instant::now()),
+                "kid-a replacement",
+                || {
+                    client.send_command(
+                        "review",
+                        &json!({ "type": "get_queue", "activeSessionId": kid_a_worker_id }),
+                    );
+                    let response = client.read_response("review");
+                    let instance = response["data"]["workerInstanceId"].as_str()?;
+                    (instance != first_instance).then_some(response)
+                },
+            );
+            let data = &queue["data"];
+            assert_eq!(data["recoveryReviewRequired"], true, "{queue}");
+            assert_eq!(
+                data["steering"],
+                json!([format!("[task from parent]\n\n{kid_a_task}")])
+            );
+            assert_eq!(data["followUp"], json!([]));
+            let parked = std::fs::read_to_string(&session_file).expect("read interrupted child");
+            assert_eq!(
+                kickoff_count(&parked, &marker),
+                0,
+                "unreviewed replay: {parked}"
+            );
+            let token = data["recoveryReviewToken"].as_str().expect("review token");
+            client.send_command(
+                "resume",
+                &json!({
+                    "type": "resume_queue", "activeSessionId": kid_a_worker_id,
+                    "recoveryReviewToken": token,
+                }),
+            );
+            let resumed = client.read_response("resume");
+            assert_eq!(
+                resumed["success"], true,
+                "reviewed resume failed: {resumed}"
+            );
+        }
         let content = loop {
             let content = std::fs::read_to_string(&session_file).unwrap_or_default();
-            let kickoff_rows = content
-                .lines()
-                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .filter(|entry| {
-                    entry.get("type").and_then(Value::as_str) == Some("custom_message")
-                        && entry
-                            .get("content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|text| text.contains(&marker))
-                })
-                .count();
+            let kickoff_rows = kickoff_count(&content, &marker);
+            assert!(kickoff_rows <= 1, "duplicate kickoff for {name}: {content}");
             if kickoff_rows == 1 {
                 break content;
             }
@@ -439,4 +491,9 @@ async fn concurrent_spawns_prompt_exactly_once_across_a_worker_replacement() {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Also count after settlement: a delayed duplicate must not slip past
+    // the initial observation of the first kickoff.
+    let kid_a_file = child_session_file(&agent_dir, &child_ids[0]);
+    let settled = std::fs::read_to_string(kid_a_file).expect("read settled child");
+    assert_eq!(kickoff_count(&settled, kid_a_task), 1, "{settled}");
 }

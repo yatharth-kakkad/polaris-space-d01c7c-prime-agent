@@ -1,6 +1,6 @@
 //! Graceful daemon shutdown regressions: an interrupted turn continues after
-//! the restart, a lost shutdown verdict never archives the session, and a
-//! revived user-parked queue stays parked.
+//! review on restart, a lost shutdown verdict never archives the session,
+//! and a revived user-parked queue stays parked.
 use super::*;
 
 /// The first tool's delay outlasts the shutdown or abort that lands mid-turn.
@@ -100,14 +100,46 @@ fn shut_down(client: &mut Client, daemon: &mut Daemon) {
 #[test]
 fn graceful_shutdown_continues_the_aborted_turn_after_restart() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let (mut daemon, mut client, _session, session_file) = boot_with_prompted_session(dir.path());
+    let (mut daemon, mut client, session, session_file) = boot_with_prompted_session(dir.path());
     // The shutdown lands during call-1, so call-2 never starts and the turn
     // ends aborted, not completed.
     wait_for_assistant_row(&session_file);
     shut_down(&mut client, &mut daemon);
+    let interrupted = message_rows(&session_file);
 
     let mut daemon = spawn_supervisor(&dir.path().join("daemon.sock"), &dir.path().join("agent"));
     wait_socket_ready(&dir.path().join("daemon.sock"));
+    let (mut client, _hello) = Client::connect(&dir.path().join("daemon.sock"));
+    let state = json!({ "type": "get_state", "activeSessionId": session });
+    wait_for("the interrupted worker was not revived", || {
+        call(&mut client, &state)["success"] == true
+    });
+    let queue = call(
+        &mut client,
+        &json!({ "type": "get_queue", "activeSessionId": session }),
+    );
+    assert_eq!(queue["success"], true, "get_queue failed: {queue}");
+    let data = &queue["data"];
+    assert_eq!(data["recoveryReviewRequired"], true, "{queue}");
+    let continuation = data["steering"][0].as_str().expect("continuation");
+    assert_ne!(continuation, "go", "the original prompt must not replay");
+    assert_eq!(data["steering"], json!([continuation]));
+    assert_eq!(data["followUp"], json!([]));
+    let mut resume = json!({ "type": "resume_queue", "activeSessionId": session });
+    let refused = call(&mut client, &resume);
+    assert_eq!(refused["success"], false, "unreviewed resume: {refused}");
+    assert_eq!(
+        message_rows(&session_file),
+        interrupted,
+        "unreviewed replay"
+    );
+    resume["recoveryReviewToken"] = data["recoveryReviewToken"].clone();
+    let resumed = call(&mut client, &resume);
+    assert_eq!(
+        resumed["success"], true,
+        "reviewed resume failed: {resumed}"
+    );
+
     // The revived worker runs the continuation prompt: a second user row
     // followed by an assistant reply that was not aborted.
     wait_for("the interrupted turn never continued", || {
@@ -125,8 +157,13 @@ fn graceful_shutdown_continues_the_aborted_turn_after_restart() {
             row["message"]["role"] == "assistant" && row["message"]["stopReason"] != "aborted"
         })
     });
-    let (mut client, _hello) = Client::connect(&dir.path().join("daemon.sock"));
     shut_down(&mut client, &mut daemon);
+    let prompts: Vec<_> = message_rows(&session_file)
+        .into_iter()
+        .filter(|row| row["message"]["role"] == "user")
+        .map(|row| row["message"]["content"].clone())
+        .collect();
+    assert_eq!(prompts, [json!("go"), json!(continuation)]);
 }
 
 /// The daemon-wide shutdown persists the resumable stop tombstone, so a

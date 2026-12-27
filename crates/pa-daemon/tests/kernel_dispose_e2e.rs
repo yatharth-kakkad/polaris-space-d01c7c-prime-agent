@@ -405,10 +405,13 @@ fn orphan_exit_disposes_the_kernel_before_the_worker_exits() {
     await_new_kernel(&baseline, Duration::from_mins(2));
     await_receipt(dir.path());
 
-    // Hard-kill the supervisor: no graceful stop runs, so the worker's
-    // supervisor-lost monitor is the only cleanup left.
+    // Block supervisor replacement before the hard kill: the worker must
+    // take the orphan-exit path rather than re-register its live kernel.
+    let replacement_lock = std::fs::File::create_new(socket.with_added_extension("flock"))
+        .expect("create supervisor replacement lock");
+    pa_core::platform::try_lock_exclusive(&replacement_lock).expect("block supervisor replacement");
     daemon.child.kill().expect("SIGKILL supervisor");
-    let _ = daemon.child.wait();
+    daemon.child.wait().expect("reap supervisor");
 
     // The orphaned worker exits on the lost window and disposes its kernel; the first check
     // lands 1.5s after boot and the window is 5s, so 90s covers slow boxes.

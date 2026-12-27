@@ -322,7 +322,10 @@ fn setup(name: &str, thinking: Option<&str>) -> Harness {
     if let Some(thinking) = thinking {
         config["thinking"] = json!(thinking);
     }
-    client.send_command("c1", &json!({ "type": "create", "config": config }));
+    client.send_command(
+        "c1",
+        &json!({ "type": "create", "name": name, "config": config }),
+    );
     let created = client.request("c1");
     assert_eq!(created["success"], true, "create failed: {created}");
     let session_id = created["data"]["id"]

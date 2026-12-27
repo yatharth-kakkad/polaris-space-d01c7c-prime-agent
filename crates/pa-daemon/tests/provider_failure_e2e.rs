@@ -466,6 +466,7 @@ fn setup_with_rejection(
         "c1",
         &json!({
             "type": "create",
+            "name": name,
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

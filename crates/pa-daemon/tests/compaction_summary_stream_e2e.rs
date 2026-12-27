@@ -402,6 +402,7 @@ fn threshold_compaction_streams_summary_deltas_to_attached_clients() {
         "c1",
         &json!({
             "type": "create",
+            "name": "summary-stream",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),

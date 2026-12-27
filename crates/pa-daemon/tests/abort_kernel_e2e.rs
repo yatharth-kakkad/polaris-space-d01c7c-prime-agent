@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use pa_types::platform::process::is_process_alive;
 use serde_json::{json, Value};
 
 /// The kernel Python with prime-agent-runtime installed. Skipped (with a
@@ -720,21 +721,8 @@ fn faux_lost_supervisor_script(dir: &Path) -> PathBuf {
     path
 }
 
-/// Liveness that ignores zombies: the orphaned worker is re-parented, and
-/// a reaper that never collects it keeps its /proc entry.
-fn process_alive(pid: u32) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some((_, rest)) = stat.rsplit_once(')') else {
-        return false;
-    };
-    let state = rest.split_whitespace().next().unwrap_or_default();
-    !state.starts_with('Z') && !state.starts_with('X')
-}
-
-/// A lost supervisor stops a parked backgrounded cell: once the worker's
-/// supervisor-lost window elapses, the scoped stop interrupts the cell
+/// If the supervisor cannot be replaced, the worker interrupts a parked
+/// backgrounded cell once its supervisor-lost window elapses
 /// (no client is left to see or stop it), and the worker then exits. The
 /// stop lands inside the second window, so the cell never runs a whole
 /// extra window unwatched. The stopped cell's notice, an image row, starts
@@ -813,7 +801,11 @@ fn a_lost_supervisor_stops_a_parked_backgrounded_cell() {
         .and_then(|pid| pid.parse().ok())
         .expect("the worker pid");
 
-    // The supervisor dies without a graceful stop.
+    // Hold the replacement lock across the crash so the worker cannot
+    // relaunch a supervisor before the orphan-exit window expires.
+    let replacement_lock = std::fs::File::create_new(socket.with_added_extension("flock"))
+        .expect("create supervisor replacement lock");
+    pa_core::platform::try_lock_exclusive(&replacement_lock).expect("block supervisor replacement");
     drop(client);
     supervisor.child.kill().expect("kill the supervisor");
     supervisor.child.wait().expect("reap the supervisor");
@@ -838,7 +830,7 @@ fn a_lost_supervisor_stops_a_parked_backgrounded_cell() {
 
     // The stopped cell's notice lands and the orphaned worker exits.
     let exit_by = Instant::now() + Duration::from_secs(30);
-    while process_alive(worker_pid) {
+    while is_process_alive(worker_pid).expect("probe orphaned worker") {
         assert!(
             Instant::now() < exit_by,
             "the orphaned worker never exited after the stop"

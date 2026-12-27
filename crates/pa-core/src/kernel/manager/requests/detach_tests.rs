@@ -362,13 +362,13 @@ async fn refused_cell_does_not_supersede_the_only_completion() {
     // The synchronous cell owns the loop until the test releases it. Trigger
     // detach on observable output, not a guessed scheduling delay.
     let cell = format!(
-        r#"import time, pathlib
+        r"import time, pathlib
 from rlm import repl
 repl._SYNC_CELL_ADMISSION_WAIT_S = 0.05
 print('holding')
 while not pathlib.Path({release:?}).exists():
     time.sleep(0.01)
-print('finished')"#
+print('finished')"
     );
     let running = manager.execute(
         &cell,

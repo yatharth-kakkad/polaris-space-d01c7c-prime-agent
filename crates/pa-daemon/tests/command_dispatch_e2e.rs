@@ -392,6 +392,7 @@ fn client_commands_answer_fast_while_a_turn_streams() {
         "c1",
         &json!({
             "type": "create",
+            "name": "command-dispatch",
             "config": {
                 "cwd": dir.path().to_string_lossy(),
                 "sessionDir": session_dir.to_string_lossy(),
