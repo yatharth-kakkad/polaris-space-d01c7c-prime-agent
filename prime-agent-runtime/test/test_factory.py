@@ -10392,19 +10392,14 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
         # process (`python -m rlm.repl`, no IPython, no factory call) —
         # a persisted live run stays frozen through a quiet boot window,
         # and the FIRST EXECUTED COMMAND releases the arm, so its
-        # children collect and the snapshot moves with no factory call.
+        # children collect and the run finishes with no factory call.
         import sys
-        import tempfile
 
         from rlm.harness import HarnessState
 
-        agent_dir = Path(tempfile.mkdtemp(prefix="r1-boot-agent-"))
-        session_dir = Path(tempfile.mkdtemp(prefix="r1-boot-session-"))
-        (agent_dir / "settings.json").write_text(json.dumps({"factory": {"enabled": True}}))
         # Phase 1 — write a live run snapshot the way a real kernel would:
         # a->b with b's child still running, then the kernel dies.
-        os.environ["PRIME_AGENT_CODING_AGENT_DIR"] = str(agent_dir)
-        os.environ["RLM_SESSION_DIR"] = str(session_dir)
+        session_dir = Path(os.environ["RLM_SESSION_DIR"])
         harness = HarnessState(session_dir / "harness_state.json")
         harness.create_subagent("Worker", "Do the work.", id="worker")
         harness.create_factory(
@@ -10417,35 +10412,29 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                 "transitions": [{"from": "a", "to": "b"}],
             },
         )
-        host = FakeHost(clock=self.clock)
-        host.advance_per_run = 0.0
-        host.outcomes["b"] = {"status": "running"}
-        rlm_module.host_request = host
+        # At the second collect, b's child ID has reached the snapshot.
+        self.host.gate("rlm.collect", 2)
+        collecting_b = self.host.gate_entered("rlm.collect", 2)
         executor = FactoryExecutor(now=self.clock, sleep=self.sleeps, harness=harness)
-        factory_module._DEFAULT_EXECUTOR = executor
-        try:
-            result = await executor.run("sw")
-            run_id = result["run_id"]
-            run = executor._runs[run_id]
-            deadline = time.monotonic() + 30
-            while True:
-                if run.states["b"].entries:
-                    break
-                assert time.monotonic() < deadline, "b never entered"
-                await asyncio.sleep(0)
-            snapshot = session_dir / "factory-runs" / f"{run_id}.json"
-            self.assertTrue(snapshot.exists(), "no snapshot persisted")
-            frozen = snapshot.read_text()
-            run.task.cancel()
-        finally:
-            factory_module._DEFAULT_EXECUTOR = None
-            rlm_module.host_request = self.host
+        result = await executor.run("sw")
+        run_id = result["run_id"]
+        run = executor._runs[run_id]
+        await asyncio.wait_for(collecting_b.wait(), timeout=30)
+        child_id = run.states["b"].entries[0].instances[0].child_id
+        self.assertIsNotNone(child_id)
+        snapshot = session_dir / "factory-runs" / f"{run_id}.json"
+        self.assertTrue(snapshot.exists(), "no snapshot persisted")
+        frozen = snapshot.read_text()
+        run.task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await run.task
+
         # Phase 2 — boot the REAL kernel against the same session dir; the
         # bridge answers the executor's collect with a done child. No
         # factory call: the boot arm must do the collecting.
         env = {
-            **{k: v for k, v in os.environ.items() if k.upper().startswith("RLM_")},
-            "PRIME_AGENT_CODING_AGENT_DIR": str(agent_dir),
+            "HOME": str(session_dir),
+            "PRIME_AGENT_CODING_AGENT_DIR": str(self.settings_path.parent),
             "RLM_SESSION_DIR": str(session_dir),
             # The kernel's harness state resolves through
             # RLM_HARNESS_STATE_DIR FIRST (rlm.harness._state_file), so
@@ -10466,8 +10455,9 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             text=True,
             bufsize=1,
         )
-
+        self.enterContext(proc)
         answered: list[str] = []
+        collected = asyncio.Event()
 
         async def read_frame() -> dict[str, Any]:
             while True:
@@ -10480,26 +10470,11 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                     answered.append(str(data.get("type")))
                     reply_data: dict[str, Any] = {}
                     if data.get("type") == "rlm.collect":
-                        # The collect envelope's row shape (FakeHost._entry):
-                        # the executor matches rows by rlm_child_id. The
-                        # frame spreads the payload at the top level
-                        # ({**payload, "type": ...}), not under "payload".
-                        targets = data.get("targets", [])
-                        reply_data = {
-                            "results": [
-                                {
-                                    "rlm_child_id": target,
-                                    "session_name": f"child-{target[-4:]}",
-                                    "session_dir": f"/tmp/{target}",
-                                    "status": "done",
-                                    "settled": True,
-                                    "tool_use_count": 1,
-                                    "duration_ms": 5,
-                                    "answer_text": "boot arm collected me",
-                                }
-                                for target in targets
-                            ]
-                        }
+                        # Use the original host's child IDs and complete
+                        # settlement row, including factory_task_busy=False.
+                        reply_data = await self.host("rlm.collect", data)
+                        if child_id in data["targets"]:
+                            collected.set()
                     elif data.get("type") == "rlm.list_subagents":
                         reply_data = {"subagents": []}
                     proc.stdin.write(
@@ -10513,27 +10488,26 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
                     continue
                 return frame
 
+        async def drain_frames() -> None:
+            while True:
+                await read_frame()
+
+        drain_task = None
         try:
             ready = await read_frame()
             self.assertEqual(ready.get("event"), "ready")
 
-            async def drain_frames() -> None:
-                while not drained.is_set():
-                    await read_frame()
-
-            # ONE drain lives for the whole phase: a cancelled drain leaves
-            # an orphaned `to_thread` reader that can swallow a frame
-            # nobody else can answer, so the quiet window and the execute
-            # window share this task (it is cancelled only after the
-            # movement polling ends, when no answer matters anymore).
-            drained = asyncio.Event()
-            drain_task = asyncio.get_running_loop().create_task(drain_frames())
+            # Keep one reader throughout: cancelling a to_thread reader
+            # between phases could swallow a host request.
+            drain_task = asyncio.create_task(drain_frames())
             # The boot NEVER arms (the round-9 release contract): a quiet
             # window — no restore, no executed command, no factory call —
             # leaves the persisted run exactly frozen. A boot-time arm
             # (the reverted pattern) collects within this window and the
             # frozen-snapshot assertion goes red.
-            await asyncio.sleep(4)
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(collected.wait(), timeout=4)
+            self.assertNotIn("rlm.collect", answered)
             self.assertTrue(snapshot.exists(), "the run snapshot vanished before any release")
             self.assertEqual(
                 snapshot.read_text(),
@@ -10542,53 +10516,37 @@ class FactoryRound1PinsTest(_ExecutorTestCase):
             )
 
             # The FIRST EXECUTED COMMAND is the release: no factory API
-            # call, no restore — the arm fires from the execute and the
-            # run advances while the kernel idles. The snapshot MOVES (a
-            # re-persist) or RETIRES (a terminal run's file); either
-            # proves the execute-released arm collected the child. The
-            # drain keeps answering the executor's collect frames while
-            # this side only polls the file: nobody else reads the
-            # kernel's stdout, and an unanswered host request wedges the
-            # arm's control loop.
+            # call, no restore. Arming re-persists a *running* snapshot
+            # before the first collect. Keep answering host requests until
+            # this non-resident run retires, not just until a rewrite.
             proc.stdin.write(json.dumps({"type": "execute", "id": "release", "code": "1 + 1"}) + "\n")
             proc.stdin.flush()
-            moved = False
-            retired = False
-            try:
-                for _ in range(300):
-                    await asyncio.sleep(0.05)
-                    if not snapshot.exists():
-                        moved, retired = True, True
-                        break
-                    if snapshot.read_text() != frozen:
-                        moved = True
-                        break
-                    if proc.poll() is not None:
-                        break
-            finally:
-                drained.set()
+            deadline = time.monotonic() + 15
+            while snapshot.exists() and time.monotonic() < deadline:
+                if drain_task.done():
+                    await drain_task
+                await asyncio.sleep(0.05)
+            retired = executor._retired_record(run_id)
+        finally:
+            if drain_task is not None:
                 drain_task.cancel()
             # Shut the kernel down and read its stderr BEFORE the
             # verdict: the arm's detached task prints its failures
             # there ("factory boot arm failed: ..."), and an unread
             # stderr pipe would block this read against a live kernel.
-            proc.stdin.write(json.dumps({"type": "shutdown", "id": "bye"}) + "\n")
-            proc.stdin.flush()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            if proc.poll() is None:
+                proc.stdin.write(json.dumps({"type": "shutdown", "id": "bye"}) + "\n")
+                proc.stdin.flush()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
             kernel_stderr = proc.stderr.read()[-500:] if proc.stderr else ""
-            self.assertTrue(
-                moved,
-                f"the execute never released the persisted run's arm; answered: {answered}; kernel stderr: {kernel_stderr!r}",
-            )
-            if retired:
-                return  # the run finalized and retired its snapshot
-            arm_state = json.loads(snapshot.read_text())
-            self.assertNotEqual(arm_state["state"], "running", "the run never advanced after the execute released the arm")
-        finally:
-            pass
+        diagnostics = f"answered: {answered}; kernel stderr: {kernel_stderr!r}"
+        self.assertTrue(collected.is_set(), f"the execute never collected {child_id}; {diagnostics}")
+        self.assertIsNotNone(retired, f"the run never retired; {diagnostics}")
+        self.assertEqual(retired["state"], "done", retired)
 
     @async_test
     async def test_a_suspend_does_not_charge_the_budget(self) -> None:
