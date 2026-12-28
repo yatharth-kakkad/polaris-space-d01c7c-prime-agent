@@ -55,6 +55,9 @@ impl DaemonClient {
 
     fn connect_raw(socket_path: &Path) -> std::io::Result<Self> {
         let stream = connect_blocking(socket_path)?;
+        // Set the fixed poll interval while connected. Reapplying it after
+        // peer close can mask a buffered reply or the closing reason on macOS.
+        stream.set_read_timeout(READ_POLL)?;
         let writer = stream.try_clone_box()?;
         Ok(DaemonClient {
             socket_path: socket_path.to_path_buf(),
@@ -166,10 +169,6 @@ impl DaemonClient {
         operation: Operation<'_>,
     ) -> Result<String> {
         loop {
-            self.reader
-                .get_mut()
-                .set_read_timeout(READ_POLL)
-                .map_err(|error| anyhow!("daemon socket error: {error}"))?;
             let read = self.reader.read_until(b'\n', &mut self.partial_line);
             match read {
                 Ok(0) => {
@@ -384,8 +383,28 @@ mod tests {
         }
 
         fn set_read_timeout(&self, _: Duration) -> std::io::Result<()> {
+            // macOS can reject socket options after the peer has closed, even
+            // though the previous read already buffered its final frames.
+            if self.0.is_empty() {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
             Ok(())
         }
+    }
+
+    #[test]
+    fn buffered_response_survives_a_peer_close() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let mut client = DaemonClient::connect(&socket).unwrap();
+        let frames: &[u8] =
+            br#"{"type":"daemon_hello","protocol":{"name":"prime-agent.daemon","version":7}}
+{"id":"daemon_1","type":"response","command":"list","success":true,"data":{"sessions":[]}}
+"#;
+        client.reader = BufReader::new(Box::new(ScriptedReads([Some(frames)].into())));
+        let response = client.request(list_command("daemon_1")).unwrap();
+        assert!(response.success);
     }
 
     /// A line split by poll timeouts, one of them inside a multi-byte
