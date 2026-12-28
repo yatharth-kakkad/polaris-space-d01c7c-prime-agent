@@ -1896,12 +1896,16 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_persistent_shell_survives_its_kernel_and_is_reattached(self):
         journal = self.journal
+        # Kernel exit and shell output are independent. Hold the second line
+        # until the reattached handle has actually observed the first one.
+        go = os.path.join(os.path.dirname(self.home), "continue")
+        command = f"echo first; while [ ! -e {shlex.quote(go)} ]; do sleep 0.01; done; echo second; exit 3"
         child = (
             "from rlm import bash\n"
             "import asyncio, sys\n"
             "async def main():\n"
             "    await bash('true')\n"
-            "    done = bash('echo first; sleep 1.5; echo second; exit 3', persistent=True)\n"
+            f"    done = bash({command!r}, persistent=True)\n"
             "    held = bash('sleep 60', persistent=True)\n"
             "    print(done.pid, held.pid)\n"
             "asyncio.run(main())\n"
@@ -1934,7 +1938,9 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         rows = {row["pid"]: row for row in bash_module.activity_request("list")["activities"]}
         self.assertTrue(rows[held_pid]["persistent"])
         self.assertEqual(rows[held_pid]["status"], "running")
+        await self.wait_for(lambda: bool(done.output()))
         self.assertEqual(done.output(), "first\n")
+        open(go, "w").close()
 
         result = await done
         self.assertEqual(result.exit_code, 3)
