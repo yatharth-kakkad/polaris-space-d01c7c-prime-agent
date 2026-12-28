@@ -3,7 +3,7 @@
 
 use super::{
     describe_failure, lock, Arc, CaptureFreshness, Duration, ExecuteOptions, ExecuteStatus, Inner,
-    Instant, ManifestStat, MemoSlot, Request, RestoreResult, RestoredNamespaceSkip, SnapshotResult,
+    ManifestStat, MemoSlot, Request, RestoreResult, RestoredNamespaceSkip, SnapshotResult,
     SnapshotSkip, Value, DEFAULT_SNAPSHOT_DEBOUNCE_MS, DEFAULT_SNAPSHOT_MAX_BYTES,
     DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES, REPAIR_STEP_TIMEOUT_MS, RESTORE_EXECUTION_TIMEOUT_MS,
     SNAPSHOT_EXECUTION_TIMEOUT_MS,
@@ -432,36 +432,33 @@ impl Inner {
         // Block new external executions so none can splice ahead of the final
         // snapshot and stall dispose.
         lock(&self.guarded).flushing_snapshot_for_dispose = true;
-        async {
-            let running: Vec<String> = lock(&self.guarded)
-                .active_executions
-                .iter()
-                .map(|execution| execution.request_id.clone())
-                .collect();
-            for id in running {
-                let _ = self.interrupt(Some(&id)).await;
+        let drain = async {
+            let running = lock(&self.guarded).active_executions.clone();
+            for execution in &running {
+                let _ = self.interrupt(Some(&execution.request_id)).await;
             }
-            // Wait for the execution queue to drain, bounded by the snapshot
-            // execution timeout.
-            let deadline = Instant::now() + Duration::from_millis(SNAPSHOT_EXECUTION_TIMEOUT_MS);
-            let drained = loop {
-                if let Ok(guard) = self.execution_queue.try_lock() {
-                    // Release immediately: the snapshot's own request takes the slot next.
-                    drop(guard);
-                    break true;
+            // A refused attached cell has released the queue but can still be
+            // running. Only disposal waits for its physical `done`, without
+            // starting another interrupt window or clearing its refusal.
+            let _queue = self.execution_queue.lock().await;
+            loop {
+                let idle = self.busy_notify.notified();
+                if !running
+                    .iter()
+                    .any(|execution| lock(&execution.buffers).reuse_blocker.is_some())
+                {
+                    break;
                 }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            };
-            if !drained {
-                return;
+                idle.await;
             }
+        };
+        if tokio::time::timeout(Duration::from_millis(SNAPSHOT_EXECUTION_TIMEOUT_MS), drain)
+            .await
+            .is_ok()
+        {
             self.capture_snapshot(Some(SNAPSHOT_EXECUTION_TIMEOUT_MS), false)
                 .await;
         }
-        .await;
         // Reset: a superseding start() can revive this kernel for new work.
         lock(&self.guarded).flushing_snapshot_for_dispose = false;
     }

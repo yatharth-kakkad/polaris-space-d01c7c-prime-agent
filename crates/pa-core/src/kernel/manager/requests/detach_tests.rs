@@ -15,7 +15,7 @@ async fn wait_until(within: std::time::Duration, what: &str, mut ready: impl FnM
 /// A manager on a kernel that records every snapshot request as a line
 /// in `snapshot-frames` beside it, with an 800 ms snapshot debounce. A
 /// `slow-error` cell settles in error at 7 s, a `slow-ok` cell settles ok
-/// at 2 s, any other cell at once.
+/// at 2 s, and a `parked` cell only on a release frame. Other cells settle at once.
 fn snapshot_counting_manager(dir: &std::path::Path) -> super::ReplKernelManager {
     use std::os::unix::fs::PermissionsExt;
 
@@ -31,7 +31,9 @@ for line in sys.stdin:
     rid = req.get("id")
     kind = req.get("type")
     if kind == "execute":
-        if "slow-error" in line:
+        if "parked" in line:
+            parked = rid
+        elif "slow-error" in line:
             time.sleep(7.0)
             print(json.dumps({"event": "done", "id": rid, "status": "error", "reason": "boom"}), flush=True)
         elif "slow-ok" in line:
@@ -39,10 +41,19 @@ for line in sys.stdin:
             print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
         else:
             print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+    elif kind == "release":
+        with open(os.path.join(here, "snapshot-frames"), "a") as f:
+            f.write("done\n")
+        print(json.dumps({"event": "done", "id": parked, "status": "ok"}), flush=True)
     elif kind == "snapshot":
         with open(os.path.join(here, "snapshot-frames"), "a") as f:
             f.write("frame\n")
         print(json.dumps({"event": "done", "id": rid, "status": "ok", "saved": [], "skipped": [], "bytes": 0}), flush=True)
+    elif kind == "shutdown":
+        with open(os.path.join(here, "snapshot-frames"), "a") as f:
+            f.write("shutdown\n")
+        print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+        break
 "#;
     let python = dir.join("snapshot-counting-kernel");
     std::fs::write(&python, SNAPSHOT_COUNTING_KERNEL).expect("write fake kernel");
@@ -59,6 +70,59 @@ for line in sys.stdin:
         }),
         ..Default::default()
     })
+}
+
+#[tokio::test]
+async fn shutdown_snapshots_after_a_refused_attached_cell_finishes() {
+    use super::*;
+    use crate::kernel::manager::AttachedKernelBusy;
+    use crate::kernel::shared::KernelShutdownOptions;
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let manager = snapshot_counting_manager(dir.path());
+    manager.start(KernelStartOptions::default()).await.unwrap();
+    tokio::time::pause();
+    let aborted = manager
+        .execute_bounded(
+            "parked",
+            ExecuteOptions::default(),
+            /*execution_timeout_ms*/ Some(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aborted.status, ExecuteStatus::Aborted);
+    let refusal = manager
+        .execute("retry", ExecuteOptions::default())
+        .await
+        .unwrap_err();
+    assert!(refusal.is::<AttachedKernelBusy>());
+    tokio::time::resume();
+
+    // Do not let the old cell finish until shutdown has sent its interrupt
+    // and taken the queue for the final flush.
+    let release = async {
+        wait_until(
+            Duration::from_secs(5),
+            "waiting for the final flush",
+            || manager.inner.execution_queue.try_lock().is_err(),
+        )
+        .await;
+        manager
+            .inner
+            .write_line(&json!({ "type": "release" }))
+            .await
+            .unwrap();
+    };
+    let shutdown = manager.shutdown(KernelShutdownOptions {
+        snapshot: true,
+        ..Default::default()
+    });
+    let (performed, ()) = tokio::join!(shutdown, release);
+    assert!(performed.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("snapshot-frames")).unwrap(),
+        "done\nframe\nshutdown\n"
+    );
 }
 
 /// The debounced snapshot behind a detached cell stays owed and runs
@@ -724,18 +788,18 @@ async fn a_cell_inside_its_budget_never_detaches() {
     manager.kill();
 }
 
-/// The fake kernel behind the stop tests: an execute cell that hangs
-/// forever and IGNORES interrupts (they are only counted), so the
-/// stop watcher's grace expires and the kernel must be retired.
+/// A fake kernel that counts but ignores interrupts. Only a test's explicit
+/// release frame lets the cell finish, independently of the stop watcher.
 fn runaway_cell_kernel(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let python = dir.join("runaway-cell-kernel");
     std::fs::write(
         &python,
         r#"#!/usr/bin/env python3
-import json, os, queue, sys, threading, time
+import json, os, queue, sys, threading
 print(json.dumps({"event": "ready", "protocol": 3, "python": "3.13.0"}), flush=True)
 cells = queue.Queue()
+release = threading.Event()
 def reader():
     # The real runtime's shape: stdin is parsed on a daemon thread, so an
     # interrupt frame lands MID-CELL. This kernel ignores it (the marks
@@ -748,6 +812,8 @@ def reader():
         if req.get("type") == "interrupt":
             with open(os.path.abspath(__file__) + ".interrupts", "a") as fh:
                 fh.write("x")
+        elif req.get("type") == "release":
+            release.set()
         elif req.get("type") == "execute":
             cells.put(req)
     cells.put(None)
@@ -758,8 +824,8 @@ while True:
         break
     rid = req.get("id")
     print(json.dumps({"event": "stdout", "id": rid, "text": "starting\n"}), flush=True)
-    while True:
-        time.sleep(0.1)
+    release.wait()
+    print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
 "#,
     )
     .expect("write fake kernel");
@@ -771,11 +837,13 @@ while True:
 /// A user cancel of an ATTACHED cell that ignores its interrupt
 /// force-aborts the call after the grace and keeps the kernel: the
 /// interrupt was really sent, the result is a plain abort, and the
-/// manager stays live (the next cell meets the busy-after-interrupt
-/// wait, as before backgrounding existed).
+/// manager stays live. Reuse pays one wait window until the matching `done`.
 #[tokio::test]
 async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kernel() {
     use super::*;
+    use crate::kernel::manager::AttachedKernelBusy;
+    use crate::kernel::shared::KERNEL_BUSY_REUSE_WAIT_MS;
+
     let dir = tempfile::TempDir::new().expect("temp dir");
     let python = runaway_cell_kernel(dir.path());
     let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
@@ -787,12 +855,20 @@ async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kern
         .await
         .expect("ready handshake");
     let started = Instant::now();
-    let executing = manager.execute("hang", ExecuteOptions::default());
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let on_stream = Arc::clone(&ready);
+    let executing = manager.execute(
+        "hang",
+        ExecuteOptions {
+            on_stream: Some(Arc::new(move |_, _| on_stream.notify_one())),
+            ..Default::default()
+        },
+    );
     tokio::pin!(executing);
     // The user cancel fires while the attached cell runs (the Esc path).
     let cancel_manager = manager.clone();
     let cancel = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        ready.notified().await;
         cancel_manager.abort_user_execution()
     });
     let result = tokio::time::timeout(Duration::from_secs(6), &mut executing)
@@ -816,6 +892,56 @@ async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kern
         started.elapsed() < Duration::from_secs(5),
         "the stop is bounded: {:?}",
         started.elapsed()
+    );
+
+    let id = lock(&manager.inner.guarded).active_executions[0]
+        .request_id
+        .clone();
+    assert!(!manager.stop_detached_execution(&id).await);
+    // Block stdin through the first window: no pending interrupt writer
+    // may outlive it and send a frame after the pipe becomes writable.
+    let stdin = lock(&manager.inner.child).as_ref().unwrap().stdin.clone();
+    let writer = stdin.lock().await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let busy = manager
+        .execute("first", ExecuteOptions::default())
+        .await
+        .unwrap_err()
+        .downcast::<AttachedKernelBusy>()
+        .expect("attached refusal");
+    assert!(start.elapsed() >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS));
+    drop(writer);
+    let retry = tokio::time::Instant::now();
+    for code in ["second", "third"] {
+        let error = manager
+            .execute(code, ExecuteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.is::<AttachedKernelBusy>());
+    }
+    assert_eq!(retry.elapsed(), Duration::ZERO);
+    tokio::time::resume();
+    assert!(busy.blocker.upgrade().is_some());
+
+    manager
+        .inner
+        .write_line(&json!({ "type": "release" }))
+        .await
+        .expect("release cell");
+    wait_until(Duration::from_secs(5), "matching done", || {
+        lock(&manager.inner.guarded).active_executions.is_empty()
+    })
+    .await;
+    assert!(busy.blocker.upgrade().is_none());
+    let after = manager
+        .execute("after", ExecuteOptions::default())
+        .await
+        .expect("the same kernel admits new work after done");
+    assert_eq!(after.status, ExecuteStatus::Ok);
+    assert_eq!(
+        std::fs::read_to_string(python.with_extension("interrupts")).unwrap(),
+        "x"
     );
     manager.kill();
 }

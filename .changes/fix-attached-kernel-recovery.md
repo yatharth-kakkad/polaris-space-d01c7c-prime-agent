@@ -1,0 +1,1 @@
+- Stopped repeating the full wait on an interrupted foreground Python request and clarified how to handle a blocked kernel during a disk emergency.

@@ -6,10 +6,11 @@
 use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use serde_json::json;
 
+use crate::kernel::manager::AttachedKernelBusy;
 use crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS;
 
 use crate::tools::busy_wait::{self, SpinAction};
@@ -558,9 +559,13 @@ pub async fn execute_ipython(
     )
     .await;
 
-    // The full context chain, not just the outermost layer: a bare top-level
-    // message hides the actual cause of kernel failures.
-    let (r, kernel_restarted) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    // Preserve attached refusals for stop ID handling. For other errors,
+    // a bare top-level message hides the actual cause of kernel failures.
+    let (r, kernel_restarted) =
+        result.map_err(|err| match err.downcast::<AttachedKernelBusy>() {
+            Ok(busy) => busy.into(),
+            Err(err) => anyhow::anyhow!("{err:#}"),
+        })?;
 
     let mut text = format_execute_text(&r, r.background_output.as_deref());
     if kernel_restarted {
@@ -674,9 +679,12 @@ async fn observe_spin(
 pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -> ToolDefinition {
     let options = Arc::new(options);
     let execute: crate::tools::tool_definition::ExecuteFn = {
-        let options = options;
+        // An unknown stop ID must not obscure an outstanding attached refusal.
+        // Keep only a weak marker; a real completion or teardown expires it.
+        let refusal = Arc::new(std::sync::Mutex::new(None::<AttachedKernelBusy>));
         Arc::new(move |tool_call_id, params, signal, on_update| {
             let options = options.clone();
+            let refusal = Arc::clone(&refusal);
             let on_late_sent_agent_message =
                 options.on_late_sent_agent_message.as_ref().map(|handler| {
                     let handler = std::sync::Arc::clone(handler);
@@ -697,13 +705,22 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     }
                     Some(_) => anyhow::bail!("python_repl stop_cell must be a string"),
                 };
+                let lock_refusal = || refusal.lock().unwrap_or_else(PoisonError::into_inner);
                 let mut stop_ack = None;
                 let stop_note = match stop_cell_id {
                     None => None,
                     Some(cell_id) => Some(match options.provisioner.stop_cell(cell_id).await {
-                        CellStop::NotRunning => anyhow::bail!(
-                            "No running backgrounded cell '{cell_id}', so this cell did not run."
-                        ),
+                        CellStop::NotRunning => {
+                            if let Some(busy) = lock_refusal()
+                                .as_ref()
+                                .filter(|busy| busy.blocker.upgrade().is_some())
+                            {
+                                return Err(busy.clone().into());
+                            }
+                            anyhow::bail!(
+                                "No running backgrounded cell '{cell_id}', so this cell did not run."
+                            );
+                        }
                         CellStop::Stopped(ack) => {
                             stop_ack = Some(ack);
                             format!("Stopped cell '{cell_id}'.")
@@ -722,6 +739,13 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     on_late_sent_agent_message,
                 )
                 .await;
+                if let Some(busy) = result
+                    .as_ref()
+                    .err()
+                    .and_then(anyhow::Error::downcast_ref::<AttachedKernelBusy>)
+                {
+                    *lock_refusal() = Some(busy.clone());
+                }
                 let Some(note) = stop_note else {
                     return result;
                 };
@@ -1069,6 +1093,52 @@ mod tests {
             non_str.to_string(),
             "python_repl stop_cell must be a string"
         );
+    }
+
+    #[tokio::test]
+    async fn guessed_stop_ids_preserve_only_a_live_attached_refusal() {
+        struct Blocked(std::sync::Weak<()>);
+        impl KernelExecutor for Blocked {
+            fn execute(&self, _code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                let blocker = self.0.clone();
+                Box::pin(async move { Err(AttachedKernelBusy { blocker }.into()) })
+            }
+        }
+        impl IpythonKernelProvisioner for Blocked {
+            fn ensure(
+                &self,
+                _progress: Option<BootstrapProgressHandler>,
+                _signal: Option<AbortSignal>,
+            ) -> EnsureFuture {
+                let kernel: Box<dyn KernelExecutor> = Box::new(Self(self.0.clone()));
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                panic!("an attached refusal must not retire the kernel")
+            }
+            fn stop_cell(&self, _id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                Box::pin(async { CellStop::NotRunning })
+            }
+        }
+
+        let active = Arc::new(());
+        let tool = create_ipython_tool_definition(
+            "",
+            IpythonToolOptions {
+                provisioner: Arc::new(Blocked(Arc::downgrade(&active))),
+                on_late_sent_agent_message: None,
+                spin_detector: None,
+            },
+        );
+        let call = |params| (tool.execute)("call", params, None, None);
+        let busy = call(json!({ "code": "first" })).await.unwrap_err();
+        assert!(busy.is::<AttachedKernelBusy>());
+        let guess = json!({ "code": "second", "stop_cell": "stale" });
+        let refused = call(guess.clone()).await.unwrap_err();
+        assert!(refused.is::<AttachedKernelBusy>());
+        drop(active);
+        let stale = call(guess).await.unwrap_err();
+        assert!(!stale.is::<AttachedKernelBusy>());
     }
 
     #[tokio::test]
