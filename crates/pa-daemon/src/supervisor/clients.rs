@@ -1022,21 +1022,8 @@ impl Supervisor {
                 self.shutting_down.store(true, Ordering::SeqCst);
                 (lines, true)
             }
-            DaemonCommand::List {
-                all,
-                cwd,
-                session_dir,
-                ..
-            } => {
-                let response = self
-                    .handle_list(
-                        command_id,
-                        type_name,
-                        *all,
-                        cwd.clone(),
-                        session_dir.clone(),
-                    )
-                    .await;
+            DaemonCommand::List { .. } => {
+                let response = self.handle_list(command, command_id, type_name).await;
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::ListSavedSessions { .. } => {

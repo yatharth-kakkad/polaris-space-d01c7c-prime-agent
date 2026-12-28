@@ -222,9 +222,9 @@ prime-agent compacts automatically when there is only a given number of tokens l
 - `compact.status() -> dict`: context usage & threshold before auto-compaction
 <!-- /feature -->
 <!-- feature:transcript -->
-- `rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*") -> list[RLMMessage]` / `rlm.session.count(role="*") -> int`: this session's own transcript on the active branch, oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
+- `await rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*") -> list[RLMMessage]` / `await rlm.session.count(role="*") -> int`: this session's own transcript on the active branch, oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
 - `RLMMessage`
-  - `index: int`: the position in `rows` for the same `role`; the page before `msgs` is `messages(max(0, i - k), min(k, i), role=role)` with `i = msgs[0].index`
+  - `index: int`: the position in `rows` for the same `role`; the page before `msgs` is `await rlm.session.messages(max(0, i - k), min(k, i), role=role)` with `i = msgs[0].index`
   - `id: str`: the entry id
   - `role: str`
   - `text: str`: the message's plain text
@@ -232,7 +232,7 @@ prime-agent compacts automatically when there is only a given number of tokens l
   - `raw: dict`: the stored message, including tool calls and thinking
 <!-- /feature -->
 <!-- feature:family-transcript -->
-- To read a family member's transcript, pass `agent=` to `rlm.session.messages` or `rlm.session.count` (parent, sibling or child: a name, child id, session id, spawn handle or `list_subagents()` row).
+- For a family transcript, pass `agent=` to `await rlm.session.messages(...)` or `await rlm.session.count(...)` (name, child id, session id, spawn handle or `list_subagents()` row). In daemon sessions `agent="parent"` selects the direct parent only when no ordinary selector matches. Use the exact ID to disambiguate.
 <!-- /feature -->
 <!-- coordinator-only:start -->
 <!-- feature:set-model -->

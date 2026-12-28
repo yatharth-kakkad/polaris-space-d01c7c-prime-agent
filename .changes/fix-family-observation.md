@@ -1,0 +1,1 @@
+- Made parent transcript reads work by relationship when no explicit selector matches, and avoided recalculating spend when observing the agent family.

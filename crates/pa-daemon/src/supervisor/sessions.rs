@@ -9,6 +9,7 @@ use super::{
     SUMMARY_TIMEOUT_MS,
 };
 use crate::session_scan::list_sessions_with;
+use crate::usage_ledger::UsageLedger;
 
 /// One spawn-name reservation held across a fresh-launch create (TS #2396): the only
 /// cross-create serializer for a same-name admission.
@@ -427,12 +428,20 @@ impl Supervisor {
 
     pub(super) async fn handle_list(
         self: &Arc<Self>,
+        command: &DaemonCommand,
         command_id: String,
         type_name: String,
-        all: Option<bool>,
-        cwd: Option<String>,
-        session_dir: Option<String>,
     ) -> DaemonResponse {
+        let DaemonCommand::List {
+            all,
+            cwd,
+            session_dir,
+            rest,
+            ..
+        } = command
+        else {
+            unreachable!("the list handler only runs for list commands");
+        };
         let dir = match session_dir.as_deref() {
             Some(dir) => paths::expand_tilde(dir),
             None => paths::sessions_dir(&self.options.agent_dir),
@@ -460,7 +469,11 @@ impl Supervisor {
                     });
                 }
             }
-            let mut resident_summaries = self.worker_summaries(&residents).await;
+            // Family observation needs the same roster and live states, but never
+            // reads spend. Only that explicit purpose skips ledger reconciliation.
+            let usage = (rest.get("purpose").and_then(Value::as_str) != Some("agent_observe"))
+                .then(|| Arc::clone(&self.usage_ledger));
+            let mut resident_summaries = self.worker_summaries(&residents, usage.as_ref()).await;
             let roots = match self.known_session_roots(dir, resident_files, false).await {
                 Ok(roots) => roots,
                 Err(error) => {
@@ -472,6 +485,7 @@ impl Supervisor {
                     );
                 }
             };
+            let cwd = cwd.clone();
             let scan = tokio::task::spawn_blocking(move || {
                 super::known_sessions::scan_known_sessions(&roots, cwd.as_deref())
             });
@@ -493,7 +507,6 @@ impl Supervisor {
                 self.log_line(message);
                 return response_failure(Some(&command_id), &type_name, message, None);
             }
-            let usage = Arc::clone(&self.usage_ledger);
             let stamp = tokio::task::spawn_blocking(move || {
                 let mut moved = Vec::new();
                 // A resident row keeps its live summary (its index); a family
@@ -506,13 +519,16 @@ impl Supervisor {
                         if let Some(index) = resident {
                             return Err(*index);
                         }
+                        let Some(usage) = &usage else {
+                            return Ok(unstamped_saved_session_summary(info));
+                        };
                         match usage.reconcile_family(&info.path) {
                             Ok(sessions) => moved.extend(sessions),
                             Err(error) => {
                                 eprintln!("pa-daemon: usage ledger reconcile failed: {error:#}");
                             }
                         }
-                        Ok(saved_session_summary(info, &usage))
+                        Ok(saved_session_summary(info, usage))
                     })
                     .collect();
                 let children: Vec<Value> = known
@@ -520,7 +536,7 @@ impl Supervisor {
                     .iter()
                     .map(|child| {
                         let mut summary = crate::rlm_roster::passive_child_summary(child);
-                        if let Some(object) = summary.as_object_mut() {
+                        if let (Some(usage), Some(object)) = (&usage, summary.as_object_mut()) {
                             usage.stamp(object, &child.info.path);
                         }
                         summary
@@ -557,7 +573,8 @@ impl Supervisor {
         } else {
             // Live residents of this supervisor.
             let residents = self.registry.list().await;
-            self.worker_summaries(&residents).await
+            self.worker_summaries(&residents, Some(&self.usage_ledger))
+                .await
         };
         response_success(
             Some(&command_id),
@@ -568,7 +585,11 @@ impl Supervisor {
 
     /// One resident's live summary (`get_state`), with the recovering-row
     /// fallback for an unreachable worker.
-    async fn worker_summary(self: &Arc<Self>, resident: &Arc<ResidentWorker>) -> Value {
+    async fn worker_summary(
+        self: &Arc<Self>,
+        resident: &Arc<ResidentWorker>,
+        usage: Option<&Arc<UsageLedger>>,
+    ) -> Value {
         let response = self
             .route_command_typed(
                 resident,
@@ -583,6 +604,9 @@ impl Supervisor {
             .filter(|response| response.success)
             .and_then(|response| response.data)
         {
+            let Some(usage) = usage else {
+                return summary;
+            };
             let file = summary
                 .get("sessionFile")
                 .and_then(Value::as_str)
@@ -592,7 +616,7 @@ impl Supervisor {
                 // A worker that sends no usage reports (an older binary kept
                 // across an update, a scripted harness engine) reconciles on
                 // a usage-row counter mismatch.
-                let ledger = Arc::clone(&self.usage_ledger);
+                let ledger = Arc::clone(usage);
                 let reconcile_file = file.clone();
                 match tokio::task::spawn_blocking(move || ledger.reconcile(&reconcile_file)).await {
                     Ok(Ok(moved)) => self.push_spend(&moved),
@@ -602,7 +626,7 @@ impl Supervisor {
                     Err(error) => self.log_line(&format!("usage ledger reconcile failed: {error}")),
                 }
                 if let Some(object) = summary.as_object_mut() {
-                    self.usage_ledger.stamp(object, &file);
+                    usage.stamp(object, &file);
                 }
             }
             return summary;
@@ -638,11 +662,15 @@ impl Supervisor {
         summary
     }
 
-    async fn worker_summaries(self: &Arc<Self>, residents: &[Arc<ResidentWorker>]) -> Vec<Value> {
+    async fn worker_summaries(
+        self: &Arc<Self>,
+        residents: &[Arc<ResidentWorker>],
+        usage: Option<&Arc<UsageLedger>>,
+    ) -> Vec<Value> {
         join_all(
             residents
                 .iter()
-                .map(|resident| self.worker_summary(resident)),
+                .map(|resident| self.worker_summary(resident, usage)),
         )
         .await
     }
@@ -1030,8 +1058,16 @@ fn descriptor_name_scope(
 
 pub(super) fn saved_session_summary(
     info: &crate::session_store::SessionInfo,
-    usage: &crate::usage_ledger::UsageLedger,
+    usage: &UsageLedger,
 ) -> Value {
+    let mut row = unstamped_saved_session_summary(info);
+    if let Some(object) = row.as_object_mut() {
+        usage.stamp(object, &info.path);
+    }
+    row
+}
+
+fn unstamped_saved_session_summary(info: &crate::session_store::SessionInfo) -> Value {
     let mut row = json!({
         "id": info.id,
         // TS `inactiveLifecycleForSession`: archived/crash markers stay archived;
@@ -1071,10 +1107,6 @@ pub(super) fn saved_session_summary(
         if let Some(object) = row.as_object_mut() {
             object.insert("thinkingLevel".to_string(), json!(level));
         }
-    }
-    // The usage ledger's own and total spend (total = own + every descendant's).
-    if let Some(object) = row.as_object_mut() {
-        usage.stamp(object, &info.path);
     }
     row
 }
@@ -1249,6 +1281,51 @@ mod tests {
         .expect("supervisor")
     }
 
+    #[tokio::test]
+    async fn observation_lists_skip_reconciliation_and_stamping_but_keep_the_roster() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let supervisor = Arc::new(supervisor(dir.path()));
+        let sessions = dir.path().join("sessions");
+        let write_session = |root: &Path| {
+            let mut session =
+                crate::session_store::SessionFile::create("/tmp", /*parent_session*/ None, 0);
+            let path = root.join(format!("{}.jsonl", session.session_id()));
+            session.set_path(path.clone());
+            session.append_message(&json!({
+                "role": "assistant", "content": "done", "timestamp": 1,
+                "usage": { "input": 5, "output": 1, "totalTokens": 6 }
+            }));
+            session.rewrite().unwrap();
+            path
+        };
+        let saved = write_session(&sessions);
+        let live = write_session(dir.path());
+        let worker = resident("active", Some(&live));
+        responsive_worker(&worker, json!({ "id": "active", "sessionFile": live })).await;
+        supervisor.registry.insert(worker).await;
+
+        let mut request = json!({ "type": "list", "all": true, "sessionDir": sessions });
+        let public = serde_json::from_value(request.clone()).unwrap();
+        request["purpose"] = json!("agent_observe");
+        let observe = serde_json::from_value(request).unwrap();
+        let list = |command| supervisor.handle_list(command, "l".to_string(), "list".to_string());
+        let cold = list(&observe).await.data.unwrap();
+        for path in [&saved, &live] {
+            assert_eq!(supervisor.usage_ledger.spend(path).own.input, 0);
+        }
+
+        let mut full = list(&public).await.data.unwrap();
+        let rows = full["sessions"].as_array_mut().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let row = row.as_object_mut().unwrap();
+            assert!(row.remove("usage").is_some());
+            assert!(row.remove("totalUsage").is_some());
+        }
+        assert_eq!(cold, full);
+        assert_eq!(list(&observe).await.data.unwrap(), full);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_wedged_resident_does_not_hold_the_all_true_list_past_the_client_deadline() {
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1262,9 +1339,10 @@ mod tests {
         responsive_worker(&healthy, state).await;
         supervisor.registry.insert(Arc::clone(&healthy)).await;
 
+        let list = serde_json::from_value(json!({ "type": "list", "all": true })).unwrap();
         let start = tokio::time::Instant::now();
         let response = supervisor
-            .handle_list("l1".to_string(), "list".to_string(), Some(true), None, None)
+            .handle_list(&list, "l1".to_string(), "list".to_string())
             .await;
         let elapsed = start.elapsed();
 
@@ -1315,7 +1393,7 @@ mod tests {
             .lock()
             .unwrap()
             .write_summary(binding.clone(), Some("sibling"), None);
-        let summary = supervisor.worker_summary(&resident).await;
+        let summary = supervisor.worker_summary(&resident, /*usage*/ None).await;
         let mut expected = offline_summary("sibling");
         expected["sessionName"] = binding["sessionName"].clone();
         expected["parentActiveSessionId"] = binding["parentActiveSessionId"].clone();
@@ -1329,7 +1407,7 @@ mod tests {
             .unwrap()
             .write_summary(binding, Some("replacement"), None);
         assert_eq!(
-            supervisor.worker_summary(&resident).await,
+            supervisor.worker_summary(&resident, /*usage*/ None).await,
             offline_summary("sibling")
         );
     }

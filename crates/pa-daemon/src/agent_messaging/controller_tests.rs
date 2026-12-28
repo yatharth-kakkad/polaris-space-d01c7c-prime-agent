@@ -177,6 +177,19 @@ fn observe_controller(socket: std::path::PathBuf) -> LinkAgentObserveController 
     )
 }
 
+fn observe_controller_for(
+    socket: std::path::PathBuf,
+    active_session_id: &str,
+    summary: Value,
+) -> LinkAgentObserveController {
+    LinkAgentObserveController::new(
+        Arc::new(SupervisorLink::new(socket)),
+        active_session_id.to_string(),
+        Arc::new(std::sync::Mutex::new(Some(summary))),
+        None,
+    )
+}
+
 /// Seed the children registry with one admitted child (the same state
 /// `rlm.spawn` leaves behind, without the supervisor round trip).
 async fn admit_child(controller: &LinkAgentMessageController, child: RlmChildIdentity) {
@@ -1324,6 +1337,167 @@ async fn observe_recent_suffix_does_not_read_a_foreign_transcript() {
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "agent ddd444 is not reachable");
+}
+
+#[tokio::test]
+async fn observe_session_messages_parent_alias_reads_direct_parent_only() {
+    let dir = crate::test_support::restricted_temp_dir();
+    let socket = dir.path().join("sup.sock");
+    spawn_fake_supervisor(socket.clone(), json!({
+        "sessions": [
+            { "activeSessionId": "rrr000", "sessionId": "sess-r", "sessionName": "grand" },
+            { "activeSessionId": "ppp111", "sessionId": "sess-p", "sessionName": "lead",
+              "runtimeKind": "subagent", "parentActiveSessionId": "rrr000", "parentSessionId": "sess-r" },
+            { "activeSessionId": "aaa111", "sessionId": "sess-a", "sessionName": "worker",
+              "runtimeKind": "subagent", "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p" },
+            { "activeSessionId": "fff111", "sessionId": "sess-f", "sessionName": "parent",
+              "sessionFile": "/foreign/transcript.jsonl", "runtimeKind": "subagent",
+              "parentActiveSessionId": "zzz999", "parentSessionId": "sess-z" },
+        ],
+        "messagesByActiveSessionId": {
+            "rrr000": [{ "role": "user", "content": "grandparent transcript" }],
+            "ppp111": [{ "role": "user", "content": "direct parent transcript" }],
+            "fff111": [{ "role": "user", "content": "foreign transcript" }],
+        },
+    }), None).await;
+    let observer = observe_controller_for(
+        socket.clone(),
+        "aaa111",
+        json!({
+            "sessionId": "sess-a", "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p", "rlmDepth": 2,
+        }),
+    );
+    let reply = observer
+        .session_messages("parent", 0, 10, vec!["*".to_string()])
+        .await
+        .unwrap();
+    assert_eq!(reply["agent"], "lead");
+    assert_eq!(
+        reply["messages"][0]["message"]["content"],
+        "direct parent transcript"
+    );
+    assert_eq!(
+        observer
+            .get_agent("parent")
+            .await
+            .unwrap()
+            .unwrap()
+            .relationship,
+        Some(AgentFamilyRelationship::Parent),
+    );
+    for target in ["rrr000", "fff111", "/foreign/transcript.jsonl"] {
+        let error = observer
+            .session_messages(target, 0, 10, vec!["*".to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("agent {target} is not reachable")
+        );
+    }
+    let root = observe_controller_for(socket, "rrr000", json!({"sessionId": "sess-r"}));
+    assert_eq!(
+        root.session_messages("parent", 0, 10, vec!["*".to_string()])
+            .await
+            .unwrap_err()
+            .to_string(),
+        "agent parent is not reachable",
+    );
+}
+
+#[tokio::test]
+async fn observe_parent_alias_preserves_selector_priority() {
+    let dir = crate::test_support::restricted_temp_dir();
+    let socket = dir.path().join("sup.sock");
+    spawn_fake_supervisor(socket.clone(), json!({
+        "sessions": [
+            { "activeSessionId": "rrr000", "sessionId": "sess-r", "sessionName": "parent" },
+            { "activeSessionId": "ppp111", "sessionId": "sess-p", "sessionName": "lead",
+              "runtimeKind": "subagent", "parentActiveSessionId": "rrr000", "parentSessionId": "sess-r" },
+            { "activeSessionId": "aaa111", "sessionId": "sess-a", "sessionName": "worker",
+              "runtimeKind": "subagent", "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p" },
+            { "activeSessionId": "ccc111", "sessionId": "sess-c", "sessionName": "parent",
+              "runtimeKind": "subagent", "parentActiveSessionId": "aaa111", "parentSessionId": "sess-a" },
+            { "activeSessionId": "parent", "sessionId": "sess-d", "sessionName": "id-winner",
+              "runtimeKind": "subagent", "parentActiveSessionId": "ccc111", "parentSessionId": "sess-c" },
+        ],
+        "messagesByActiveSessionId": {
+            "rrr000": [{ "role": "user", "content": "root self" }],
+            "ccc111": [{ "role": "user", "content": "child named parent" }],
+            "parent": [{ "role": "user", "content": "exact active id" }],
+        },
+    }), None).await;
+    for (id, summary, expected) in [
+        (
+            "aaa111",
+            json!({"sessionId": "sess-a", "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p"}),
+            "child named parent",
+        ),
+        (
+            "ccc111",
+            json!({"sessionId": "sess-c", "parentActiveSessionId": "aaa111", "parentSessionId": "sess-a"}),
+            "exact active id",
+        ),
+        ("rrr000", json!({"sessionId": "sess-r"}), "root self"),
+    ] {
+        let reply = observe_controller_for(socket.clone(), id, summary)
+            .session_messages("parent", 0, 10, vec!["*".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(reply["messages"][0]["message"]["content"], expected);
+    }
+}
+
+#[tokio::test]
+async fn observe_parent_alias_rejects_ambiguity() {
+    let dir = crate::test_support::restricted_temp_dir();
+    let socket = dir.path().join("sup.sock");
+    spawn_fake_supervisor(socket.clone(), json!({ "sessions": [
+        { "activeSessionId": "ppp111", "sessionId": "sess-old" },
+        { "activeSessionId": "qqq222", "sessionId": "sess-p" },
+        { "activeSessionId": "aaa111", "sessionId": "sess-a", "runtimeKind": "subagent",
+          "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p" },
+        { "activeSessionId": "bbb222", "sessionId": "sess-b", "runtimeKind": "subagent",
+          "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p" },
+        { "activeSessionId": "ccc333", "sessionId": "sess-c", "sessionName": "parent", "runtimeKind": "subagent",
+          "parentActiveSessionId": "aaa111", "parentSessionId": "sess-a" },
+        { "activeSessionId": "ddd444", "sessionId": "sess-d", "sessionName": "parent", "runtimeKind": "subagent",
+          "parentActiveSessionId": "aaa111", "parentSessionId": "sess-a" },
+    ]}), None).await;
+    for (id, session_id, expected_ids, excluded_ids) in [
+        (
+            "aaa111",
+            "sess-a",
+            ["ccc333", "ddd444"],
+            ["ppp111", "qqq222"],
+        ),
+        (
+            "bbb222",
+            "sess-b",
+            ["ppp111", "qqq222"],
+            ["ccc333", "ddd444"],
+        ),
+    ] {
+        let error = observe_controller_for(socket.clone(), id, json!({
+            "sessionId": session_id, "parentActiveSessionId": "ppp111", "parentSessionId": "sess-p",
+        }))
+        .session_messages("parent", 0, 10, vec!["*".to_string()])
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Ambiguous active session \"parent\""),
+            "{error}"
+        );
+        assert!(
+            expected_ids.into_iter().all(|id| error.contains(id)),
+            "{error}"
+        );
+        assert!(
+            excluded_ids.into_iter().all(|id| !error.contains(id)),
+            "{error}"
+        );
+    }
 }
 
 /// The error/context observability fields (operator directive

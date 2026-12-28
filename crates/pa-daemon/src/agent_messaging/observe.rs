@@ -46,7 +46,7 @@ impl LinkAgentObserveController {
         let data = self
             .link
             .request_success(
-                json!({ "type": "list", "all": true }),
+                json!({ "type": "list", "all": true, "purpose": "agent_observe" }),
                 std::time::Duration::from_secs(30),
             )
             .await?;
@@ -137,7 +137,8 @@ impl LinkAgentObserveController {
 
 /// Resolve within the nuclear family using the registry's normalized id-suffix
 /// and exact-name contract, or the exact RLM child id. Exact active ids retain
-/// direct-lookup precedence.
+/// direct-lookup precedence. If no selector matches, `parent` names the unique
+/// parent in the family.
 fn find_target(
     mut summaries: Vec<AgentObserveSummary>,
     target: &str,
@@ -148,18 +149,21 @@ fn find_target(
     {
         return Ok(Some(summaries.remove(at)));
     }
-    let mut matches: Vec<_> = summaries
-        .into_iter()
-        .filter(|summary| {
-            summary
-                .active_session_id
-                .as_deref()
-                .is_some_and(|id| crate::registry::selector_matches(id, target))
-                || crate::registry::selector_matches(&summary.session_id, target)
-                || summary.session_name.as_deref() == Some(target)
-                || summary.rlm_child_id.as_deref() == Some(target)
-        })
-        .collect();
+    let by_selector = |summary: &AgentObserveSummary| {
+        summary
+            .active_session_id
+            .as_deref()
+            .is_some_and(|id| crate::registry::selector_matches(id, target))
+            || crate::registry::selector_matches(&summary.session_id, target)
+            || summary.session_name.as_deref() == Some(target)
+            || summary.rlm_child_id.as_deref() == Some(target)
+    };
+    if target == "parent" && !summaries.iter().any(by_selector) {
+        summaries.retain(|summary| summary.relationship == Some(AgentFamilyRelationship::Parent));
+    } else {
+        summaries.retain(by_selector);
+    }
+    let mut matches = summaries;
     if matches.len() > 1 {
         let rendered = matches
             .iter()
