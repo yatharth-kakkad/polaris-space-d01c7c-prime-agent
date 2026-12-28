@@ -1,0 +1,1 @@
+- Fixed missing command-line tools in macOS kernels launched with the default Finder search path, without replacing custom paths.
