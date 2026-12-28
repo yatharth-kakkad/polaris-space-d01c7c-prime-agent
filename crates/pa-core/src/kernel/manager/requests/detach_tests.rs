@@ -724,18 +724,18 @@ async fn a_cell_inside_its_budget_never_detaches() {
     manager.kill();
 }
 
-/// The fake kernel behind the stop tests: an execute cell that hangs
-/// forever and IGNORES interrupts (they are only counted), so the
-/// stop watcher's grace expires and the kernel must be retired.
+/// A fake kernel that counts but ignores interrupts. Only a test's explicit
+/// release frame lets the cell finish, independently of the stop watcher.
 fn runaway_cell_kernel(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let python = dir.join("runaway-cell-kernel");
     std::fs::write(
         &python,
         r#"#!/usr/bin/env python3
-import json, os, queue, sys, threading, time
+import json, os, queue, sys, threading
 print(json.dumps({"event": "ready", "protocol": 3, "python": "3.13.0"}), flush=True)
 cells = queue.Queue()
+release = threading.Event()
 def reader():
     # The real runtime's shape: stdin is parsed on a daemon thread, so an
     # interrupt frame lands MID-CELL. This kernel ignores it (the marks
@@ -748,6 +748,8 @@ def reader():
         if req.get("type") == "interrupt":
             with open(os.path.abspath(__file__) + ".interrupts", "a") as fh:
                 fh.write("x")
+        elif req.get("type") == "release":
+            release.set()
         elif req.get("type") == "execute":
             cells.put(req)
     cells.put(None)
@@ -758,8 +760,8 @@ while True:
         break
     rid = req.get("id")
     print(json.dumps({"event": "stdout", "id": rid, "text": "starting\n"}), flush=True)
-    while True:
-        time.sleep(0.1)
+    release.wait()
+    print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
 "#,
     )
     .expect("write fake kernel");
@@ -771,11 +773,13 @@ while True:
 /// A user cancel of an ATTACHED cell that ignores its interrupt
 /// force-aborts the call after the grace and keeps the kernel: the
 /// interrupt was really sent, the result is a plain abort, and the
-/// manager stays live (the next cell meets the busy-after-interrupt
-/// wait, as before backgrounding existed).
+/// manager stays live. Reuse pays one wait window until the matching `done`.
 #[tokio::test]
 async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kernel() {
     use super::*;
+    use crate::kernel::manager::AttachedKernelBusy;
+    use crate::kernel::shared::KERNEL_BUSY_REUSE_WAIT_MS;
+
     let dir = tempfile::TempDir::new().expect("temp dir");
     let python = runaway_cell_kernel(dir.path());
     let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
@@ -787,12 +791,20 @@ async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kern
         .await
         .expect("ready handshake");
     let started = Instant::now();
-    let executing = manager.execute("hang", ExecuteOptions::default());
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let on_stream = Arc::clone(&ready);
+    let executing = manager.execute(
+        "hang",
+        ExecuteOptions {
+            on_stream: Some(Arc::new(move |_, _| on_stream.notify_one())),
+            ..Default::default()
+        },
+    );
     tokio::pin!(executing);
     // The user cancel fires while the attached cell runs (the Esc path).
     let cancel_manager = manager.clone();
     let cancel = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        ready.notified().await;
         cancel_manager.abort_user_execution()
     });
     let result = tokio::time::timeout(Duration::from_secs(6), &mut executing)
@@ -816,6 +828,56 @@ async fn a_user_cancel_force_aborts_an_attached_ignoring_cell_and_keeps_the_kern
         started.elapsed() < Duration::from_secs(5),
         "the stop is bounded: {:?}",
         started.elapsed()
+    );
+
+    let id = lock(&manager.inner.guarded).active_executions[0]
+        .request_id
+        .clone();
+    assert!(!manager.stop_detached_execution(&id).await);
+    // Block stdin through the first window: no pending interrupt writer
+    // may outlive it and send a frame after the pipe becomes writable.
+    let stdin = lock(&manager.inner.child).as_ref().unwrap().stdin.clone();
+    let writer = stdin.lock().await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let busy = manager
+        .execute("first", ExecuteOptions::default())
+        .await
+        .unwrap_err()
+        .downcast::<AttachedKernelBusy>()
+        .expect("attached refusal");
+    assert!(start.elapsed() >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS));
+    drop(writer);
+    let retry = tokio::time::Instant::now();
+    for code in ["second", "third"] {
+        let error = manager
+            .execute(code, ExecuteOptions::default())
+            .await
+            .unwrap_err();
+        assert!(error.is::<AttachedKernelBusy>());
+    }
+    assert_eq!(retry.elapsed(), Duration::ZERO);
+    tokio::time::resume();
+    assert!(busy.blocker.upgrade().is_some());
+
+    manager
+        .inner
+        .write_line(&json!({ "type": "release" }))
+        .await
+        .expect("release cell");
+    wait_until(Duration::from_secs(5), "matching done", || {
+        lock(&manager.inner.guarded).active_executions.is_empty()
+    })
+    .await;
+    assert!(busy.blocker.upgrade().is_none());
+    let after = manager
+        .execute("after", ExecuteOptions::default())
+        .await
+        .expect("the same kernel admits new work after done");
+    assert_eq!(after.status, ExecuteStatus::Ok);
+    assert_eq!(
+        std::fs::read_to_string(python.with_extension("interrupts")).unwrap(),
+        "x"
     );
     manager.kill();
 }

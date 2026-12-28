@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 use super::requests::HeadTailBuffer;
 use super::{
     anyhow, json, live_kernels, lock, parse_sent_agent_message, AbortSignal, ActiveExecution,
-    Admission, Arc, AsyncWriteExt, Duration, ExecuteResult, ExecuteStatus, Inner, Instant,
-    InternalExecuteResult, LateSentAgentMessageCallback, Lifecycle, Signal, Value,
-    AGENT_MESSAGE_DISPLAY_MIME, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
-    KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
-    KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS, MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
+    Admission, Arc, AsyncWriteExt, AttachedKernelBusy, Duration, ExecuteResult, ExecuteStatus,
+    Inner, InternalExecuteResult, LateSentAgentMessageCallback, Lifecycle, Signal, Value,
+    AGENT_MESSAGE_DISPLAY_MIME, KERNEL_BUSY_BACKGROUND_CELL_MESSAGE,
+    KERNEL_BUSY_INTERRUPT_INTERVAL_MS, KERNEL_BUSY_REUSE_WAIT_MS, MAX_BACKGROUND_OUTPUT_CHARS,
+    MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
 };
 
 impl Inner {
@@ -100,58 +100,68 @@ impl Inner {
         }
     }
 
-    /// Wait until no running request blocks `admission`, bounded by the
-    /// busy-reuse window. A blocking attached cell is interrupted while it
-    /// waits — a detached (backgrounded) one never is: nobody awaits that
-    /// work any more, so the wait answers the background-cell message instead.
+    /// The queue admits at most one attached request. Give that request one
+    /// interrupt window, even if many callers try to reuse the kernel before
+    /// its `done` arrives. Never interrupt detached work for reuse.
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(
-        self: &Arc<Self>,
+        &self,
         admission: Admission,
         signal: Option<&AbortSignal>,
     ) -> anyhow::Result<()> {
-        let blocking = |g: &super::Guarded| -> Vec<Arc<ActiveExecution>> {
-            g.active_executions
-                .iter()
-                .filter(|active| match admission {
-                    Admission::Exclusive => true,
-                    Admission::BesideDetached => !active.detached.load(Ordering::SeqCst),
-                })
-                .cloned()
-                .collect()
-        };
-        let started = Instant::now();
+        let mut retry_at = tokio::time::Instant::now();
+        let deadline = retry_at + Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS);
         loop {
             let notified = self.busy_notify.notified();
-            let attached_ids: Vec<String> = {
+            let attached = {
                 let g = lock(&self.guarded);
-                let blocking = blocking(&g);
-                if blocking.is_empty() {
+                let attached = g
+                    .active_executions
+                    .iter()
+                    .find(|active| !active.detached.load(Ordering::SeqCst));
+                if g.active_executions.is_empty()
+                    || (attached.is_none() && admission == Admission::BesideDetached)
+                    || signal.is_some_and(AbortSignal::is_aborted)
+                {
                     return Ok(());
                 }
                 if g.lifecycle.is_shut_down() {
                     return Err(anyhow!("Kernel has been shut down"));
                 }
-                blocking
-                    .iter()
-                    .filter(|active| !active.detached.load(Ordering::SeqCst))
-                    .map(|active| active.request_id.clone())
-                    .collect()
+                attached.cloned()
             };
-            let elapsed = started.elapsed();
-            if elapsed >= Duration::from_millis(KERNEL_BUSY_REUSE_WAIT_MS) {
-                break;
-            }
-            let wait_ms = (KERNEL_BUSY_REUSE_WAIT_MS - elapsed.as_millis() as u64)
-                .min(KERNEL_BUSY_INTERRUPT_INTERVAL_MS);
-            let wait = tokio::time::sleep(Duration::from_millis(wait_ms.max(1)));
-            let interrupt = (!attached_ids.is_empty()).then(|| {
-                let inner = Arc::clone(self);
-                tokio::spawn(async move {
-                    for id in attached_ids {
-                        let _ = inner.interrupt(Some(&id)).await;
+            let now = tokio::time::Instant::now();
+            if let Some(active) = &attached {
+                let mut buffers = lock(&active.buffers);
+                if now >= deadline || buffers.reuse_blocker.is_some() {
+                    if !lock(&self.guarded).holds(active) {
+                        continue;
                     }
-                })
-            });
+                    let blocker = buffers.reuse_blocker.get_or_insert_with(|| Arc::new(()));
+                    return Err(AttachedKernelBusy {
+                        blocker: Arc::downgrade(blocker),
+                    }
+                    .into());
+                }
+            } else if now >= deadline {
+                return Err(anyhow!("{KERNEL_BUSY_BACKGROUND_CELL_MESSAGE}"));
+            }
+
+            // A detached completion can also wake us. Keep the retry cadence
+            // and never leave an interrupt writer queued behind a blocked stdin.
+            let target = if now >= retry_at {
+                retry_at =
+                    (now + Duration::from_millis(KERNEL_BUSY_INTERRUPT_INTERVAL_MS)).min(deadline);
+                attached
+            } else {
+                None
+            };
+            let wait = async {
+                if let Some(active) = target {
+                    let interrupt = self.interrupt(Some(&active.request_id));
+                    let _ = tokio::time::timeout_at(retry_at, interrupt).await;
+                }
+                tokio::time::sleep_until(retry_at).await;
+            };
             tokio::select! {
                 () = notified => {}
                 () = wait => {}
@@ -160,28 +170,9 @@ impl Inner {
                         Some(signal) => signal.cancelled().await,
                         None => std::future::pending().await,
                     }
-                } => {
-                    if let Some(interrupt) = interrupt {
-                        interrupt.abort();
-                    }
-                    return Ok(());
-                }
+                } => return Ok(()),
             }
         }
-        let blocking = blocking(&lock(&self.guarded));
-        if blocking.is_empty() {
-            return Ok(());
-        }
-        Err(
-            if blocking
-                .iter()
-                .all(|active| active.detached.load(Ordering::SeqCst))
-            {
-                anyhow!("{KERNEL_BUSY_BACKGROUND_CELL_MESSAGE}")
-            } else {
-                anyhow!("{KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE}")
-            },
-        )
     }
 
     fn notify_active_execution_idle(&self) {
@@ -194,6 +185,7 @@ impl Inner {
             return;
         }
         for execution in executions {
+            lock(&execution.buffers).reuse_blocker = None;
             if let Some(tx) = lock(&execution.result_tx).take() {
                 let _ = tx.send(Err(anyhow!("{message}")));
             }
@@ -222,6 +214,9 @@ impl Inner {
     fn resolve_execution(&self, execution: &Arc<ActiveExecution>, clear_active: bool) {
         let did_clear_active = clear_active && self.remove_active_execution(execution);
         let mut buffers = lock(&execution.buffers);
+        if did_clear_active {
+            buffers.reuse_blocker = None;
+        }
         if !buffers.settled {
             buffers.settled = true;
             // The execution settled: its watchers exit rather than await a
