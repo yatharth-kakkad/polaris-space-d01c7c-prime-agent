@@ -454,6 +454,37 @@ class AtomicityTest(ApplyPatchTestCase):
         self.assertEqual(list(Path(".").iterdir()), [])
 
 
+class MatchingTest(unittest.TestCase):
+    def test_overlapping_matches_normalize_once_and_eof_checks_only_the_tail(self) -> None:
+        module = _load_apply_patch_module()
+        texts = ["x"] * 100 + ["a", "b", "a", "b", "a"]
+        pattern = ["a", "b", "a"]
+        normalized: list[str] = []
+
+        def normalize(line: str) -> str:
+            normalized.append(line)
+            return line
+
+        self.assertEqual(
+            module._positions(texts, pattern, 0, eof_anchor=False, normalize=normalize),
+            [100, 102],
+        )
+        self.assertLessEqual(len(normalized), len(texts) + len(pattern))
+        normalized.clear()
+        self.assertEqual(
+            module._positions(texts, pattern, 101, eof_anchor=True, normalize=normalize), [102]
+        )
+        self.assertLessEqual(len(normalized), 2 * len(pattern))
+        self.assertEqual(
+            module._positions(texts, pattern, 103, eof_anchor=True, normalize=normalize), []
+        )
+        normalized.clear()
+        self.assertEqual(
+            module._positions(texts, pattern, 102, eof_anchor=False, normalize=normalize), [102]
+        )
+        self.assertLessEqual(len(normalized), 2 * len(pattern))
+
+
 class ErrorDiagnosticsTest(ApplyPatchTestCase):
     def test_missing_begin_marker(self) -> None:
         error = self.apply_error("just some text")
@@ -552,14 +583,30 @@ class ErrorDiagnosticsTest(ApplyPatchTestCase):
         )
         self.assertIn("does not exist", str(error))
 
-    def test_ambiguous_hunk_names_the_count(self) -> None:
-        self.write("dup.txt", "same\nother\nsame\n")
+    def test_ambiguous_hunk_reports_bounded_candidate_lines(self) -> None:
+        content = "header\n" + "same\nother\n" * 12
+        self.write("dup.txt", content)
         error = self.apply_error(
             "*** Begin Patch\n*** Update File: dup.txt\n@@\n-same\n+diff\n*** End Patch"
         )
-        self.assertIn('Update File "dup.txt" hunk 1: context matches 2 places', str(error))
+        self.assertIn('Update File "dup.txt" hunk 1: context matches 12 places', str(error))
+        self.assertIn("candidate lines 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, ...", str(error))
         self.assertIn("unambiguous", str(error))
-        self.assertEqual(Path("dup.txt").read_text(encoding="utf-8"), "same\nother\nsame\n")
+        self.assertEqual(Path("dup.txt").read_text(encoding="utf-8"), content)
+
+    def test_ambiguous_trimmed_context_reports_normalized_candidate_lines(self) -> None:
+        content = "a  \nend\nseparator\na\t\nend\nlast\n"
+        self.write("trimmed.txt", content)
+        error = self.apply_error(
+            "*** Begin Patch\n*** Update File: trimmed.txt\n@@\n"
+            "-a\n end\n\n+A\n*** End Patch"
+        )
+        self.assertIn(
+            "2 places ignoring trailing whitespace after dropping the trailing empty line",
+            str(error),
+        )
+        self.assertIn("candidate lines 1, 4", str(error))
+        self.assertEqual(Path("trimmed.txt").read_text(encoding="utf-8"), content)
 
     def test_missing_context_lists_failing_lines(self) -> None:
         self.write("f.txt", "aaa\nbbb\n")
