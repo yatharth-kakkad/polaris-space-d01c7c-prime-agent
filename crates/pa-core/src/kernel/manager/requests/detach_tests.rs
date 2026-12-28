@@ -15,7 +15,7 @@ async fn wait_until(within: std::time::Duration, what: &str, mut ready: impl FnM
 /// A manager on a kernel that records every snapshot request as a line
 /// in `snapshot-frames` beside it, with an 800 ms snapshot debounce. A
 /// `slow-error` cell settles in error at 7 s, a `slow-ok` cell settles ok
-/// at 2 s, any other cell at once.
+/// at 2 s, and a `parked` cell only on a release frame. Other cells settle at once.
 fn snapshot_counting_manager(dir: &std::path::Path) -> super::ReplKernelManager {
     use std::os::unix::fs::PermissionsExt;
 
@@ -31,7 +31,9 @@ for line in sys.stdin:
     rid = req.get("id")
     kind = req.get("type")
     if kind == "execute":
-        if "slow-error" in line:
+        if "parked" in line:
+            parked = rid
+        elif "slow-error" in line:
             time.sleep(7.0)
             print(json.dumps({"event": "done", "id": rid, "status": "error", "reason": "boom"}), flush=True)
         elif "slow-ok" in line:
@@ -39,10 +41,19 @@ for line in sys.stdin:
             print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
         else:
             print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+    elif kind == "release":
+        with open(os.path.join(here, "snapshot-frames"), "a") as f:
+            f.write("done\n")
+        print(json.dumps({"event": "done", "id": parked, "status": "ok"}), flush=True)
     elif kind == "snapshot":
         with open(os.path.join(here, "snapshot-frames"), "a") as f:
             f.write("frame\n")
         print(json.dumps({"event": "done", "id": rid, "status": "ok", "saved": [], "skipped": [], "bytes": 0}), flush=True)
+    elif kind == "shutdown":
+        with open(os.path.join(here, "snapshot-frames"), "a") as f:
+            f.write("shutdown\n")
+        print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+        break
 "#;
     let python = dir.join("snapshot-counting-kernel");
     std::fs::write(&python, SNAPSHOT_COUNTING_KERNEL).expect("write fake kernel");
@@ -59,6 +70,59 @@ for line in sys.stdin:
         }),
         ..Default::default()
     })
+}
+
+#[tokio::test]
+async fn shutdown_snapshots_after_a_refused_attached_cell_finishes() {
+    use super::*;
+    use crate::kernel::manager::AttachedKernelBusy;
+    use crate::kernel::shared::KernelShutdownOptions;
+
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let manager = snapshot_counting_manager(dir.path());
+    manager.start(KernelStartOptions::default()).await.unwrap();
+    tokio::time::pause();
+    let aborted = manager
+        .execute_bounded(
+            "parked",
+            ExecuteOptions::default(),
+            /*execution_timeout_ms*/ Some(100),
+        )
+        .await
+        .unwrap();
+    assert_eq!(aborted.status, ExecuteStatus::Aborted);
+    let refusal = manager
+        .execute("retry", ExecuteOptions::default())
+        .await
+        .unwrap_err();
+    assert!(refusal.is::<AttachedKernelBusy>());
+    tokio::time::resume();
+
+    // Do not let the old cell finish until shutdown has sent its interrupt
+    // and taken the queue for the final flush.
+    let release = async {
+        wait_until(
+            Duration::from_secs(5),
+            "waiting for the final flush",
+            || manager.inner.execution_queue.try_lock().is_err(),
+        )
+        .await;
+        manager
+            .inner
+            .write_line(&json!({ "type": "release" }))
+            .await
+            .unwrap();
+    };
+    let shutdown = manager.shutdown(KernelShutdownOptions {
+        snapshot: true,
+        ..Default::default()
+    });
+    let (performed, ()) = tokio::join!(shutdown, release);
+    assert!(performed.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("snapshot-frames")).unwrap(),
+        "done\nframe\nshutdown\n"
+    );
 }
 
 /// The debounced snapshot behind a detached cell stays owed and runs
