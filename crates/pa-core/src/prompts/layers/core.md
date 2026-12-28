@@ -222,7 +222,7 @@ prime-agent compacts automatically when there is only a given number of tokens l
 - `compact.status() -> dict`: context usage & threshold before auto-compaction
 <!-- /feature -->
 <!-- feature:transcript -->
-- `await rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*") -> list[RLMMessage]` / `await rlm.session.count(role="*") -> int`: this session's own transcript on the active branch, oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
+- `rlm.session.messages(start: int = -10, limit: int = 10, *, role: str | tuple[str, ...] = "*") -> list[RLMMessage]` / `rlm.session.count(role="*") -> int`: await both methods. They read this session's transcript on the active branch, oldest first, including the messages compaction summarized away (each compaction in place as a `compactionSummary` message); `messages` returns `rows[start:][:limit]` (Python slice semantics) of the rows whose role matches `role`, fnmatch globs over `user`, `assistant`, `toolResult`, `custom`, `compactionSummary`, `branchSummary`, `bashExecution`; `count` returns `len(rows)`
 - `RLMMessage`
   - `index: int`: the position in `rows` for the same `role`; the page before `msgs` is `await rlm.session.messages(max(0, i - k), min(k, i), role=role)` with `i = msgs[0].index`
   - `id: str`: the entry id
