@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use anyhow::Context as _;
+use pa_core::kernel::{
+    create_default_rlm_subagent_session_name, normalize_requested_rlm_subagent_session_name,
+};
 use pa_core::session_engine::agent_messaging::{
     create_agent_session_message_id, create_agent_session_message_prompt,
     create_agent_session_message_row, AgentFamilyMember, AgentFamilyRelationship,
@@ -739,6 +743,10 @@ impl RlmSubagentHost for InlineHost {
             if node.depth >= node.max_depth {
                 return Err(rlm_depth_limit_error(node.depth, node.max_depth));
             }
+            let requested_name = normalize_requested_rlm_subagent_session_name(
+                request.name.as_deref(),
+                "rlm.spawn",
+            )?;
             let recipe = match request.cwd.as_deref() {
                 None => Arc::clone(&node.recipe),
                 Some(requested) => {
@@ -756,11 +764,8 @@ impl RlmSubagentHost for InlineHost {
             };
             let config = &recipe.options.config;
             let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            let name = request.name.clone().unwrap_or_else(|| {
-                pa_core::kernel::rlm_runtime::create_default_rlm_subagent_session_name(
-                    &request.prompt,
-                    &child_id,
-                )
+            let name = requested_name.unwrap_or_else(|| {
+                create_default_rlm_subagent_session_name(&request.prompt, &child_id)
             });
             // Host requests run as detached tasks: same-parent spawns
             // serialize on the node's spawn gate so the name check and the
@@ -1184,8 +1189,7 @@ impl RlmSubagentHost for InlineHost {
                 .as_deref()
                 .is_none_or(|target| target == node.session_id);
             if self_target {
-                rename_session(&node, &name).await?;
-                return Ok(name);
+                return rename_session(&node, name).await;
             }
             let target = session_id.unwrap_or_default();
             let children = node.children.lock().await.clone();
@@ -1210,14 +1214,19 @@ impl RlmSubagentHost for InlineHost {
                     "rlm.rename can only rename the current session or one of its direct children"
                 );
             };
-            rename_session(&child.node, &name).await?;
-            Ok(name)
+            rename_session(&child.node, name).await
         })
     }
 }
 
 /// Append one durable `session_info` name row to a node's session.
-async fn rename_session(node: &Arc<InlineSessionNode>, name: &str) -> anyhow::Result<()> {
+async fn rename_session(node: &Arc<InlineSessionNode>, name: String) -> anyhow::Result<String> {
+    let name = if node.depth > 0 {
+        normalize_requested_rlm_subagent_session_name(Some(&name), "rlm.rename")?
+            .context("rlm.rename requires a name")?
+    } else {
+        name
+    };
     let parent = node.parent_node();
     let _name_guard = if let Some(parent) = &parent {
         Some(parent.spawn_gate.lock().await)
@@ -1227,9 +1236,9 @@ async fn rename_session(node: &Arc<InlineSessionNode>, name: &str) -> anyhow::Re
     if let Some(parent) = &parent {
         for sibling in parent.children.lock().await.iter() {
             if !Arc::ptr_eq(&sibling.node, node)
-                && sibling.node.session_name().as_deref() == Some(name)
+                && sibling.node.session_name().as_deref() == Some(name.as_str())
             {
-                return Err(spawn_name_unavailable_error(name, node.depth));
+                return Err(spawn_name_unavailable_error(&name, node.depth));
             }
         }
     }
@@ -1241,10 +1250,10 @@ async fn rename_session(node: &Arc<InlineSessionNode>, name: &str) -> anyhow::Re
     let persistence = engine.session.shared_persistence();
     let mut session = persistence.lock().await;
     session
-        .append_session_info(name)
+        .append_session_info(&name)
         .map_err(anyhow::Error::from)?;
-    *node.session_name.lock().unwrap() = Some(name.to_string());
-    Ok(())
+    *node.session_name.lock().unwrap() = Some(name.clone());
+    Ok(name)
 }
 
 fn roster_entry(
@@ -1468,27 +1477,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn inline_spawn_refuses_model_before_resolving_the_child_directory() {
+    async fn inline_spawn_validates_model_and_name_before_resolving_the_child_directory() {
         let directory = tempfile::tempdir().unwrap();
         let options = run_options(directory.path());
         let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
-        let node = root_node(&options, &manager, /*faux*/ None);
+        let mut node = root_node(&options, &manager, /*faux*/ None);
+        Arc::get_mut(&mut node).unwrap().max_depth = 2;
+        for (name, model, expected) in [
+            ("worker", Some("p/m"), "Omit model"),
+            ("Review the logs", None, "1–2 words"),
+        ] {
+            let error = InlineHost(Arc::clone(&node))
+                .spawn(RlmSpawnRequest {
+                    prompt: "check".into(),
+                    name: Some(name.into()),
+                    model: model.map(str::to_string),
+                    thinking: None,
+                    subagent_effort: None,
+                    kind: RlmSpawnKind::Subagent,
+                    cwd: Some("nonexistent".into()),
+                    spawned_by_request_id: None,
+                    factory: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(node.children.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inline_subagent_self_rename_rejects_three_words_before_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let mut node = root_node(&options, &manager, /*faux*/ None);
+        Arc::get_mut(&mut node).unwrap().depth = 1;
         let error = InlineHost(Arc::clone(&node))
-            .spawn(RlmSpawnRequest {
-                prompt: "check".into(),
-                name: Some("worker".into()),
-                model: Some("p/m".into()),
-                thinking: None,
-                subagent_effort: None,
-                kind: RlmSpawnKind::Subagent,
-                cwd: Some("nonexistent".into()),
-                spawned_by_request_id: None,
-                factory: None,
-            })
+            .rename("Review the logs".into(), Some(node.session_id.clone()))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Omit model"), "{error}");
-        assert!(node.children.lock().await.is_empty());
+        assert!(error.to_string().contains("1–2 words"), "{error}");
     }
 
     #[tokio::test]

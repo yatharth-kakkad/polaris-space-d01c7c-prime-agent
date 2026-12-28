@@ -14,7 +14,8 @@ use toml::Spanned;
 
 use crate::duration::parse_duration_ms;
 use crate::limits::{
-    FOREACH_MAX, MAX_CHILDREN, MAX_ENTRIES, MAX_PARALLEL, MAX_RETRIES, MAX_STATES, MAX_TRANSITIONS,
+    subagent_name_limit, FOREACH_MAX, MAX_CHILDREN, MAX_ENTRIES, MAX_PARALLEL, MAX_RETRIES,
+    MAX_STATES, MAX_TRANSITIONS,
 };
 use crate::machine::{
     Agent, Diagnostic, FailurePolicy, Foreach, Input, Machine, Output, Param, PythonCall, Route,
@@ -25,7 +26,6 @@ use crate::types::{self, parse_slot, parse_type, record_names, Records, Slot, Ty
 pub const MACHINE_FILE: &str = "machine.toml";
 pub const CONTEXT_FILE: &str = "prompts/_context.md";
 
-const LABEL_MAX_CHARS: usize = 64;
 const SEVERITIES: [&str; 4] = ["blocker", "major", "minor", "nit"];
 
 /// Entries of a TOML table in the order the file wrote them.
@@ -956,14 +956,12 @@ fn build_agent(
             ));
         }
     }
-    if let Some(label) = &raw.name {
-        if label.chars().count() > LABEL_MAX_CHARS {
-            problems.push(Diagnostic::new(
-                MACHINE_FILE,
-                format!("{at}.agent.name"),
-                format!("at most {LABEL_MAX_CHARS} characters"),
-            ));
-        }
+    if let Some(limit) = raw.name.as_deref().and_then(subagent_name_limit) {
+        problems.push(Diagnostic::new(
+            MACHINE_FILE,
+            format!("{at}.agent.name"),
+            format!("expected {limit}"),
+        ));
     }
     if Path::new(&raw.prompt)
         .extension()

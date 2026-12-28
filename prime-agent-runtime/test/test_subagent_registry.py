@@ -68,6 +68,38 @@ class RlmSubagentRegistryTest(unittest.TestCase):
                 asyncio.run(rlm_module.rlm.spawn("check", name="worker", model="p/m"))
             host_request.assert_not_awaited()
 
+    def test_spawn_preflights_name_before_isolation(self) -> None:
+        cases = (
+            ("fleet:api\u2003review\tthird", ValueError, "1–2 words"),
+            ("é" * 65, RuntimeError, "at most 64 characters"),
+        )
+        with patch.object(rlm_module.sandbox, "create") as create, patch.object(
+            rlm_module, "host_request", AsyncMock()
+        ) as host_request:
+            for name, error, message in cases:
+                with self.subTest(name=name), self.assertRaisesRegex(error, message):
+                    asyncio.run(rlm_module.spawn("check", name=name, isolate=True))
+            create.assert_not_called()
+            host_request.assert_not_awaited()
+
+    def test_spawn_preserves_valid_name_and_counts_characters_after_trim(self) -> None:
+        for name in ("  fleet:api\u2003review  ", "  " + "é" * 64 + "  "):
+            with self.subTest(name=name):
+                host_request = AsyncMock(
+                    return_value={
+                        "rlm_child_id": "sub-a1b2c3d4",
+                        "name": name.strip(),
+                        "session_dir": "/tmp/parent/sub-a1b2c3d4",
+                        "model": "mock/mock-1",
+                    }
+                )
+                with patch.object(rlm_module, "host_request", host_request):
+                    handle = asyncio.run(rlm_module.rlm.spawn("check", name=name))
+                self.assertEqual(handle.name, name.strip())
+                host_request.assert_awaited_once_with(
+                    "rlm.run", {"prompt": "check", "kwargs": {"name": name}}
+                )
+
     def test_forwards_name_and_cwd_and_reports_host_chosen_model(self) -> None:
         host_request = AsyncMock(
             return_value={
@@ -293,6 +325,44 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             asyncio.run(rlm_module.rename("bench-runner", session_id=123))
         with self.assertRaisesRegex(TypeError, "new_name must be str"):
             asyncio.run(rlm_module.rename(5))
+
+    def test_child_rename_preflights_names_but_self_and_string_ids_go_to_host(self) -> None:
+        handle = rlm_module.RLMSpawnHandle(
+            rlm_child_id="sub-a1b2c3d4",
+            name="worker",
+            session_dir=Path("/tmp/parent/sub-a1b2c3d4"),
+            model="mock/mock-1",
+        )
+        row = rlm_module.RLMSubagent(
+            rlm_child_id=handle.rlm_child_id,
+            active_session_id="active-child",
+            session_id="session-child",
+            session_name=handle.name,
+            session_dir=handle.session_dir,
+            status="running",
+        )
+        cases = (
+            ("fleet:api\u2003review\tthird", ValueError, "1–2 words"),
+            ("é" * 65, RuntimeError, "at most 64 characters"),
+        )
+        for target in (handle, row):
+            for name, error, message in cases:
+                with self.subTest(target=target, name=name):
+                    with patch.object(rlm_module, "host_request", AsyncMock()) as host_request:
+                        with self.assertRaisesRegex(error, message):
+                            asyncio.run(rlm_module.rename(name, session_id=target))
+                        host_request.assert_not_awaited()
+
+        name = "three word title"
+        for target in (None, "own-session-id"):
+            with self.subTest(target=target):
+                host_request = AsyncMock(return_value={"name": name})
+                with patch.object(rlm_module, "host_request", host_request):
+                    self.assertEqual(asyncio.run(rlm_module.rename(name, session_id=target)), name)
+                expected = {"name": name}
+                if target is not None:
+                    expected["session_id"] = target
+                host_request.assert_awaited_once_with("rlm.rename", expected)
 
     def test_rejects_invalid_registry_payload(self) -> None:
         host_request = AsyncMock(return_value={"subagents": [{"status": "completed"}]})
@@ -765,20 +835,20 @@ class RlmSpawnManyTest(unittest.TestCase):
                 rlm_module.spawn_many(
                     [
                         {"prompt": "task 0", "name": "worker-0"},
-                        {"prompt": "task 1", "name": "worker-1", "model": None},
+                        {"prompt": "task 1", "name": "fleet:api\u2003review", "model": None},
                         {"prompt": "task 2", "name": "worker-2", "cwd": "../api"},
                     ]
                 )
             )
 
-        self.assertEqual([handle.name for handle in handles], ["worker-0", "worker-1", "worker-2"])
+        self.assertEqual([handle.name for handle in handles], ["worker-0", "fleet:api\u2003review", "worker-2"])
         self.assertEqual(handles[1].model, "mock/mock-1")
         forwarded = [call.args[1]["kwargs"] for call in host_request.await_args_list]
         self.assertEqual(
             forwarded,
             [
                 {"name": "worker-0"},
-                {"name": "worker-1"},
+                {"name": "fleet:api\u2003review"},
                 {"name": "worker-2", "cwd": "../api"},
             ],
         )
@@ -868,6 +938,7 @@ class RlmSpawnManyTest(unittest.TestCase):
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": ["decision"]}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "   "}],
+            [{"prompt": "task 0", "name": "three word name"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
         ]
         for specs in bad_specs:
             with self.subTest(specs=specs):
@@ -876,6 +947,24 @@ class RlmSpawnManyTest(unittest.TestCase):
                     with self.assertRaisesRegex(TypeError, r"specs\[1\]"):
                         asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
                 host_request.assert_not_awaited()
+
+    def test_preflights_all_name_budgets_before_any_spawn_or_sandbox(self) -> None:
+        cases = (
+            ("fleet:api\u2003review\tthird", ValueError, r"specs\[1\].*1–2 words"),
+            ("é" * 65, RuntimeError, "at most 64 characters"),
+        )
+        with patch.object(rlm_module.sandbox, "create") as create, patch.object(
+            rlm_module, "host_request", AsyncMock()
+        ) as host_request:
+            for name, error, message in cases:
+                specs = [
+                    {"prompt": "first", "name": "worker", "isolate": True},
+                    {"prompt": "second", "name": name},
+                ]
+                with self.subTest(name=name), self.assertRaisesRegex(error, message):
+                    asyncio.run(rlm_module.spawn_many(specs, max_concurrency=1))
+            create.assert_not_called()
+            host_request.assert_not_awaited()
 
     def test_rejects_duplicate_names_before_any_spawn_runs(self) -> None:
         host_request = AsyncMock()

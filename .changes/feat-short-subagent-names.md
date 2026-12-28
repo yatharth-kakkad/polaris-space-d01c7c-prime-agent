@@ -1,0 +1,1 @@
+- Subagents now require one- or two-word names. Batch spawns check every name before starting any children. Existing names and top-level chat titles are unchanged.

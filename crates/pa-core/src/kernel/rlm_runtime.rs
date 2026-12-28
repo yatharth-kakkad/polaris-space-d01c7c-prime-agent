@@ -44,12 +44,8 @@ fn error(operation: &str, message: &str) -> anyhow::Error {
     anyhow::anyhow!("{operation} {message}")
 }
 
-/// Validate the requested subagent session name. `None` when absent.
-///
-/// # Errors
-///
-/// Returns an error, prefixed with `operation`, when the name is empty or too long.
-pub fn normalize_requested_rlm_subagent_session_name(
+/// Validate and trim a session name without child-specific word limits.
+pub(crate) fn normalize_requested_rlm_session_name(
     value: Option<&str>,
     operation: &str,
 ) -> anyhow::Result<Option<String>> {
@@ -65,6 +61,28 @@ pub fn normalize_requested_rlm_subagent_session_name(
         ));
     }
     Ok(Some(name.to_string()))
+}
+
+/// Validate the requested subagent session name. `None` when absent.
+///
+/// # Errors
+///
+/// Returns an error, prefixed with `operation`, when the name is empty, too long,
+/// or has more than two whitespace-delimited words.
+pub fn normalize_requested_rlm_subagent_session_name(
+    value: Option<&str>,
+    operation: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(name) = normalize_requested_rlm_session_name(value, operation)? else {
+        return Ok(None);
+    };
+    if name.split_whitespace().count() > 2 {
+        return Err(error(
+            operation,
+            "subagent name must be 1–2 words (whitespace-delimited)",
+        ));
+    }
+    Ok(Some(name))
 }
 
 /// Validate the requested thinking level. `None` when absent.
@@ -422,18 +440,40 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_session_name() {
+    fn normalizes_subagent_session_name() {
         assert_eq!(
             normalize_requested_rlm_subagent_session_name(Some("  worker "), "rlm.spawn").unwrap(),
             Some("worker".to_string())
+        );
+        assert_eq!(
+            normalize_requested_rlm_subagent_session_name(
+                Some(" \u{2003}fleet: \tworker-1\u{a0} "),
+                "rlm.spawn",
+            )
+            .unwrap(),
+            Some("fleet: \tworker-1".to_string())
         );
         assert_eq!(
             normalize_requested_rlm_subagent_session_name(None, "rlm.spawn").unwrap(),
             None
         );
         assert!(normalize_requested_rlm_subagent_session_name(Some("   "), "rlm.spawn").is_err());
+        let max = "é".repeat(64);
+        assert_eq!(
+            normalize_requested_rlm_subagent_session_name(Some(&max), "rlm.spawn").unwrap(),
+            Some(max)
+        );
         let long = "x".repeat(65);
         assert!(normalize_requested_rlm_subagent_session_name(Some(&long), "rlm.spawn").is_err());
+        assert_eq!(
+            normalize_requested_rlm_subagent_session_name(
+                Some("one\u{2003}two\u{a0}three"),
+                "rlm.spawn",
+            )
+            .unwrap_err()
+            .to_string(),
+            "rlm.spawn subagent name must be 1–2 words (whitespace-delimited)"
+        );
     }
 
     #[test]

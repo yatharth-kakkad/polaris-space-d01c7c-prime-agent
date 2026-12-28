@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
+use pa_core::kernel::normalize_requested_rlm_subagent_session_name;
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
@@ -147,8 +148,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     identity.rlm_max_depth
                 ));
             }
+            let requested_name = normalize_requested_rlm_subagent_session_name(
+                request.name.as_deref(),
+                "rlm.spawn",
+            )?;
             let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-            let name = request.name.clone().unwrap_or_else(|| {
+            let name = requested_name.unwrap_or_else(|| {
                 create_default_rlm_subagent_session_name(&request.prompt, &child_id)
             });
             // A requested name is reserved before the first await and held
@@ -1052,6 +1057,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         "rlm.rename can only rename the current session or one of its direct children"
                     ),
                 }
+            };
+            let name = if record.is_some() || identity.rlm_depth > 0 {
+                normalize_requested_rlm_subagent_session_name(Some(&name), "rlm.rename")?
+                    .context("rlm.rename requires a name")?
+            } else {
+                name
             };
             // Serialize the daemon command and parent-side record update
             // against another rename or delete of this child.

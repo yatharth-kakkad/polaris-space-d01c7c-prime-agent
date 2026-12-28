@@ -17,10 +17,10 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_effort,
-    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
-    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
-    MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_session_name,
+    normalize_requested_rlm_subagent_effort, normalize_requested_rlm_subagent_model,
+    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
+    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -898,7 +898,7 @@ fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
                     &["name", "model", "thinking", "cwd"],
                 )?;
                 let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
-                let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
+                let name = normalize_requested_rlm_session_name(name, OPERATION)?;
                 if let Some(name) = &name {
                     assert_direct_agent_message_target(name)?;
                 }
@@ -1034,11 +1034,10 @@ fn register_rename(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridg
             Box::pin(async move {
                 const OPERATION: &str = "rlm.rename";
                 let data = &payload.data;
-                // The name follows the spawn rules exactly (TS
-                // `createRlmRenameHostHandler` reuses the spawn
-                // normalizer); absent or non-string names read as the
-                // TS "must be a string" error.
-                let Some(name) = normalize_requested_rlm_subagent_session_name(
+                // Root names keep the general session-name rules. The host
+                // applies child-specific rules after resolving the target.
+                // Absent or non-string names read as the TS "must be a string" error.
+                let Some(name) = normalize_requested_rlm_session_name(
                     data.get("name").and_then(Value::as_str),
                     OPERATION,
                 )?
@@ -1727,6 +1726,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_child_names_are_validated_before_admission() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let wiring = wired(dir.path(), Some(host));
+
+        call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "name": " \u{2003}fleet:\tworker-1\u{a0} " } }),
+        )
+        .await
+        .unwrap();
+        call(&wiring, "rlm.run", json!({ "prompt": "p", "kwargs": {} }))
+            .await
+            .unwrap();
+        for name in ["one two three", "one\u{2003}two\u{a0}three"] {
+            let error = call(
+                &wiring,
+                "rlm.run",
+                json!({ "prompt": "p", "kwargs": { "name": name } }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "rlm.spawn subagent name must be 1–2 words (whitespace-delimited)"
+            );
+        }
+        let requests = spawn_requests.lock().await;
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.name.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("fleet:\tworker-1"), None]
+        );
+    }
+
+    #[tokio::test]
     async fn create_session_round_trip_through_the_registry() {
         let dir = tempfile::TempDir::new().unwrap();
         let host = RecordingHost::new();
@@ -1738,7 +1777,7 @@ mod tests {
             json!({
                 "type": "rlm.create_session",
                 "prompt": "start a root session",
-                "kwargs": { "name": "root-2", "cwd": "/tmp" }
+                "kwargs": { "name": "Root Session Title", "cwd": "/tmp" }
             }),
         )
         .await
@@ -1754,6 +1793,7 @@ mod tests {
             })
         );
         let requests = create_requests.lock().await;
+        assert_eq!(requests[0].name.as_deref(), Some("Root Session Title"));
         assert_eq!(requests[0].cwd.as_deref(), Some("/tmp"));
         drop(requests);
 
@@ -1957,16 +1997,30 @@ mod tests {
             vec![("bench-runner".to_string(), Some("sub-1".to_string()))]
         );
 
-        // A self rename carries no session id.
-        call(&wiring, "rlm.rename", json!({ "name": "solo" }))
+        // The bridge preserves general rules for self-renames, with or without an id.
+        call(&wiring, "rlm.rename", json!({ "name": "My Root Session" }))
             .await
             .unwrap();
         assert_eq!(
             renames.lock().await.last(),
-            Some(&("solo".to_string(), None))
+            Some(&("My Root Session".to_string(), None))
+        );
+        call(
+            &wiring,
+            "rlm.rename",
+            json!({ "name": "Root With Four Words", "session_id": "root-id" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            renames.lock().await.last(),
+            Some(&(
+                "Root With Four Words".to_string(),
+                Some("root-id".to_string()),
+            ))
         );
 
-        // Validation: the shared spawn normalizer (the length rule) plus
+        // Validation: the general name normalizer (the length rule) plus
         // the rename-local broadcast guard, then the session id shape.
         let error = call(&wiring, "rlm.rename", json!({})).await.unwrap_err();
         assert_eq!(error.to_string(), "rlm.rename name must be a string");

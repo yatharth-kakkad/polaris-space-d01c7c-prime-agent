@@ -16,7 +16,6 @@ const PORT_TYPES: [&str; 2] = ["text", "json"];
 const LIFECYCLES: [&str; 2] = ["task", "resident"];
 const TRANSITION_ON_KINDS: [&str; 1] = ["settled"];
 const GUARD_OPS: [&str; 8] = ["eq", "ne", "gt", "gte", "lt", "lte", "exists", "contains"];
-const SUBAGENT_NAME_MAX_LENGTH: usize = 64;
 /// Nesting bound on one guard comparison value (`when.value`).
 const MAX_GUARD_VALUE_DEPTH: usize = 256;
 
@@ -330,13 +329,13 @@ fn check_state_fields(
                 )),
             }
         }
-        if let Some(name) = inline.get("name").and_then(Value::as_str) {
-            let length = name.trim().chars().count();
-            if length > SUBAGENT_NAME_MAX_LENGTH {
-                errors.push(format!(
-                    "{noun} {id} inline subagent name must be at most {SUBAGENT_NAME_MAX_LENGTH} characters, got {length}"
-                ));
-            }
+        if let Some(limit) = inline
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .and_then(crate::limits::subagent_name_limit)
+        {
+            errors.push(format!("{noun} {id} inline subagent name must be {limit}"));
         }
     } else {
         errors.push(format!(

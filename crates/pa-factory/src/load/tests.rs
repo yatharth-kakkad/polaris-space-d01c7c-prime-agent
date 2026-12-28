@@ -435,6 +435,11 @@ fn every_load_error_names_its_place() {
             "rubrics/quality.toml: states.review-a: {{nope}} is neither a param nor an input of this state",
         ),
         (
+            &[("name = \"judge-b\"", "name = \"Review the logs\"")],
+            &[],
+            "states.review-b.agent.name: expected 1–2 words",
+        ),
+        (
             &[("name = \"judge-b\"", "name = \"judge-a\"")],
             &[],
             "states.review-b.agent.name: \"judge-a\" already labels state \"review-a\"",

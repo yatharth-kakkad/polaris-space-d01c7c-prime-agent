@@ -443,6 +443,19 @@ class VerifyApiUnitTest(unittest.TestCase):
             build_clean_room_prompt("spec", "An otherwise ambiguous output", mode="artifact"),
         )
 
+    def test_challenge_name_budget_precedes_admission_and_preserves_obligation_id(self) -> None:
+        handle = SimpleNamespace(name="verify-review-the-ui-1", rlm_child_id="sub-1", model="test/model")
+        with (
+            patch.object(rlm, "host_request", AsyncMock(return_value={"challengeRuns": 1})) as host,
+            patch.object(rlm, "spawn", AsyncMock(return_value=handle)) as spawn,
+        ):
+            with self.assertRaisesRegex(ValueError, "1–2 words"):
+                asyncio.run(rlm.verify.challenge("spec", name="Review the UI", wait=False))
+            host.assert_not_awaited()
+            asyncio.run(rlm.verify.challenge("spec", obligation="review the ui", wait=False))
+            self.assertEqual(host.await_args.args[1]["obligationId"], "review the ui")
+            self.assertEqual(spawn.await_args.kwargs["name"], handle.name)
+
     def test_challenge_without_artifacts_is_clean_room_contract_review(self) -> None:
         fake_handle = SimpleNamespace(name="verify-check-1", rlm_child_id="sub-123", model="test/model")
 
