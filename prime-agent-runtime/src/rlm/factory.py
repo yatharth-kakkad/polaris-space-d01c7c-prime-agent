@@ -7703,7 +7703,7 @@ the cap, fails to capture, and fails the producing state through its
   content is the prompt template; `metadata.model`/`metadata.thinking` are
   spawn settings) or an inline `{"prompt": ...}` object with optional
   `name`/`model`/`thinking`. The optional `name` labels the spawned
-  children run-scoped (at most 64 characters, unique across the
+  children run-scoped (1–2 words, at most 64 characters, unique across the
   machine's states — a name another state's name can suffix onto, `foo`
   vs `foo-i1`, is rejected at write time): the spawn label is
   `<run6>-name` — the supervisor's sibling names are per-parent-session,

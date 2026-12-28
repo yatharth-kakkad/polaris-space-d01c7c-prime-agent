@@ -168,6 +168,21 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
     }
 }
 
+#[tokio::test]
+async fn typed_spawn_rejects_a_three_word_name_before_admission() {
+    let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
+    let (_, verdict_rx) = mpsc::unbounded_channel();
+    let (rename_seen_tx, _) = mpsc::unbounded_channel();
+    let sessions =
+        sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
+    let error = sessions
+        .spawn(spawn_request("fleet/qa check logs", "task"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("1–2 words"), "{error}");
+    assert!(create_seen_rx.try_recv().is_err());
+}
+
 /// The reservation lifecycle: the name is held across the parked admission — a racing same-name
 /// spawn fails closed — and freed at the settle, after which the live registry owns the name.
 #[tokio::test]
@@ -299,6 +314,12 @@ async fn rename_resolves_child_targets_by_id_only() {
     verdict_tx.send(true).expect("admit the create");
     let _handle = spawned.await.expect("spawn task").expect("spawn the child");
 
+    let error = sessions
+        .rename("Review the logs".into(), Some("child-file".into()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("1–2 words"), "{error}");
+
     // The child's NAME never selects a rename target.
     let error = sessions
         .rename("bench-runner".to_string(), Some("worker-a".to_string()))
@@ -339,19 +360,19 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
 
     let renamed = sessions
         .rename(
-            "bench-runner".to_string(),
+            "  bench.runner  QA  ".to_string(),
             Some(handle.rlm_child_id.clone()),
         )
         .await
         .expect("rename the child by its handle id");
-    assert_eq!(renamed, "bench-runner");
+    assert_eq!(renamed, "bench.runner  QA");
     let seen = rename_seen_rx
         .recv()
         .await
         .expect("the rename reached the supervisor");
     assert_eq!(seen["type"], "rename");
     assert_eq!(seen["activeSessionId"], "child-live");
-    assert_eq!(seen["name"], "bench-runner");
+    assert_eq!(seen["name"], renamed);
     assert_eq!(
         seen["renamedBy"], "parent",
         "a child rename is parent-directed"
@@ -368,7 +389,7 @@ async fn parent_rename_forwards_and_reseeds_the_record_name() {
         "No direct RLM child matches \"worker-a\" in the current parent session"
     );
     let rows = sessions
-        .collect(vec!["bench-runner".to_string()], 0, false)
+        .collect(vec![renamed], 0, false)
         .await
         .expect("the new name selects");
     assert_eq!(rows[0].rlm_child_id, handle.rlm_child_id);
@@ -384,31 +405,41 @@ async fn self_rename_targets_the_caller_without_the_parent_marker() {
     let (rename_seen_tx, mut rename_seen_rx) = mpsc::unbounded_channel();
     let sessions =
         sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
-    sessions.set_identity(ParentIdentity {
+    let mut identity = ParentIdentity {
         model: Some("mock/mock-1".to_string()),
         cwd: Some(std::env::temp_dir().to_string_lossy().to_string()),
         session_id: Some("parent-file".to_string()),
         ..ParentIdentity::with_default_depth()
-    });
+    };
+    sessions.set_identity(identity.clone());
 
+    let title = "Review the logs";
     for selector in [None, Some("parent-live"), Some("parent-file")] {
         let renamed = sessions
-            .rename("solo".to_string(), selector.map(str::to_string))
+            .rename(title.into(), selector.map(str::to_string))
             .await
             .expect("the self rename routes");
-        assert_eq!(renamed, "solo");
+        assert_eq!(renamed, title);
         let seen = rename_seen_rx
             .recv()
             .await
             .expect("the rename reached the supervisor");
         assert_eq!(seen["type"], "rename");
         assert_eq!(seen["activeSessionId"], "parent-live");
-        assert_eq!(seen["name"], "solo");
+        assert_eq!(seen["name"], title);
         assert!(
             seen.get("renamedBy").is_none(),
             "a self rename carries no parent marker: {seen}"
         );
     }
+    identity.rlm_depth = 1;
+    sessions.set_identity(identity);
+    let error = sessions
+        .rename(title.into(), Some("parent-file".into()))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("1–2 words"), "{error}");
+    assert!(rename_seen_rx.try_recv().is_err());
 }
 
 /// A second rename must not overtake the first command and then let its

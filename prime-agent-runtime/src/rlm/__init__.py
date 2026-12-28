@@ -316,6 +316,16 @@ def _validate_spawn_model(model: str | None, kind: str | None) -> None:
     )
 
 
+def _validate_subagent_name(name: str, *, operation: str, index: int | None = None) -> None:
+    if not isinstance(name, str) or not name.strip():
+        raise TypeError(f"{operation} name must be a non-empty str")
+    if len(name.strip()) > 64:
+        raise RuntimeError(f"{operation} name must be at most 64 characters")
+    if len(name.split()) > 2:
+        prefix = f"specs[{index}] " if index is not None else ""
+        raise ValueError(f"{prefix}{operation} subagent name must be 1–2 words (whitespace-delimited)")
+
+
 async def spawn(
     prompt: str,
     *,
@@ -329,7 +339,8 @@ async def spawn(
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
-    ``name`` is required and must be unique among siblings.
+    ``name`` is required, must contain 1–2 whitespace-delimited words and be at
+    most 64 characters after trimming, and must be unique among siblings.
     Omit ``model``. The host uses session settings; ``handle.model`` reports its selection.
     ``thinking`` defaults to the parent level, subject to the selected model's support.
     ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
@@ -346,6 +357,9 @@ async def spawn(
     _validate_spawn_model(model, kind)
     if not isinstance(isolate, bool):
         raise TypeError("isolate must be a bool")
+    if not isinstance(prompt, str):
+        raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
+    _validate_subagent_name(name, operation="rlm.spawn")
     sb = None
     effective_cwd = cwd
     if isolate:
@@ -463,11 +477,10 @@ async def spawn_many(
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
     optional ``thinking``, ``subagent_effort``, ``cwd``, ``kind`` or ``isolate``.
     Omit ``model`` in every spec: the host selects each child's model.
-    Each spec's shape is validated before the first spawn runs (a
-    sequence of mappings, known keys, string fields, and names unique
-    within the batch); everything else — thinking levels, name policy,
-    model allowlists, live sibling collisions — is validated by the host
-    and surfaces from the individual ``spawn`` calls. At most
+    Each spec's shape, 1–2-word and 64-character name limits, and batch
+    name uniqueness are validated before the first spawn runs; remaining
+    checks — thinking levels, other name policy, and live sibling collisions —
+    are validated by the host and surface from the individual ``spawn`` calls. At most
     ``max_concurrency`` spawns are in flight at once, the returned handles
     keep input order. On failure, pending admissions are cancelled. Already
     admitted children may still run; recover them with ``list_subagents()``.
@@ -501,6 +514,8 @@ async def spawn_many(
                 f"specs[{index}] duplicates the spawn name {name!r}; names must be unique within the batch"
             )
         names.add(name)
+    for index, spec in enumerate(specs):
+        _validate_subagent_name(spec["name"], operation="rlm.spawn", index=index)
     semaphore = asyncio.Semaphore(max_concurrency)
     failed = False
 
@@ -975,16 +990,20 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
 async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagent | None = None) -> str:
     """Rename this session or one of its direct children.
 
-    Omitting ``session_id`` renames the current session. A spawn handle, a
-    ``list_subagents()`` row, or a session id string renames a direct child;
-    child names are rejected. Names follow spawn rules, must be unique among
-    siblings, and the renamed session sees a transcript notice.
+    Omitting ``session_id`` or supplying the caller's own session id renames
+    the current session. A spawn handle, a ``list_subagents()`` row, or a
+    session id string can select a direct child; child names are not selectors.
+    Direct-child names must have 1–2 whitespace-delimited words, be at most 64
+    characters after trimming, and be unique among siblings. The renamed
+    session sees a transcript notice.
     """
     if not isinstance(new_name, str):
         raise TypeError(f"new_name must be str, got {type(new_name).__name__}")
     payload: dict[str, Any] = {"name": new_name}
     if session_id is not None:
         payload["session_id"] = _collect_target_selector(session_id, "session_id")
+        if isinstance(session_id, (RLMSpawnHandle, RLMSubagent)):
+            _validate_subagent_name(new_name, operation="rlm.rename")
     reply = await host_request("rlm.rename", payload)
     name = reply.get("name")
     if not isinstance(name, str):

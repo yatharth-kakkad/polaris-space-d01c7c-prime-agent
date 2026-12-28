@@ -12,6 +12,15 @@ pub const MAX_TRANSITIONS: i64 = 10_000;
 pub const MAX_CHILDREN: i64 = 1_000_000;
 pub const MAX_ENTRIES: i64 = 1_000_000;
 
+/// Bounds for explicit child labels, before adding the factory run suffix.
+pub(crate) fn subagent_name_limit(name: &str) -> Option<String> {
+    let length = name.chars().count();
+    if length > 64 {
+        return Some(format!("at most 64 characters, got {length}"));
+    }
+    (name.split_whitespace().count() > 2).then(|| "1–2 words".to_string())
+}
+
 /// The bound errors of a JSON factory spec (machine form, or dag sugar).
 /// Only declared values are checked; the executor fills defaults later.
 /// `retries` is bounded by the structural check, in its field order.

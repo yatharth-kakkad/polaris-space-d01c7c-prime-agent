@@ -74,19 +74,19 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `id: str`
   - `name: str`
   - `selector: str`: the exact model selector
-- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`)
+- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`); subagent names must be 1–2 whitespace-delimited words (at most 64 characters)
 - `rlm.session.get_model() -> dict`: read-only (coordinator & children) -> `{model, provider, model_id, model_name, thinking, available_thinking_levels, subagent_model, subagent_depth, service_tier, busy, pending}`
 
 <!-- feature:spawn -->
 ## Subagents
 
-Spawning is optional and subject to the current depth limit. A root is at depth 0. A child runs one level deeper, with its own context and a short, meaningful name unique among its siblings. In inline print runs, children live only within the run.
+Spawning is optional and subject to the current depth limit. A root is at depth 0. A child runs one level deeper, with its own context and a meaningful name of 1–2 whitespace-delimited words (at most 64 characters), unique among its siblings. Preserve any required fleet prefix and punctuation. In inline print runs, children live only within the run.
 
 - `rlm.spawn(prompt: str, *, name: str, thinking=None, subagent_effort=None, cwd=None, kind=None, isolate: bool = False) -> RLMSpawnHandle`: admits a child; use `rlm.collect` for results. Omit `model`: the host selects it. Thinking inherits the parent level subject to model support. Delegation effort steps down by default. Relative `cwd` resolves from the session working directory. `isolate=True` gives a temporary Git worktree or directory copy, not a security boundary. Use `rlm.sandbox.diff(handle)`, `rlm.sandbox.apply(handle)` or `rlm.sandbox.cleanup(handle)`.
 - `rlm.spawn_many(specs, *, max_concurrency=8) -> list[RLMSpawnHandle]`: accepts mappings with `prompt`, `name` and optional spawn arguments. Handles follow input order. On error, already admitted children may still run.
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
-- To rename a direct child with `rlm.rename`, pass its spawn handle, `list_subagents()` row, or session id as `session_id`, never its name. Names must be unique among siblings; a transcript line records the change.
+- To rename a direct child with `rlm.rename`, pass its spawn handle, `list_subagents()` row, or session id as `session_id`, never its name. Keep the same 1–2-word limit and sibling uniqueness; a transcript line records the change.
 - `rlm.collect(targets=None, *, timeout_ms=0, wait_any=False) -> list[RLMChildResult]`: snapshots direct children without steering them. Check `name` (`session_name`), `status`, `settled`, `answer` (`answer_text`), `answer_preview`, `error` and optional usage. A positive timeout waits for all, or with `wait_any=True` the first newly settled child; expiry returns current snapshots.
 - `RLMSpawnHandle`
   - `rlm_child_id: str`

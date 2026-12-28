@@ -32,6 +32,20 @@ fn the_structural_check_matches_the_recorded_corpus() {
 }
 
 #[test]
+fn inline_child_names_obey_the_spawn_budget() {
+    let mut spec = json!({
+        "states": [{"id":"review", "entry":true, "subagent":{"prompt":"Check", "name":"Review API"}}],
+        "transitions": [],
+    });
+    assert!(check_spec(&spec).is_empty());
+    spec["states"][0]["subagent"]["name"] = json!("Review the API");
+    assert_eq!(
+        check_spec(&spec),
+        ["state review inline subagent name must be 1–2 words"]
+    );
+}
+
+#[test]
 fn limits_follow_the_structural_errors() {
     let spec = json!({
         "run": {"max_parallel": 65, "failure_policy": "nope"},

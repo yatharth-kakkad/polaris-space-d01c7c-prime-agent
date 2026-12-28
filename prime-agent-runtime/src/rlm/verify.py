@@ -652,7 +652,7 @@ async def challenge(
     Strictly bounded per obligation and per session on the host to prevent runaway
     agent-to-agent loops. Parent always adjudicates any returned counterexample locally.
     """
-    from . import collect, host_request, spawn
+    from . import _validate_subagent_name, collect, host_request, spawn
 
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("spec must be a non-empty string.")
@@ -663,15 +663,16 @@ async def challenge(
     prompt = build_clean_room_prompt(
         spec, artifacts, focus=focus, mode=selected_mode, verify_cmd=verify_cmd,
     )
+    if name and name.strip():
+        _validate_subagent_name(name, operation="rlm.verify.challenge")
     begin_payload: dict[str, Any] = {"overrideLimit": bool(override_limit)}
     if obligation is not None and obligation.strip():
         begin_payload["obligationId"] = obligation.strip()
     ledger = await host_request("verify_challenge_begin", begin_payload)
     run_num = int(ledger.get("challengeRuns", 1)) if isinstance(ledger, dict) else 1
 
-    child_name = (name or "").strip() or (
-        f"verify-{obligation.strip()[:24]}-{run_num}" if obligation else f"verify-check-{run_num}"
-    )
+    label = "-".join((obligation or "").split())[:24] or "check"
+    child_name = (name or "").strip() or f"verify-{label}-{run_num}"
     handle = await spawn(prompt, name=child_name, thinking=thinking, cwd=cwd)
     if not wait:
         return {
