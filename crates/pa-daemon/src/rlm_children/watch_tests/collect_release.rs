@@ -1,5 +1,108 @@
 use super::*;
 
+#[tokio::test]
+async fn collect_wait_all_bounds_worker_reads_and_reuses_a_captured_answer() {
+    let (sessions, stall_reads) = sessions_with_independent_children(vec![], &["stall-b"]).await;
+    push_flagged_child(&sessions, "sub-a", "done-a").await;
+    let cached = sessions
+        .collect(vec![], 0, /*wait_any*/ false)
+        .await
+        .unwrap();
+    assert!(cached[0].settled && cached[0].answer_text.is_some());
+    let reads = sessions.inner.observation_requests.load(Ordering::SeqCst);
+    push_flagged_child(&sessions, "sub-b", "stall-b").await;
+
+    let rows = tokio::time::timeout(
+        Duration::from_secs(1),
+        sessions.collect(vec![], 100, /*wait_any*/ false),
+    )
+    .await
+    .expect("a stalled worker must not extend collect to the worker RPC timeout")
+    .unwrap();
+    assert_eq!(json!(rows[0]), json!(cached[0]));
+    assert_eq!((rows[1].status, rows[1].settled), ("running", false));
+    assert_eq!(stall_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sessions.inner.observation_requests.load(Ordering::SeqCst),
+        reads + 1,
+        "only the running child needs another worker read"
+    );
+}
+
+#[tokio::test]
+async fn collect_cancelled_during_registration_releases_earlier_targets() {
+    let (sessions, _) = sessions_with_independent_children(vec![], &[]).await;
+    push_flagged_child(&sessions, "sub-a", "wait-a").await;
+    push_flagged_child(&sessions, "sub-b", "wait-b").await;
+    let records = sessions.inner.children.lock().await.clone();
+    let first = Arc::clone(&records[0].lock().await.active_collectors);
+    let _blocked = records[1].lock().await;
+
+    // Empty selectors take the registry snapshot without locking each record first.
+    let mut collect = sessions.collect(vec![], 60_000, /*wait_any*/ false);
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    drop(collect);
+    assert_eq!(first.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn collect_zero_timeout_shares_one_refresh_budget_across_batches() {
+    let (sessions, _) = sessions_with_independent_children(vec![], &[]).await;
+    // Hold every direct read behind an in-flight observation. Nine children
+    // exceed the eight concurrent refresh slots without needing real socket I/O.
+    for i in 0..9 {
+        push_flagged_child(&sessions, &format!("sub-{i}"), &format!("wait-{i}")).await;
+    }
+    let mut held = Vec::new();
+    let records = sessions.inner.children.lock().await.clone();
+    for record in records {
+        let gate = Arc::clone(&record.lock().await.direct_observation);
+        held.push(gate.lock_owned().await);
+    }
+
+    let rows = tokio::time::timeout(
+        Duration::from_secs(3),
+        sessions.collect(vec![], 0, /*wait_any*/ false),
+    )
+    .await
+    .expect("later batches must not start a fresh two-second budget")
+    .unwrap();
+    assert_eq!(rows.len(), held.len());
+    assert!(rows.iter().all(|row| !row.settled));
+}
+
+#[tokio::test]
+async fn collect_recovers_a_late_answer_without_claiming_an_unobserved_factory_is_idle() {
+    let (sessions, _) = sessions_with_independent_children(vec![], &[]).await;
+    for i in 0..8 {
+        push_flagged_child(&sessions, &format!("sub-{i}"), &format!("wait-{i}")).await;
+    }
+    let records = sessions.inner.children.lock().await.clone();
+    let mut held = Vec::new();
+    for record in records {
+        let mut record = record.lock().await;
+        // A follow-up may have started since the last confirmed idle read.
+        record.factory = true;
+        record.factory_task_busy = Some(false);
+        held.push(Arc::clone(&record.direct_observation).lock_owned().await);
+    }
+    push_flagged_child(&sessions, "sub-last", "late-answer").await;
+    sessions.settle_test_child("late-answer").await;
+
+    let rows = sessions
+        .collect(vec![], 1000, /*wait_any*/ false)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[held.len()].answer_text.as_deref(),
+        Some("the child final answer")
+    );
+    assert!(rows[..held.len()]
+        .iter()
+        .all(|row| row.factory_task_busy.is_none()));
+}
+
 /// A positive collect releases only its selected child while the parent
 /// turn remains active, then waits for prompt acceptance and completion.
 #[tokio::test]

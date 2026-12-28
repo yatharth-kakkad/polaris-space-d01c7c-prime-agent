@@ -20,7 +20,7 @@ use super::{
     SupervisorChildSessionsInner, Value, KILL_TIMEOUT_MS, RENAME_TIMEOUT_MS, STATE_TIMEOUT_MS,
 };
 
-const ZERO_COLLECT_CONCURRENCY: usize = 8;
+const COLLECT_CONCURRENCY: usize = 8;
 const ZERO_COLLECT_REFRESH_BUDGET: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -803,15 +803,12 @@ impl RlmSubagentHost for SupervisorChildSessions {
     ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            struct CollectTargetGuards(Vec<Arc<std::sync::atomic::AtomicUsize>>);
-            impl Drop for CollectTargetGuards {
-                fn drop(&mut self) {
-                    for counter in &self.0 {
-                        counter.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-            }
-
+            let budget = if timeout_ms == 0 {
+                ZERO_COLLECT_REFRESH_BUDGET
+            } else {
+                Duration::from_millis(timeout_ms)
+            };
+            let deadline = tokio::time::Instant::now() + budget;
             let _waiter_guard = super::WaiterGuard::enter(&this.active_waiters);
             // Resolve targets outside the registry lock: `resolve_record`
             // takes it too, and the tokio mutex is not re-entrant.
@@ -859,16 +856,15 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 };
                 records.push(record);
             }
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let mut reported = Vec::new();
-            let mut active_collector_counters = Vec::new();
+            let mut collector_guards = Vec::new();
             if timeout_ms > 0 {
                 // Resolve every selector before this point, then release the
                 // selected live prompts as one batch before waiting on a child.
                 for record in &records {
                     let mut record = record.lock().await;
-                    record.active_collectors.fetch_add(1, Ordering::SeqCst);
-                    active_collector_counters.push(Arc::clone(&record.active_collectors));
+                    // Cancellation while acquiring the next lock must release this hold.
+                    collector_guards.push(super::WaiterGuard::enter(&record.active_collectors));
                     // Freeze the reported generations for this waiter. A concurrent
                     // collect cannot consume a settlement that arrives while we wait.
                     if wait_any {
@@ -883,8 +879,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     }
                 }
             }
-            let _collect_target_guards = CollectTargetGuards(active_collector_counters);
-            if wait_any && timeout_ms > 0 {
+            let wait_for_any = wait_any && timeout_ms > 0;
+            let mut reads = vec![CollectRead::Unobserved; records.len()];
+            if wait_for_any {
                 // Nothing selected can ever settle: the selected set is
                 // fixed at entry (a later spawn cannot join it), so an
                 // empty selection answers its empty snapshot at once
@@ -902,9 +899,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 // barrier arms BEFORE each re-check, so a settlement
                 // landing mid-recheck still wakes the parked wait. A row
                 // whose settle raced the answer capture answers with its
-                // cached snapshot; a later collect re-reads the answer
-                // (the wait-for-all path refreshes every record).
-                let settle_deadline = tokio::time::Instant::from_std(deadline);
+                // cached snapshot; a later collect retries missing answers.
                 while !fresh_deletion && !selected_collect_ready(&records, &reported).await {
                     let notified = this.settle_notify.notified();
                     tokio::pin!(notified);
@@ -912,64 +907,83 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     if selected_collect_ready(&records, &reported).await {
                         break;
                     }
-                    if settle_deadline <= tokio::time::Instant::now() {
+                    if deadline <= tokio::time::Instant::now() {
                         break;
                     }
-                    let _ = tokio::time::timeout_at(settle_deadline, notified.as_mut()).await;
+                    let _ = tokio::time::timeout_at(deadline, notified.as_mut()).await;
                 }
             } else {
-                let this_ref = &this;
-                if timeout_ms == 0 {
-                    futures::stream::iter(records.iter())
-                        .for_each_concurrent(ZERO_COLLECT_CONCURRENCY, |record| async move {
-                            let needs_refresh = {
-                                let record = record.lock().await;
-                                record.run.prompt_admitted()
-                                    && (record.run.is_running()
-                                        || !record.answer_captured
-                                        || record.factory)
-                            };
-                            if needs_refresh {
-                                let _ = tokio::time::timeout(
-                                    ZERO_COLLECT_REFRESH_BUDGET,
-                                    this_ref.refresh_record(record),
-                                )
-                                .await;
-                            }
-                        })
-                        .await;
-                } else {
-                    for record in &records {
-                        if wait_for_prompt_state(record, PromptWait::Admission, Some(deadline))
-                            .await
-                        {
-                            this.refresh_record(record).await;
-                            let still_running = record.lock().await.run.is_running();
-                            if still_running {
-                                // Wait inside the shared budget, then re-read the child:
-                                // a timeout yields the current snapshot, never an error.
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if !remaining.is_zero() {
-                                    let active_session_id =
-                                        record.lock().await.active_session_id.clone();
-                                    this.wait_for_child(&active_session_id, remaining).await;
-                                    this.refresh_record(record).await;
-                                }
-                            }
-                        }
+                // Give every readable child a turn before any admission or idle wait.
+                // Cached ordinary answers don't need a slot or a share of the budget.
+                let sessions = this.as_ref();
+                let mut readable = Vec::new();
+                for (record, read) in records.iter().zip(&mut reads) {
+                    let child = record.lock().await;
+                    if !child.run.prompt_admitted() {
+                        *read = CollectRead::PendingAdmission;
+                    } else if child.run.is_running() || !child.answer_captured || child.factory {
+                        readable.push((record, read));
                     }
+                }
+                let batches = readable.len().div_ceil(COLLECT_CONCURRENCY);
+                let snapshots = futures::stream::iter(readable.into_iter().enumerate())
+                    .for_each_concurrent(
+                        COLLECT_CONCURRENCY,
+                        |(index, (record, read))| async move {
+                            let now = tokio::time::Instant::now();
+                            let left = batches - index / COLLECT_CONCURRENCY;
+                            let share = deadline.saturating_duration_since(now)
+                                / u32::try_from(left).unwrap_or(u32::MAX);
+                            refresh_for_collect(sessions, record, now + share, read).await;
+                        },
+                    );
+                let _ = tokio::time::timeout_at(deadline, snapshots).await;
+
+                if timeout_ms > 0 && tokio::time::Instant::now() < deadline {
+                    let waits = futures::stream::iter(records.iter().zip(&mut reads))
+                        .for_each_concurrent(COLLECT_CONCURRENCY, |(record, read)| async move {
+                            if *read == CollectRead::PendingAdmission {
+                                if !wait_for_prompt_state(
+                                    record,
+                                    PromptWait::Admission,
+                                    Some(deadline.into_std()),
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                refresh_for_collect(sessions, record, deadline, read).await;
+                            }
+                            let active_session_id = {
+                                let record = record.lock().await;
+                                if !record.run.is_running() {
+                                    return;
+                                }
+                                record.active_session_id.clone()
+                            };
+                            let remaining =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            sessions.wait_for_child(&active_session_id, remaining).await;
+                            refresh_for_collect(sessions, record, deadline, read).await;
+                        });
+                    let _ = tokio::time::timeout_at(deadline, waits).await;
                 }
             }
             // Publish observations only once the whole snapshot can be returned.
             let board_counts = this.board_contributions().await;
             let mut results = Vec::with_capacity(records.len() + deleted_results.len());
-            for record in &records {
+            for (record, read) in records.iter().zip(reads) {
                 let mut record = record.lock().await;
                 let posts = board_counts
                     .as_ref()
                     .zip(record.session_id.as_deref())
                     .map(|(counts, id)| counts.get(id).copied().unwrap_or(0));
-                let result = SupervisorChildSessions::collect_result(&record, posts);
+                let mut result = SupervisorChildSessions::collect_result(&record, posts);
+                if !wait_for_any && read != CollectRead::Observed {
+                    // A timed-out read cannot confirm a previous idle observation.
+                    // Do not clear a concurrent observer's update on the shared record.
+                    result.factory_task_busy = None;
+                }
                 if result.settled {
                     if !record.refine_child {
                         record.notice_delivered = true;
@@ -1164,6 +1178,29 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
                     == Some(pa_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE)
                 && entry.pointer("/details/id").and_then(Value::as_str) == Some(spawn_row_id)
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollectRead {
+    PendingAdmission,
+    Unobserved,
+    Observed,
+}
+
+async fn refresh_for_collect(
+    sessions: &SupervisorChildSessionsInner,
+    record: &Arc<Mutex<ChildRecord>>,
+    deadline: tokio::time::Instant,
+    read: &mut CollectRead,
+) {
+    *read = CollectRead::Unobserved;
+    if tokio::time::Instant::now() < deadline
+        && tokio::time::timeout_at(deadline, sessions.refresh_record(record))
+            .await
+            .is_ok()
+    {
+        *read = CollectRead::Observed;
+    }
 }
 
 /// A fresh settlement, or no selected child still running, answers the wait.
