@@ -3065,22 +3065,15 @@ fn acp_cancel_while_a_backgrounded_cell_holds_the_settle() {
 /// (the empty `root_reply` the live traces showed).
 ///
 /// The lane: prompt 1 launches two detached jobs — `h` (5.5s, awaited in
-/// prompt 2) and `other` (3.5s, never read). Prompt 2's model re-awaits
-/// `h`; the kernel's fixed one-second bounded-await window degrades that
-/// first await, and the model then streams a five-second-delayed re-await
-/// response. Both `other`'s completion and `h`'s own land inside that
-/// streaming delay (never inside a waiting cell — a queued wakeable row
-/// detaches the next awaiting cell, the cascade the naive lane hits), so
-/// `other`'s wake row sits on the steering lane while the turn still
-/// runs, and the re-await begins only after `h` finished, so its result
-/// settles under this prompt's stream. The turn-stop probe must skip
-/// that background row, so the turn runs to its scripted text answer and
-/// the wake delivers at the turn's natural end instead.
+/// prompt 2) and `other` (3.5s, never read). When `other` finishes,
+/// its wake can interrupt the first await of `h` and detach the cell.
+/// The model delays its second await by five seconds so `h` has finished.
+/// The background wake must not cut the run at either tool boundary.
 ///
-/// Both wake routes run the same lane: the DEFAULT agent inbox (a bash
-/// completion queues as the coalesced `inbox:arrival` row, held by the
-/// 30 s success hold before it delivers) and the inbox-off kill switch
-/// (the direct full-row `kernel:notice` steer).
+/// The default inbox can deliver the coalesced `inbox:arrival` with
+/// either tool result on the required continuation. Otherwise
+/// the success hold defers it until after the answer. The inbox-off
+/// kill switch always defers its direct `kernel:notice` steer.
 fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &str) {
     let Some(kernel_python) = kernel_python() else {
         return;
@@ -3114,7 +3107,9 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
         )
         .unwrap();
     }
+    let event_log = home.path().join("events.jsonl");
     let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+        .env("PA_DAEMON_EVENT_LOG", &event_log)
         .env("PRIME_AGENT_KERNEL_PYTHON", &kernel_python)
         // Pin the agent dir inside the sandbox home: an ambient
         // `PRIME_AGENT_CODING_AGENT_DIR` would otherwise point the daemon's
@@ -3147,27 +3142,35 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
     );
     let (r2, updates) = client.wait_response(p2, TIMEOUT);
     assert_end_turn(&r2);
-    // The await's result must land under this prompt's stream.
-    let awaited_result = updates.iter().any(|frame| {
-        update_meta(frame)["promptTurnId"] == 2
-            && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
-            && frame["params"]["update"]["status"] == "completed"
-            && frame["params"]["update"]["content"]
-                .to_string()
-                .contains("SPLIT_DONE")
+    // The result and then the answer must reach prompt 2 before it settles.
+    // A later wake can repeat the scripted answer in the transcript.
+    let mut turn_updates = updates
+        .iter()
+        .filter(|frame| update_meta(frame)["promptTurnId"] == 2)
+        .take_while(|frame| update_meta(frame)["phase"] != "responseBoundary")
+        .map(|frame| &frame["params"]["update"]);
+    let awaited_result = turn_updates.any(|update| {
+        update["sessionUpdate"] == "tool_call_update"
+            && update["status"] == "completed"
+            && update["content"].to_string().contains("SPLIT_DONE")
     });
     assert!(
         awaited_result,
         "the split-turn await's result never reached prompt 2: {updates:?}"
     );
 
-    // The prompt's own turn must have run to the model's text answer: the
-    // last assistant message before the background wake row delivered
-    // (the inbox notice row, or the `[bash-done]` custom row with the
-    // inbox off) carries text, not a bare tool call. The wake row only
-    // delivers at the turn's natural end — the default lane's success
-    // hold keeps it queued for a while, so poll for it.
-    let messages = {
+    let mut chunks = turn_updates
+        .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+        .peekable();
+    let answer_id = chunks.peek().expect("prompt 2 must answer")["messageId"].clone();
+    let streamed: String = chunks
+        .take_while(|chunk| chunk["messageId"] == answer_id)
+        .filter_map(|update| update["content"]["text"].as_str())
+        .collect();
+    assert_eq!(streamed, "turn two done", "empty root reply: {updates:?}");
+
+    // Both routes must deliver, even if the success hold delays the wake.
+    let (messages, prompt_row, wake_row) = {
         let deadline = std::time::Instant::now() + TIMEOUT;
         loop {
             let messages = daemon_request(
@@ -3192,34 +3195,49 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
                 })
                 .map(|offset| prompt_row + 1 + offset);
             if let Some(wake_row) = wake_row {
-                break (messages, prompt_row, Some(wake_row));
+                break (messages, prompt_row, wake_row);
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the background wake row ({wake_custom_type}) never delivered after the prompt's turn"
+                "the background wake row ({wake_custom_type}) never delivered"
             );
             std::thread::sleep(Duration::from_millis(500));
         }
     };
-    let (messages, prompt_row, wake_row) = messages;
-    let turn_rows = &messages[prompt_row + 1..wake_row.expect("polled until present")];
-    let last_assistant = turn_rows
-        .iter()
-        .rev()
-        .find(|message| message["role"] == "assistant")
-        .expect("an assistant message inside the prompt's turn");
-    let has_text = last_assistant["content"].as_array().is_some_and(|blocks| {
-        blocks.iter().any(|block| {
-            block["type"] == "text"
-                && block["text"]
-                    .as_str()
-                    .is_some_and(|text| !text.trim().is_empty())
+    // A standalone wake can repeat the answer under the same promptTurnId.
+    // Check the actual run containing the user's prompt, not a later run.
+    let root = std::fs::read_to_string(event_log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| {
+            event["type"] == "agent_end"
+                && event["messages"]
+                    .as_array()
+                    .is_some_and(|rows| rows.contains(&messages[prompt_row]))
         })
-    });
-    assert!(
-        has_text,
-        "the prompt's turn settled over a tool-call-only final message (empty root reply): {last_assistant}"
+        .expect("the run containing prompt 2");
+    let rows = root["messages"].as_array().unwrap();
+    let reply = rows.last().unwrap();
+    assert_eq!(reply["role"], "assistant", "{reply}");
+    assert_eq!(
+        reply["content"][0]["text"], "turn two done",
+        "the prompt settled over a tool-call-only final message (empty root reply): {reply}"
     );
+
+    // Only an inbox arrival can sit between a tool result and its continuation.
+    // Otherwise the wake must follow the root reply, including with inbox off.
+    if let Some(index) = rows
+        .iter()
+        .position(|row| row["customType"] == wake_custom_type)
+    {
+        assert_eq!(wake_custom_type, "inbox_notice");
+        assert_eq!(rows[index]["details"]["class"], "arrival");
+        assert_eq!(rows[index - 1]["role"], "toolResult");
+        assert_eq!(rows[index + 1]["role"], "assistant");
+    } else {
+        assert_eq!(&messages[wake_row - 1], reply);
+    }
 }
 
 /// The default route: the agent inbox stays on (no settings file at
