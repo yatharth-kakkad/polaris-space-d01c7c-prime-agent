@@ -2,7 +2,7 @@
 //! notice (the message in the durable store), busy-window arrivals
 //! coalesce into one queued row, a delivered row frees the next batch,
 //! and the periodic reminder repeats while the inbox stays unread.
-use super::queue::{refresh_inbox_wake_rows, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY};
+use super::queue::{INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMINDER_QUEUE_KEY};
 use super::*;
 use pa_core::session_engine::inbox::SessionInbox;
 
@@ -2787,7 +2787,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
     });
     assert_eq!(taken.len(), 1);
     assert!(
-        refresh_inbox_wake_rows(&worker.core, &arrivals, &inbox),
+        refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox),
         "the partial drain re-render reports the change"
     );
     let rows = steering_rows(&worker);
@@ -2845,7 +2845,7 @@ async fn the_wake_row_refresh_follows_the_live_store() {
     // messages still need.
     {
         arrivals.lock().unwrap().clear();
-        refresh_inbox_wake_rows(&worker.core, &arrivals, &inbox);
+        refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox);
         let rows = steering_rows(&worker);
         assert!(
             rows.iter()
@@ -2856,13 +2856,26 @@ async fn the_wake_row_refresh_follows_the_live_store() {
     // The final drain empties the store: both rows retract.
     let rest = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter::default());
     assert_eq!(rest.len(), 1);
-    refresh_inbox_wake_rows(&worker.core, &arrivals, &inbox);
+    refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox);
     let rows = steering_rows(&worker);
     assert!(
         rows.is_empty(),
         "an emptied store leaves no stale wake row: {rows:?}"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
+}
+
+#[tokio::test]
+async fn a_retired_inbox_read_cannot_withdraw_the_successors_wake() {
+    let (worker, retired, _dir) = faux_worker_with_inbox();
+    let engine = worker.agent_engine.as_ref().unwrap();
+    let hook = engine.inbox_read_hook().unwrap();
+    let current = Arc::new(SessionInbox::in_memory());
+    engine.set_inbox(Arc::clone(&current));
+    assert!(deliver_agent_message(&worker, "fresh").await.success);
+    assert_eq!(arrival_rows(&worker), 1);
+    hook(&retired);
+    assert_eq!((current.len(), arrival_rows(&worker)), (1, 1));
 }
 
 /// The read hook retracts the wake rows and refreshes the queue-strip
@@ -2987,7 +3000,7 @@ async fn a_drained_live_batch_drops_its_row_without_rebuilding() {
     });
     assert_eq!(taken.len(), 1);
     assert_eq!(inbox.count().0, 1, "the older message waits");
-    refresh_inbox_wake_rows(&worker.core, &arrivals, &inbox);
+    refresh_inbox_wake_rows_locked(&mut worker.core.lock().unwrap(), &arrivals, &inbox);
     let rows = steering_rows(&worker);
     assert!(
         rows.is_empty(),
@@ -3383,6 +3396,9 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
     let (worker, inbox, dir) =
         faux_worker_with_inbox_settings(Some(json!({ "agentInbox": { "enabled": false } })));
     worker.dispatch("clear_queue", &json!({})).await;
+    // Admission can yield to the turn runner. Keep the inline lane full
+    // throughout the burst, without suspending message admission itself.
+    let _pause = worker.hold_queued_work_pause("spill-test");
     for index in 0..DEFAULT_AGENT_MESSAGE_MAX_PENDING_PER_SESSION {
         worker.core.lock().unwrap().steering.push_back(QueuedItem {
             priority: QueuePriority::Background,
@@ -3441,18 +3457,28 @@ async fn a_hundred_worker_replies_spill_into_the_pull_inbox() {
         ..Default::default()
     });
     assert_eq!(drained.len(), 100);
+    for (index, item) in drained.iter().enumerate() {
+        assert_eq!(
+            item.sender.as_deref(),
+            Some(format!("worker-{index}").as_str())
+        );
+    }
 
     for index in 0..pa_core::session_engine::inbox::MAX_INBOX_ITEMS {
-        let reply = worker.handle_worker_deliver_message(&json!({
-            "message": format!("quota-fill-{index}"),
-            "sender": { "sessionName": "flood-bot" },
-        }));
+        let reply = worker
+            .handle_worker_deliver_message(&json!({
+                "message": format!("quota-fill-{index}"),
+                "sender": { "sessionName": "flood-bot" },
+            }))
+            .await;
         assert!(reply.success, "within inbox quota at {index}: {reply:?}");
     }
-    let rejected = worker.handle_worker_deliver_message(&json!({
-        "message": "quota-overflow",
-        "sender": { "sessionName": "flood-bot" },
-    }));
+    let rejected = worker
+        .handle_worker_deliver_message(&json!({
+            "message": "quota-overflow",
+            "sender": { "sessionName": "flood-bot" },
+        }))
+        .await;
     assert!(
         !rejected.success,
         "delivery past MAX_INBOX_ITEMS must reject cleanly: {rejected:?}"
@@ -3475,18 +3501,22 @@ async fn retired_inbox_delivery_fails_without_falling_back_to_direct_lane() {
     // Simulate session replacement retiring the captured inbox before admission.
     engine.clear_inbox();
     let sender = json!({ "activeSessionId": "peer-1", "sessionName": "peer-1" });
-    let response = worker.deliver_agent_message_via_inbox(
-        &engine,
-        &inbox,
-        super::input::InboxAgentDelivery {
-            message: "lost-race",
-            sender_name: "peer-1".to_string(),
-            sender: &sender,
-            prompt: "lost-race",
-            from_relationship: None,
-            lane: Lane::Steering,
-        },
-    );
+    let recipient_epoch = worker.core.lock().unwrap().child_notices_after;
+    let response = worker
+        .deliver_agent_message_via_inbox(
+            &engine,
+            &inbox,
+            super::input::AgentDelivery {
+                recipient_epoch,
+                message: "lost-race",
+                sender_name: "peer-1".to_string(),
+                sender: &sender,
+                prompt: "lost-race",
+                from_relationship: None,
+                lane: Lane::Steering,
+            },
+        )
+        .await;
     assert!(
         !response.success,
         "retired inbox must refuse delivery instead of falling back: {response:?}"

@@ -117,6 +117,79 @@ fn queued_prompt(message: &str, policy: TurnPolicy) -> QueuedItem {
     }
 }
 
+/// Script only the provider replies and clock. Use the real retry policy and
+/// its engine event translation, including per-provider vs episode counters.
+async fn retry_frames(statuses: &[u16], backups: &[&str]) -> Vec<EngineEvent> {
+    use crate::agent_engine::tests::retry_event_to_engine_event;
+    use pa_core::session_engine::provider_failover::{
+        run_turn_with_provider_failover, DEFAULT_PROVIDER_FAILOVER_POLICY,
+    };
+    use pa_core::session_engine::provider_retry::DEFAULT_PROVIDER_RETRY_POLICY;
+    use std::future::ready;
+
+    let candidates: Vec<_> = backups
+        .iter()
+        .map(|provider| {
+            serde_json::from_value(json!({
+                "id": "mock", "name": "mock", "provider": provider, "api": "faux",
+                "baseUrl": "", "reasoning": false, "input": ["text"],
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+                "contextWindow": 8192, "maxTokens": 1024
+            }))
+            .unwrap()
+        })
+        .collect();
+    let serving = std::cell::RefCell::new("primary".to_string());
+    let mut replies = statuses.iter();
+    let mut frames = Vec::new();
+    let result = run_turn_with_provider_failover(
+        &DEFAULT_PROVIDER_RETRY_POLICY,
+        &DEFAULT_PROVIDER_FAILOVER_POLICY,
+        &candidates,
+        8192,
+        /*signal*/ None,
+        || {
+            let status = *replies.next().expect("unexpected provider attempt");
+            let mut reply = json!({
+                "model": "mock", "provider": *serving.borrow(), "usage": {},
+                "content": [], "stopReason": "error"
+            });
+            if status == 200 {
+                reply["stopReason"] = json!("stop");
+                reply["content"] = json!([{"type": "text", "text": "ok"}]);
+            } else {
+                let kind = if status == 400 {
+                    "invalid_request"
+                } else {
+                    "server_error"
+                };
+                reply["errorMessage"] = json!(format!("HTTP {status}"));
+                reply["diagnostics"] = json!([{
+                    "type": "provider_stream_failure", "details": {"kind": kind, "status": status}
+                }]);
+            }
+            ready(Ok(serde_json::from_value(reply).unwrap()))
+        },
+        |event| {
+            frames.push(retry_event_to_engine_event(event));
+            ready(Ok(()))
+        },
+        |_| ready(true),
+        |model| {
+            serving.replace(model.provider.clone());
+            ready(Ok(()))
+        },
+        || ready(Ok(Some("primary/mock".to_string()))),
+        /*park*/ None,
+        /*auth_recovery*/ None,
+    )
+    .await
+    .unwrap();
+    assert!(replies.next().is_none(), "skipped provider attempt");
+    frames.push(EngineEvent::Done(result.error_message.map_or(Ok(()), Err)));
+    frames
+}
+
 #[tokio::test]
 async fn exhausted_retries_suppress_only_reminders_for_unchanged_unread_mail() {
     use crate::worker::inbox_queue_tests::bash_done_notice;
@@ -145,30 +218,43 @@ async fn exhausted_retries_suppress_only_reminders_for_unchanged_unread_mail() {
         };
         runner.run_turn(Arc::new(engine), Lane::Steering, vec![item])
     };
-    let start = |max_attempts| EngineEvent::AutoRetryStart {
-        attempt: 1,
-        max_attempts,
-        delay_ms: 1,
-        error_message: "unavailable".to_string(),
-        reason: pa_core::session_engine::auto_retry::RetryStartReason::Quick,
+    let backups = ["backup-a", "backup-b"];
+    let final_backup = |status| {
+        let mut replies = [500; 9];
+        replies[8] = status;
+        replies
     };
-    let failed = EngineEvent::AutoRetryEnd {
-        aborted: false,
-        success: false,
-        attempt: 1,
-        final_error: Some("unavailable".to_string()),
-        restored_model: None,
-    };
-    let error = EngineEvent::Done(Err("unavailable".to_string()));
-    let exhausted = || vec![start(1), failed.clone(), error.clone()];
+    let exhausted = retry_frames(&final_backup(500), &backups).await;
+    assert!(matches!(
+        exhausted.as_slice(),
+        [
+            ..,
+            EngineEvent::AutoRetryStart {
+                attempt: 8,
+                reason: pa_core::session_engine::auto_retry::RetryStartReason::Backup { .. },
+                ..
+            },
+            EngineEvent::AutoRetryEnd {
+                success: false,
+                attempt: 8,
+                ..
+            },
+            EngineEvent::Done(Err(_))
+        ]
+    ));
+    let quick = retry_frames(&[504; 4], &[]).await;
+    let mut superseded = quick.clone();
+    superseded.insert(superseded.len() - 1, EngineEvent::AgentStart);
     let prompt = || queued_prompt("manual", TurnPolicy::Direct);
     inbox.push(bash_done_notice(10, "first"), 1);
 
-    // A disclosure without a retry, an early failure or a cancellation isn't exhaustion.
+    // A failed disclosure, a rejected request or a cancellation isn't exhaustion.
     for frames in [
-        vec![failed.clone(), error.clone()],
-        vec![start(2), failed.clone(), error.clone()],
-        vec![start(1), EngineEvent::DoneAborted],
+        retry_frames(&[400], &[]).await,
+        retry_frames(&[503, 400], &[]).await,
+        retry_frames(&final_backup(400), &backups).await,
+        vec![quick[2].clone(), EngineEvent::DoneAborted],
+        superseded,
     ] {
         deliver(prompt(), frames).await;
         assert!(tick(&inbox));
@@ -184,7 +270,7 @@ async fn exhausted_retries_suppress_only_reminders_for_unchanged_unread_mail() {
         core.follow_up.push_back(queued);
         core.steering.push_back(prompt());
     }
-    deliver(reminder, exhausted()).await;
+    deliver(reminder, exhausted).await;
     assert!(!tick(&inbox));
     assert!(!tick(&inbox));
     assert_eq!(inbox.waiting_ids(), unread);
@@ -195,10 +281,12 @@ async fn exhausted_retries_suppress_only_reminders_for_unchanged_unread_mail() {
         core.steering.pop_front().unwrap()
     };
     assert_eq!(manual.message, "manual");
-    deliver(manual, vec![EngineEvent::Done(Ok(()))]).await;
+    deliver(manual, retry_frames(&final_backup(200), &backups).await).await;
     assert!(tick(&inbox));
 
-    deliver(prompt(), exhausted()).await;
+    deliver(prompt(), retry_frames(&[503, 503, 503, 400], &[]).await).await;
+    assert!(tick(&inbox));
+    deliver(prompt(), quick).await;
     assert!(runner.core.lock().unwrap().steering.is_empty());
     assert!(!tick(&inbox));
     inbox.read(&InboxReadFilter::default());

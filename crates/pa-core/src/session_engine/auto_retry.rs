@@ -41,6 +41,9 @@ pub enum AutoRetryEvent {
     /// `auto_retry_end`: the loop settled. `final_error` is present exactly
     /// when `success` is false; `restored_model` is the restored primary.
     End {
+        /// A retryable failure spent the available retry budget. The displayed
+        /// attempt counters alone cannot distinguish this from a rejection.
+        exhausted: bool,
         /// Immutable cancellation outcome, independent of the error text.
         aborted: bool,
         success: bool,
@@ -48,6 +51,37 @@ pub enum AutoRetryEvent {
         final_error: Option<String>,
         restored_model: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetryDecision {
+    Retry,
+    Stop,
+    Exhausted,
+}
+
+/// Preserve the reason the policy stopped: an incomplete reply becomes
+/// terminal only after spending its own budget, unlike a rejected request.
+pub(super) fn retry_decision(
+    message: &AssistantMessage,
+    context_window: u64,
+    kind: Option<&str>,
+    retries: u32,
+) -> RetryDecision {
+    if is_agent_lifecycle_failure(message)
+        || is_context_overflow_failure(message, context_window)
+        || is_unsupported_tool_failure(message)
+    {
+        return RetryDecision::Stop;
+    }
+    if !is_permanent_provider_failure_kind(kind, retries, provider_stream_failure_status(message)) {
+        return RetryDecision::Retry;
+    }
+    if kind == Some(super::provider_retry::INCOMPLETE_REPLY_KIND) {
+        RetryDecision::Exhausted
+    } else {
+        RetryDecision::Stop
+    }
 }
 
 /// The host's verdict on a credential rejection (kind `auth`) about to be retried.
@@ -122,6 +156,7 @@ where
         if message.stop_reason != StopReason::Error {
             if total_retries > 0 {
                 emit(AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
                     attempt: total_retries,
@@ -134,6 +169,7 @@ where
         }
         if signal.is_some_and(AbortSignal::is_aborted) {
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: true,
                 success: false,
                 attempt: total_retries,
@@ -145,23 +181,17 @@ where
         }
         let failure_kind = provider_stream_failure_kind(&message);
         let is_auth_failure = failure_kind.as_deref() == Some("auth");
-        // Non-retryable failures never enter the retry bookkeeping: a
-        // permanent failure only closes the active retry.
-        let non_retryable = is_agent_lifecycle_failure(&message)
-            // A context overflow can never succeed unchanged: the
-            // compact-and-retry recovery owns it.
-            || is_context_overflow_failure(&message, context_window)
-            || is_unsupported_tool_failure(&message)
-            || is_permanent_provider_failure_kind(
-                failure_kind.as_deref(),
-                if is_auth_failure {
-                    auth_retries
-                } else {
-                    retries_performed
-                },
-                provider_stream_failure_status(&message),
-            );
-        if !policy.enabled || non_retryable {
+        let decision = retry_decision(
+            &message,
+            context_window,
+            failure_kind.as_deref(),
+            if is_auth_failure {
+                auth_retries
+            } else {
+                retries_performed
+            },
+        );
+        if !policy.enabled || decision != RetryDecision::Retry {
             // SANCTIONED DIVERGENCE (the 402 diagnosis, operator ruling): the
             // outcome row is FAILURE-scoped, not episode-scoped. TS emits retry
             // events only once a retry was attempted; here a provider failure
@@ -171,6 +201,7 @@ where
                     && !is_context_overflow_failure(&message, context_window))
             {
                 emit(AutoRetryEvent::End {
+                    exhausted: decision == RetryDecision::Exhausted,
                     aborted: false,
                     success: false,
                     attempt: total_retries,
@@ -183,6 +214,7 @@ where
         }
         if let Some(message) = end_turn_on_auth_rejection(&message, auth_recovery.as_mut()).await {
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: total_retries,
@@ -218,6 +250,7 @@ where
                 // exhaustion check: a quota-blocked final retry still parks.
                 if !is_auth_failure && retries_performed > policy.max_retries {
                     emit(AutoRetryEvent::End {
+                        exhausted: policy.max_retries > 0,
                         aborted: false,
                         success: false,
                         attempt: total_retries,
@@ -257,6 +290,7 @@ where
                     ),
                 };
                 emit(AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: false,
                     success: false,
                     attempt: total_retries,
@@ -277,6 +311,7 @@ where
         .await?;
         if !wait(std::time::Duration::from_millis(delay_ms)).await {
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: true,
                 success: false,
                 attempt: next_total_retries,

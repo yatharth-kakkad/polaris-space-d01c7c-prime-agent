@@ -129,12 +129,14 @@ pub(crate) fn retry_event_to_engine_event(
             reason,
         },
         AutoRetryEvent::End {
+            exhausted,
             aborted,
             success,
             attempt,
             final_error,
             restored_model,
         } => EngineEvent::AutoRetryEnd {
+            exhausted,
             aborted,
             success,
             attempt,
