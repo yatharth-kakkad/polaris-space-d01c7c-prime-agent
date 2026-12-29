@@ -1446,6 +1446,30 @@ class BashVerificationTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     _in_probe.reset(token)
 
+    @mock.patch.object(bash_module, "_completion_notices_wired", True)
+    @mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "1"})
+    async def test_bounded_await_keeps_exit_published_during_timeout_cleanup(self):
+        from rlm import repl
+
+        cell = repl._CellExecution()
+        self.addCleanup(repl._current_cell_execution.reset, repl._current_cell_execution.set(cell))
+        handle = bash(f"{self.block}; printf failed; exit 7")
+        remove = handle._remove_done_callback
+
+        def finish_before_detach(callback):
+            # The timer won, but the process publishes its result before the
+            # cancelled waiter finishes unregistering its wakeup.
+            os.write(self.gate, b"release\n")
+            self.assertTrue(handle._done.wait(5))
+            remove(callback)
+
+        with mock.patch.object(handle, "_remove_done_callback", finish_before_detach):
+            result = await asyncio.wait_for(handle, timeout=5)
+        self.assertIsInstance(result, bash_module.BashResult)
+        self.assertEqual(
+            (result.output, result.exit_code, cell.commands[handle._activity_id].exit_code), ("failed", 7, 7)
+        )
+
     async def test_foreign_handle_reads_veto_only_the_reading_probe(self):
         owner = _Probe("owner", cwd=os.getcwd())
         self.addCleanup(_in_probe.reset, _in_probe.set(owner))

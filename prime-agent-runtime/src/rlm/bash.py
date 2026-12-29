@@ -323,6 +323,10 @@ async def _bounded_wait(
         raise asyncio.CancelledError()
     if not wait_task.cancelled():
         return wait_task.result()
+    # Publication can beat the cancelled waiter's wakeup. Once set, _wait()
+    # cannot suspend and still propagates persistent-shell completion errors.
+    if handle._done.is_set():
+        return await handle._wait()
     return None
 
 
