@@ -666,7 +666,12 @@ pub async fn execute_ipython(
     settled_cell_details(&mut details, &r);
     if let Some(mut check) = r.check {
         if let Some(obj) = check.as_object_mut() {
-            for field in ["shellOutcomes", "commandsClipped", "assertionCheck"] {
+            for field in [
+                "shellOutcomes",
+                "commandsClipped",
+                "assertionCheck",
+                "searchOutcome",
+            ] {
                 if let Some(value) = obj.remove(field) {
                     details[field] = value;
                 }

@@ -591,8 +591,10 @@ impl KernelExecutor for KernelManagerExecutor {
                     if let Some(commands) = fields.remove("commands") {
                         receipt["shellOutcomes"] = commands;
                     }
-                    if let Some(assertion) = fields.remove("assertionCheck") {
-                        receipt["assertionCheck"] = assertion;
+                    for field in ["assertionCheck", "searchOutcome"] {
+                        if let Some(evidence) = fields.remove(field) {
+                            receipt[field] = evidence;
+                        }
                     }
                     if fields.get("commandsClipped").is_some_and(|v| v == true) {
                         receipt["commandsClipped"] = serde_json::Value::Bool(true);

@@ -230,7 +230,10 @@ impl Observer {
             return Ok(None);
         };
         let data = &ctx.result.details;
-        if !data["check"].is_object() && !data["shellOutcomes"].is_array() {
+        if !data["check"].is_object()
+            && !data["shellOutcomes"].is_array()
+            && !data["searchOutcome"].is_object()
+        {
             return Ok(None);
         }
         let clean = !ctx.is_error && data["status"] == "ok" && data.get("detachedCellId").is_none();
@@ -269,7 +272,8 @@ impl Observer {
         Ok(None)
     }
 
-    // The provider can only shorten a row if this call earned a real pass.
+    // Admit presentation separately from verification credit. Both use
+    // the same call, branch and write fences. A search never clears a check.
     async fn record(
         &self,
         code: &str,
@@ -333,7 +337,17 @@ impl Observer {
             checks.push(assertion.clone());
         }
         if checks.is_empty() && unsettled.is_empty() {
-            return Ok(None);
+            if !complete || clean_start != Some(epoch) || !data["searchOutcome"].is_object() {
+                return Ok(None);
+            }
+            // Child sessions are read-only for the ledger but can still
+            // project a complete search from their own retained history.
+            self.flush().await?;
+            let driver = self.driver.lock().await;
+            let session = self.session.lock().await;
+            return Ok((driver.binding == branch
+                && self.activity.epoch.load(Ordering::Acquire) == epoch)
+                .then(|| session.get_session_id().to_owned()));
         }
         self.flush().await?;
         let files = {

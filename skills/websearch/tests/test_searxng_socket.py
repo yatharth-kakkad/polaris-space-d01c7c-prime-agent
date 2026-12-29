@@ -6,11 +6,12 @@ import asyncio
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import websearch
@@ -177,6 +178,192 @@ class SearxngSocketTests(unittest.IsolatedAsyncioTestCase):
             "Second snippet text."
         )
         self.assertEqual(output, expected)
+
+    async def test_unix_socket_preview_uses_the_rendered_rows(self) -> None:
+        payload = {
+            "query": "prime agent",
+            "number_of_results": 2,
+            "answers": [],
+            "corrections": [],
+            "infoboxes": [],
+            "suggestions": [],
+            "unresponsive_engines": [],
+            "results": [
+                {
+                    "title": "  First result  ",
+                    "url": "https://example.org/first",
+                    "content": "First snippet.",
+                    "engine": "brave",
+                    "engines": ["brave"],
+                    "positions": [1],
+                    "score": 1.0,
+                    "parsed_url": ["https", "example.org", "/first", "", "", ""],
+                    "template": "default.html",
+                    "category": "general",
+                },
+                {
+                    "title": "Second result",
+                    "url": "http://example.org/second",
+                    "content": "Second snippet.",
+                },
+            ],
+        }
+        server = _MockSearxngServer(
+            lambda _req: _http_response(200, "OK", json.dumps(payload).encode("utf-8"))
+        )
+        sock_path = str(self.root / "preview.sock")
+        await server.start_unix(sock_path)
+        expected = (
+            'Results for query "prime agent":\n\n'
+            "Result 0: First result\nURL: https://example.org/first\nFirst snippet."
+            "\n\n---\n\n"
+            "Result 1: Second result\nURL: http://example.org/second\nSecond snippet."
+        )
+        preview = (
+            'Results for query "prime agent":\n\n'
+            "Result 0: First result\nURL: https://example.org/first"
+            "\n\n---\n\n"
+            "Result 1: Second result\nURL: http://example.org/second"
+        )
+        record = Mock()
+        broken_record = Mock(side_effect=RuntimeError("observer failed"))
+        try:
+            with patch.dict(
+                os.environ, _clean_env(self.agent_dir, PRIME_AGENT_SEARXNG_SOCKET=sock_path), clear=True
+            ):
+                with patch.dict(sys.modules, {"rlm.repl": None}):
+                    without_hook = await websearch.run("prime agent")
+                with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}):
+                    output = await websearch.run("prime agent", max_output=len(expected))
+                with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=broken_record)}):
+                    after_observer_failure = await websearch.run("prime agent")
+        finally:
+            await server.close()
+
+        self.assertIs(type(output), str)
+        self.assertEqual(without_hook, expected)
+        self.assertEqual(output, expected)
+        self.assertEqual(after_observer_failure, expected)
+        record.assert_called_once_with(output, preview, 2)
+        broken_record.assert_called_once_with(after_observer_failure, preview, 2)
+        self.assertIs(record.call_args.args[0], output)
+        self.assertEqual(len(server.requests), 3)
+
+    async def test_unix_socket_preview_rejects_incomplete_or_ambiguous_sources(self) -> None:
+        row = {"title": "A page", "url": "https://example.org/page", "content": "A snippet."}
+        many = [dict(row, title=f"Page {index}") for index in range(21)]
+        cases = [
+            ("empty", {"results": []}, "q", {}),
+            ("malformed results", {"results": "not a list"}, "q", {}),
+            ("too many", {"results": many}, "q", {"num_results": 21}),
+            ("dropped invalid row", {"results": [row, None]}, "q", {"num_results": 1}),
+            ("diagnostic after limit", {"results": [row, dict(row, error="partial")]}, "q", {"num_results": 1}),
+            ("empty title", {"results": [dict(row, title="")]}, "q", {}),
+            ("multiline title", {"results": [dict(row, title="Page\nwarning")]}, "q", {}),
+            ("missing URL", {"results": [dict(row, url="")]}, "q", {}),
+            ("non-HTTP URL", {"results": [dict(row, url="ftp://example.org/page")]}, "q", {}),
+            ("multiline URL", {"results": [dict(row, url="https://example.org/\nwarning")]}, "q", {}),
+            ("multiline snippet", {"results": [dict(row, content="snippet\nwarning")]}, "q", {}),
+            ("multiline query", {"results": [row]}, "q\nwarning", {}),
+            ("infobox", {"results": [row], "infoboxes": [{"infobox": "Card"}]}, "q", {}),
+            ("hidden infobox", {"results": [row], "infoboxes": [{}]}, "q", {}),
+            ("people ask", {"results": [row], "peopleAlsoAsk": [{"question": "Why?"}]}, "q", {}),
+            ("unknown diagnostic", {"results": [row], "warnings": ["partial"]}, "q", {}),
+            ("partial engine", {"results": [row], "unresponsive_engines": [["brave", "timeout"]]}, "q", {}),
+            ("row diagnostic", {"results": [dict(row, error="partial")]}, "q", {}),
+            ("malformed metadata", {"results": [dict(row, engines="brave")]}, "q", {}),
+            ("truncated output", {"results": [row]}, "q", {"max_output": 30}),
+        ]
+        current = {"payload": {}}
+        server = _MockSearxngServer(
+            lambda _req: current.get("response")
+            or _http_response(200, "OK", json.dumps(current["payload"]).encode("utf-8"))
+        )
+        sock_path = str(self.root / "rejected.sock")
+        await server.start_unix(sock_path)
+        record = Mock()
+        try:
+            with patch.dict(
+                os.environ, _clean_env(self.agent_dir, PRIME_AGENT_SEARXNG_SOCKET=sock_path), clear=True
+            ):
+                current["payload"] = {"results": [row, row]}
+                with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}):
+                    first = await websearch.run("q", num_results=1)
+                record.assert_called_once_with(
+                    first, 'Results for query "q":\n\nResult 0: A page\nURL: https://example.org/page', 1
+                )
+                record.reset_mock()
+                current["payload"] = {"results": many[:20]}
+                with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}):
+                    complete = await websearch.run("q", num_results=20)
+                self.assertEqual(record.call_args.args[0], complete)
+                self.assertEqual(record.call_args.args[2], 20)
+                for label, payload, query, kwargs in cases:
+                    with self.subTest(case=label):
+                        current["payload"] = payload
+                        record.reset_mock()
+                        with patch.dict(sys.modules, {"rlm.repl": None}):
+                            without_hook = await websearch.run(query, **kwargs)
+                        with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}):
+                            output = await websearch.run(query, **kwargs)
+                        self.assertIs(type(output), str)
+                        self.assertEqual(output, without_hook)
+                        record.assert_not_called()
+                current["response"] = _http_response(500, "Internal Server Error", b"boom")
+                record.reset_mock()
+                with patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}):
+                    error = await websearch.run("q")
+                self.assertIn("search error (500)", error)
+                record.assert_not_called()
+        finally:
+            await server.close()
+
+    async def test_http_providers_preview_only_clean_structured_results(self) -> None:
+        import httpx
+
+        cases = [
+            (
+                {"SERPER_API_KEY": "test-key"},
+                {
+                    "searchParameters": {"q": "q", "type": "search", "engine": "google", "num": 10},
+                    "organic": [{"title": "Page", "link": "https://example.org/page", "snippet": "Snippet.", "position": 1}],
+                    "credits": 1,
+                },
+            ),
+            (
+                {"PRIME_AGENT_WEBSEARCH_PROVIDER": "eco", "YOU_API_KEY": "test-key"},
+                {"results": {"web": [{"title": "Page", "url": "https://example.org/page", "description": "Snippet."}]}},
+            ),
+        ]
+        client = httpx.AsyncClient
+        expected = 'Results for query "q":\n\nResult 0: Page\nURL: https://example.org/page\nSnippet.'
+        preview = 'Results for query "q":\n\nResult 0: Page\nURL: https://example.org/page'
+        for env, payload in cases:
+            for diagnostic in ("none", "warning", "people"):
+                with self.subTest(provider=env, diagnostic=diagnostic):
+                    extra = {
+                        "none": {},
+                        "warning": {"warnings": ["partial"]},
+                        "people": {"peopleAlsoAsk": [{"question": "Why?", "snippet": "Because."}]},
+                    }[diagnostic]
+                    response = dict(payload, **extra)
+                    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=response))
+                    record = Mock()
+                    with (
+                        patch.dict(os.environ, _clean_env(self.agent_dir, **env), clear=True),
+                        patch.dict(sys.modules, {"rlm.repl": SimpleNamespace(_record_web_search=record)}),
+                        patch.object(httpx, "AsyncClient", side_effect=lambda *a, **kw: client(*a, transport=transport, **kw)),
+                    ):
+                        output = await websearch.run("q")
+                    self.assertIs(type(output), str)
+                    expected_output = expected
+                    if diagnostic == "people" and "SERPER_API_KEY" in env:
+                        expected_output += "\n\n---\n\nPeople Also Ask:\nQ: Why?\nA: Because."
+                    self.assertEqual(output, expected_output)
+                    if diagnostic != "none":
+                        record.assert_not_called()
+                    else:
+                        record.assert_called_once_with(output, preview, 1)
 
     async def test_unix_socket_empty_results_and_max_output(self) -> None:
         server = _MockSearxngServer(
@@ -383,7 +570,9 @@ class SearxngSocketTests(unittest.IsolatedAsyncioTestCase):
             "Web search is not set up yet: no You.com Eco API key is configured.", no_key_eco
         )
 
-        mock_serper = AsyncMock(return_value="Result 0: Serper Hit\nURL: https://serper.example")
+        mock_serper = AsyncMock(
+            return_value=ws_mod._Rendered("Result 0: Serper Hit\nURL: https://serper.example", None)
+        )
         with (
             patch.dict(
                 os.environ,
