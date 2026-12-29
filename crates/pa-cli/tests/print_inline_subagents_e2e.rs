@@ -450,14 +450,21 @@ fn print_inline_subagents_wait_for_replies_and_combine_them() {
     }
 }
 
-/// The depth gate: with `RLM_MAX_DEPTH=1`, a depth-1 child's own spawn
-/// fails with the shared depth-limit error in its tool result, and the
-/// print run still completes.
+/// The configured depth blocks a grandchild at 1 and allows it to finish at 2.
 #[test]
 fn print_inline_subagents_enforce_the_depth_limit() {
-    let lane = lane();
+    let first_lane = lane();
     let kernel = PrintLane::kernel_python();
-    let spawn_attempt = "try:\n    g = await rlm.spawn(\"run the grandkid task\", name=\"grandkid\")\n    print(\"SPAWN_OK\", g.rlm_child_id)\nexcept Exception as error:\n    print(\"SPAWN_FAILED:\", error)".to_string();
+    let spawn_attempt = r#"try:
+    g = await rlm.spawn("run the grandkid task", name="grandkid")
+    result, = await rlm.collect(g, timeout_ms=60000)
+    await agent_message.send(
+        f"grandchild {result.status} {result.settled} {result.answer}", receiver_role="parent"
+    )
+    print("SPAWN_OK", g.rlm_child_id)
+except Exception as error:
+    print("SPAWN_FAILED:", error)"#
+        .to_string();
     let script = serde_json::json!({
         "responses": [
             { "content": [
@@ -474,10 +481,11 @@ fn print_inline_subagents_enforce_the_depth_limit() {
                       "arguments": { "code": spawn_attempt } },
                 ] },
                 "kid finished",
-            ] },
+            ], "repeatLastResponse": true },
+            "grandkid": { "responses": ["grandkid finished"] },
         },
     });
-    let (stdout, stderr, code) = lane.run(
+    let (stdout, stderr, code) = first_lane.run(
         &["-p", "delegate once"],
         &script,
         &kernel,
@@ -487,13 +495,16 @@ fn print_inline_subagents_enforce_the_depth_limit() {
     assert_eq!(stdout.trim_end(), "PARENT DONE");
 
     // The child's transcript carries the refused spawn in its tool result.
-    let parent_file = lane.parent_session_file();
+    let parent_file = first_lane.parent_session_file();
     let parent_id = Path::new(&parent_file)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .expect("the parent session id")
         .to_string();
-    let artifacts = lane.agent_dir.join("session-artifacts").join(&parent_id);
+    let artifacts = first_lane
+        .agent_dir
+        .join("session-artifacts")
+        .join(&parent_id);
     let child_dirs: Vec<PathBuf> = std::fs::read_dir(&artifacts)
         .expect("the kid's session dir exists")
         .flatten()
@@ -523,6 +534,27 @@ fn print_inline_subagents_enforce_the_depth_limit() {
     assert!(
         parent_text.contains("[child-exited: no-reply child:kid]"),
         "the parent read the no-reply notice: {parent_text}"
+    );
+
+    let second_lane = lane();
+    let (stdout, stderr, code) = second_lane.run(
+        &["-p", "delegate twice"],
+        &script,
+        &kernel,
+        &[("RLM_MAX_DEPTH", "2")],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    assert_eq!(stdout.trim_end(), "PARENT DONE");
+    let entries = PrintLane::entries(&second_lane.parent_session_file());
+    assert!(
+        entries.iter().any(|entry| {
+            entry.get("customType").and_then(serde_json::Value::as_str) == Some("agent_message")
+                && entry
+                    .pointer("/details/message")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("grandchild done True grandkid finished")
+        }),
+        "the depth-2 grandchild finished: {entries:?}"
     );
 }
 

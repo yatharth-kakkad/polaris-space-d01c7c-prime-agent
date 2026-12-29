@@ -80,8 +80,6 @@ pub(crate) struct InlineSessionNode {
     model_selector: std::sync::Mutex<Option<String>>,
     /// The session's effective thinking level, inherited by children.
     thinking: std::sync::Mutex<Option<pa_types::ai::ModelThinkingLevel>>,
-    /// The session's delegation effort; children inherit it stepped down.
-    subagent_effort: std::sync::Mutex<Option<pa_types::ai::SubagentEffort>>,
     pub(crate) parent: Option<Weak<InlineSessionNode>>,
     pub(crate) children: Mutex<Vec<Arc<InlineChild>>>,
     /// The session's engine, set right after the build (the host is
@@ -229,9 +227,6 @@ pub(crate) fn root_node(
         max_depth: u32::try_from(max_depth).unwrap_or(u32::MAX),
         model_selector: std::sync::Mutex::new(None),
         thinking: std::sync::Mutex::new(None),
-        subagent_effort: std::sync::Mutex::new(crate::print_runtime::resolve_subagent_effort(
-            &options.config,
-        )),
         parent: None,
         children: Mutex::new(Vec::new()),
         engine: OnceLock::new(),
@@ -762,6 +757,10 @@ pub(crate) async fn dispose_inline_subagents(root: &Arc<InlineSessionNode>) {
 struct InlineHost(Arc<InlineSessionNode>);
 
 impl RlmSubagentHost for InlineHost {
+    fn max_depth(&self) -> Option<u32> {
+        Some(self.0.max_depth)
+    }
+
     /// Admit one inline child (TS `_startRlmChildRun` minus the usage
     /// attribution the daemonless host does not keep): depth gate, name
     /// uniqueness, model resolution, the child session + engine, the
@@ -828,12 +827,6 @@ impl RlmSubagentHost for InlineHost {
                 .and_then(pa_ai::models::thinking_level_from_str)
                 .or(*node.thinking.lock().unwrap())
                 .unwrap_or(pa_types::ai::ModelThinkingLevel::Medium);
-            // The child's effort: the spawn override, else the parent's
-            // effort stepped down one rung.
-            let subagent_effort = pa_types::ai::inherited_subagent_effort(
-                request.subagent_effort,
-                *node.subagent_effort.lock().unwrap(),
-            );
             // The model lane: a scripted child runs its own faux queue under
             // `children.<spawn name>`; a real-provider child resolves against
             // the catalog under the owning session's model policy.
@@ -967,7 +960,6 @@ impl RlmSubagentHost for InlineHost {
                 max_depth: node.max_depth,
                 model_selector: std::sync::Mutex::new(Some(selector.clone())),
                 thinking: std::sync::Mutex::new(Some(thinking)),
-                subagent_effort: std::sync::Mutex::new(subagent_effort),
                 parent: Some(Arc::downgrade(&node)),
                 children: Mutex::new(Vec::new()),
                 engine: OnceLock::new(),
@@ -981,7 +973,6 @@ impl RlmSubagentHost for InlineHost {
                 node: Arc::clone(&child_node),
                 lane,
                 thinking,
-                subagent_effort,
                 semantic_parent_session_id: Some(node.session_id.clone()),
                 spawned_by_request_id: request.spawned_by_request_id.clone(),
                 factory_child: request.factory.is_some(),
@@ -1601,7 +1592,6 @@ mod tests {
                     name: Some(name.into()),
                     model: model.map(str::to_string),
                     thinking: None,
-                    subagent_effort: None,
                     kind: RlmSpawnKind::Subagent,
                     cwd: Some("nonexistent".into()),
                     spawned_by_request_id: None,
@@ -1665,7 +1655,6 @@ mod tests {
             name: Some("late".to_string()),
             model: None,
             thinking: None,
-            subagent_effort: None,
             kind: RlmSpawnKind::Subagent,
             cwd: None,
             spawned_by_request_id: None,
@@ -1716,7 +1705,6 @@ mod tests {
                 name: Some("worker".to_string()),
                 model: None,
                 thinking: None,
-                subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,
@@ -1766,7 +1754,6 @@ mod tests {
                 name: Some(name.to_string()),
                 model: None,
                 thinking: None,
-                subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,

@@ -81,6 +81,39 @@ class PlanApiUnitTest(unittest.TestCase):
             ],
         )
 
+    def test_ready_assignments_preflight_before_plan_and_require_acceptance(self) -> None:
+        workers = [{"name": "reader", "prompt": "Inspect"}, {"name": "editor", "prompt": "Edit", "isolate": True}]
+        with patch.object(rlm, "host_request", new=AsyncMock(side_effect=RuntimeError("read only"))) as host:
+            with self.assertRaises(ValueError):
+                asyncio.run(rlm.plan.write(["Inspect"], workers=[workers[0], workers[0]]))
+            host.assert_not_awaited()
+            with self.assertRaisesRegex(RuntimeError, "read only"):
+                asyncio.run(rlm.plan.write(["Inspect", "Edit"], workers=workers))
+            host.assert_awaited_once_with("plan_write", {"op": "write", "items": ["Inspect", "Edit"]})
+
+    def test_new_scopes_launch_once_and_do_not_turn_plan_text_into_commands(self) -> None:
+        requests = []
+
+        async def host(kind, data):
+            requests.append(kind)
+            if kind == "rlm.run":
+                name = data["kwargs"]["name"]
+                return {"rlm_child_id": name, "name": name, "session_dir": "/test", "model": "local"}
+            self.assertNotIn("workers", data)
+            return {"revision": 1}
+
+        async def exercise():
+            with patch.object(rlm, "host_request", host):
+                first = await rlm.plan.start(2, workers=[{"name": "unit", "prompt": "check"}])
+                self.assertEqual(first["workers"][0].name, "unit")
+                added = await rlm.plan.insert_next("Review", workers=[{"name": "review", "prompt": "review"}])
+                self.assertEqual(added["workers"][0].name, "review")
+                self.assertNotIn("workers", await rlm.plan.show())
+                await rlm.plan.done(2)
+
+        asyncio.run(exercise())
+        self.assertEqual(requests, ["plan_write", "rlm.run", "plan_write", "rlm.run", "plan_get", "plan_write"])
+
     def test_bool_flags_reject_non_bools(self) -> None:
         async def exercise() -> None:
             with self.assertRaises(TypeError):

@@ -72,7 +72,6 @@ fn session_options<'a>(
         refine_child: false,
         host: HostCapabilities::daemon(),
         cell_wait_budget: false,
-        subagent_effort: None,
     }
 }
 

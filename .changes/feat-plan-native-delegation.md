@@ -1,0 +1,1 @@
+- Independent plan assignments launch immediately. Delegation follows the configured depth without effort tiers or automatic step-down, and read-only workers can start while an isolated checkout is being prepared.

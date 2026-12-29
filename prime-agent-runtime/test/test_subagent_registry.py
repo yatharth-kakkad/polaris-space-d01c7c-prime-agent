@@ -3,7 +3,11 @@ from __future__ import annotations
 import asyncio
 import importlib
 import inspect
+import os
+import tempfile
+import threading
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -99,7 +103,7 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             ("Storage &", ValueError, "complete"),
             ("...", ValueError, "complete"),
         )
-        with patch.object(rlm_module.sandbox, "create") as create, patch.object(
+        with patch.object(rlm_module, "_create_for_spawn") as create, patch.object(
             rlm_module, "host_request", AsyncMock()
         ) as host_request:
             for name, error, message in cases:
@@ -1017,6 +1021,7 @@ class RlmSpawnManyTest(unittest.TestCase):
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "model": 7}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "thinking": 3}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "kind": ["decision"]}],
+            [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "worker-1", "isolate": None}],
             [{"prompt": "task 0", "name": "worker-0"}, {"prompt": "task 1", "name": "   "}],
             [{"prompt": "task 0", "name": "three word name"}, {"prompt": "task 1", "name": "worker-1", "cwd": 123}],
         ]
@@ -1035,7 +1040,7 @@ class RlmSpawnManyTest(unittest.TestCase):
             ("Storage &", ValueError, r"specs\[1\].*complete"),
             ("all", ValueError, r"specs\[1\].*reserved"),
         )
-        with patch.object(rlm_module.sandbox, "create") as create, patch.object(
+        with patch.object(rlm_module, "_create_for_spawn") as create, patch.object(
             rlm_module, "host_request", AsyncMock()
         ) as host_request:
             for name, error, message in cases:
@@ -1087,3 +1092,145 @@ class RlmSpawnManyTest(unittest.TestCase):
 
         observed = asyncio.run(scenario())
         self.assertEqual(observed, ["worker-0", "worker-1"])
+
+
+class RlmIsolatedSpawnManyTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.fs = importlib.import_module("rlm.sandbox")
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.project = tmp / "project"
+        self.project.mkdir()
+        (self.project / "marker").write_text("source", encoding="utf-8")
+        self.root = tmp / "sandboxes"
+        self.enterContext(chdir(self.project))
+        self.enterContext(patch.object(self.fs, "_sandbox_root", return_value=self.root))
+        self.enterContext(patch.object(self.fs, "_swept", None))
+        self.enterContext(patch.object(self.fs, "_active", {}))
+        self.enterContext(patch.object(self.fs, "_child_sandboxes", {}))
+        self.addCleanup(rlm_module.sandbox.cleanup_all)
+
+        self.started = asyncio.Event()
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        self.sources: list[Path] = []
+        self.block_copy = 1
+        loop = asyncio.get_running_loop()
+        copy = self.fs._copy_baseline
+
+        def gated_copy(source, work):
+            self.sources.append(source)
+            if len(self.sources) == self.block_copy:
+                loop.call_soon_threadsafe(self.started.set)
+                if not self.release.wait(timeout=5):
+                    raise AssertionError("snapshot blocked the admission loop")
+            return copy(source, work)
+
+        self.enterContext(patch.object(self.fs, "_copy_baseline", gated_copy))
+
+    async def test_reader_passes_queued_copies_and_sources_keep_the_callers_cwd(self) -> None:
+        admitted = []
+
+        async def host_request(request_type, payload):
+            kwargs = payload["kwargs"]
+            if kwargs["name"] == "reader":
+                await asyncio.wait_for(self.started.wait(), timeout=5)
+                self.assertEqual(rlm_module.sandbox.list(), [])
+                self.assertEqual(self.sources, [self.project])
+                os.chdir(self.project.parent)
+                self.release.set()
+            else:
+                self.assertTrue((Path(kwargs["cwd"]) / "marker").is_file())
+            admitted.append(kwargs["name"])
+            return RlmSpawnManyTest._handle(kwargs)
+
+        specs = [
+            {"name": "first", "prompt": "edit", "isolate": True},
+            {"name": "second", "prompt": "edit", "isolate": True, "cwd": "."},
+            {"name": "reader", "prompt": "read"},
+        ]
+        with patch.object(rlm_module, "host_request", host_request):
+            handles = await rlm_module.spawn_many(specs, max_concurrency=2)
+        self.assertEqual(admitted[0], "reader")
+        self.assertEqual([h.name for h in handles], ["first", "second", "reader"])
+        self.assertEqual(self.sources, [self.project, self.project])
+
+    async def test_failure_during_copy_discards_only_the_unadmitted_workspace(self) -> None:
+        self.block_copy = 2
+        disposed = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        dispose = self.fs._dispose
+        calls = []
+
+        def notify_disposed(state, repo):
+            dispose(state, repo)
+            loop.call_soon_threadsafe(disposed.set)
+
+        async def host_request(request_type, payload):
+            kwargs = payload["kwargs"]
+            if kwargs["name"] == "refused":
+                await asyncio.wait_for(self.started.wait(), timeout=5)
+                raise RuntimeError("spawn refused")
+            calls.append(kwargs["name"])
+            return RlmSpawnManyTest._handle(kwargs)
+
+        specs = [
+            {"name": "admitted", "prompt": "edit", "isolate": True},
+            {"name": "copying", "prompt": "edit", "isolate": True},
+            {"name": "refused", "prompt": "read"},
+            {"name": "queued", "prompt": "edit", "isolate": True},
+        ]
+        with patch.object(self.fs, "_dispose", notify_disposed), patch.object(rlm_module, "host_request", host_request):
+            with self.assertRaisesRegex(RuntimeError, "spawn refused"):
+                await rlm_module.spawn_many(specs, max_concurrency=2)
+            self.release.set()
+            await asyncio.wait_for(disposed.wait(), timeout=5)
+        self.assertEqual(calls, ["admitted"])
+        self.assertEqual(self.sources, [self.project, self.project])
+        [live] = rlm_module.sandbox.list()
+        self.assertEqual(live.label, "admitted")
+        self.assertEqual(list(self.root.glob("owner-*/sb-*")), [live._state])
+
+    async def test_lost_or_malformed_reply_keeps_possible_child_edits(self) -> None:
+        self.release.set()
+        repl = importlib.import_module("rlm.repl")
+        for reply in (RuntimeError("host connection closed"), {"status": "ok", "result": {}},
+                      {"status": "error", "error": "contradictory", "result": {}}):
+            async def host_request(data):
+                (Path(data["kwargs"]["cwd"]) / "marker").write_text("child edit")
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+
+            with self.subTest(reply=reply), patch.object(repl, "host_request", host_request):
+                with self.assertRaises(RuntimeError):
+                    await rlm_module.spawn("edit", name="worker", isolate=True)
+                [retained] = rlm_module.sandbox.list()
+                self.assertEqual((Path(retained.sandbox_dir) / "marker").read_text(), "child edit")
+                retained.cleanup()
+
+    async def test_refusal_rolls_back_but_cancelled_host_wait_keeps_possible_child_cwd(self) -> None:
+        self.release.set()
+        repl = importlib.import_module("rlm.repl")
+        loop_thread = threading.get_ident()
+        dispose = self.fs._dispose
+
+        def dispose_off_loop(state, repo):
+            self.assertNotEqual(threading.get_ident(), loop_thread)
+            dispose(state, repo)
+
+        async def host_request(data):
+            if data["kwargs"]["name"] == "pending":
+                await asyncio.Future()  # The sibling's refusal cancels this host wait.
+            return {"status": "error", "error": "spawn refused"}
+
+        specs = [
+            {"name": "pending", "prompt": "edit", "isolate": True},
+            {"name": "refused", "prompt": "edit", "isolate": True},
+        ]
+        with patch.object(repl, "host_request", host_request), patch.object(self.fs, "_dispose", dispose_off_loop):
+            with self.assertRaisesRegex(RuntimeError, "spawn refused"):
+                await asyncio.wait_for(rlm_module.spawn_many(specs, max_concurrency=2), timeout=5)
+        [pending] = rlm_module.sandbox.list()
+        self.assertEqual(pending.label, "pending")
+        self.assertTrue((Path(pending.sandbox_dir) / "marker").is_file())
+        self.assertEqual(list(self.root.glob("owner-*/sb-*")), [pending._state])

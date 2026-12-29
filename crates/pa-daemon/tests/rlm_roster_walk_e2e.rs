@@ -489,7 +489,6 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
         session_id: Some(parent_session_id.clone()),
         session_file: Some(parent_file.clone()),
         thinking: None,
-        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -499,7 +498,6 @@ async fn subscribe_after_spawn_then_shutdown_seeds_the_passive_child() {
             name: Some("worker-a".to_string()),
             model: None,
             thinking: None,
-            subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,

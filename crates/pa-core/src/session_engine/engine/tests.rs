@@ -119,7 +119,6 @@ async fn engine_runs_tool_loop_and_persists() {
         mcp_manager: None,
         model: Some(model),
         thinking_level: None,
-        subagent_effort: None,
         stream_fn: Some(stream),
         tools: vec![bridge_tool(echo_definition())],
         custom_system_prompt: None,
@@ -240,7 +239,6 @@ async fn spawned_child_prompt_stamps_its_depth() {
         mcp_manager: None,
         model: Some(model),
         thinking_level: None,
-        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: vec![bridge_tool(echo_definition())],
         custom_system_prompt: None,
@@ -395,7 +393,6 @@ async fn oauth_creds_unlock_generic_mcp_gating_in_new_sessions() {
             mcp_manager: None,
             model: Some(model()),
             thinking_level: None,
-            subagent_effort: None,
             stream_fn: Some(stream_fn),
             tools: vec![],
             custom_system_prompt: None,
@@ -606,7 +603,6 @@ async fn create_session_appends_missing_resume_settings_rows() {
         mcp_manager: None,
         model: Some(model),
         thinking_level: None,
-        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: vec![],
         custom_system_prompt: None,
@@ -1068,7 +1064,6 @@ async fn late_receipts_recorded_before_the_row_lands_apply_on_landing() {
         mcp_manager: None,
         model: Some(model),
         thinking_level: None,
-        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: vec![bridge_tool(recording_tool)],
         custom_system_prompt: None,
@@ -1557,7 +1552,6 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 mcp_manager: None,
                 model: Some(model),
                 thinking_level: None,
-                subagent_effort: None,
                 stream_fn: Some(stream),
                 tools: vec![bridge_tool(echo_definition())],
                 custom_system_prompt: None,
@@ -1935,4 +1929,43 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
             .any(|row| row.custom_type == super::super::fork_notice::SESSION_FORKED_CUSTOM_TYPE),
         "reopening on a branch before the earlier session_forked row must queue a notice"
     );
+}
+
+#[test]
+fn dispatch_check_rearms_for_new_scope_or_a_drained_wave_not_serial_progress() {
+    use crate::plan::{PlanDriver, SessionPlanUpdatedBy};
+    let mut plan = PlanDriver::new(/*is_coordinator*/ true);
+    let mut check = DispatchCheck::default();
+    let apply = |plan: &mut PlanDriver, change| {
+        plan.apply(&change, SessionPlanUpdatedBy::Agent, None)
+            .unwrap();
+    };
+    apply(
+        &mut plan,
+        serde_json::json!({"items":["Read", "Implement", "Verify"]}),
+    );
+    assert!(!check.observe(&plan, None, 0));
+    assert!(check.observe(&plan, Some(0), 0));
+    apply(&mut plan, serde_json::json!({"op":"advance"}));
+    assert!(!check.observe(&plan, Some(0), 0));
+    // Both workers can start and settle inside one long cell. No active sample
+    // is needed to distinguish this from continuing local work.
+    assert!(!check.observe(&plan, None, 2));
+    assert!(check.observe(&plan, Some(0), 2));
+    assert!(!check.observe(&plan, Some(0), 2));
+    assert!(!check.observe(&plan, Some(3), 4));
+    assert!(!check.observe(&plan, Some(1), 4));
+    assert!(!check.observe(&plan, None, 4));
+    assert!(check.observe(&plan, Some(0), 4));
+    assert!(!check.observe(&plan, Some(0), 4));
+    apply(
+        &mut plan,
+        serde_json::json!({"op":"append", "items":["Independent review"]}),
+    );
+    assert!(check.observe(&plan, Some(0), 4));
+    plan.set_coordinator(/*is_coordinator*/ false);
+    assert!(!check.observe(&plan, Some(0), 4));
+    plan.set_coordinator(/*is_coordinator*/ true);
+    apply(&mut plan, serde_json::json!({"items":["Publish"]}));
+    assert!(!check.observe(&plan, Some(0), 4));
 }

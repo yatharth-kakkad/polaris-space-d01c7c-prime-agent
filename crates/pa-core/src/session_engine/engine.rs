@@ -23,6 +23,39 @@ use super::{AgentSession, PromptOptions, PromptOutcome};
 /// keeps the background task from outliving a wedged server forever).
 const MCP_SETTLE_PER_SERVER_TIMEOUT_MS: u64 = 10_000;
 
+/// Sample at existing tool boundaries only. A plan counts opportunities, not
+/// dependencies: never turn plan prose into child instructions or start a paid
+/// run without the coordinator assigning a scope. No timer, extra turn or I/O.
+#[derive(Default)]
+struct DispatchCheck {
+    last_idle_work: usize,
+    last_admissions: u64,
+}
+
+impl DispatchCheck {
+    fn observe(
+        &mut self,
+        plan: &crate::plan::PlanDriver,
+        active: Option<usize>,
+        admissions: u64,
+    ) -> bool {
+        let remaining = plan.unfinished_steps();
+        if !plan.is_coordinator() || remaining < 2 || active.is_some_and(|n| n > 0) {
+            self.last_idle_work = 0;
+            return false;
+        }
+        if active.is_none() {
+            return false;
+        }
+        // Once on a new/expanded plan and again after a real wave has drained.
+        // Ordinary plan edits and progress on a serial chain do not repeat it.
+        let due = remaining > self.last_idle_work || admissions != self.last_admissions;
+        self.last_idle_work = remaining;
+        self.last_admissions = admissions;
+        due
+    }
+}
+
 /// The client consuming a session's answers. A print client may be attached
 /// to a supervisor or running in-process; the kernel registrations alone
 /// cannot distinguish those cases from an interactive daemon session.
@@ -90,9 +123,6 @@ pub struct SessionEngineConfig {
     pub agent_dir: PathBuf,
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
-    /// Explicit delegation effort: the prompt layer and the spawn
-    /// inheritance seed. `None` keeps the session without the knob.
-    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub stream_fn: Option<StreamFn>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
@@ -270,6 +300,7 @@ struct SystemPromptInputs {
     messages_path: Option<String>,
     generic_mcp_servers: Vec<String>,
     rlm_depth: u32,
+    child_host: Option<Arc<dyn super::rlm_host::RlmSubagentHost>>,
     factory_child: Option<crate::prompts::FactoryChild>,
     refine_child: bool,
     host: HostCapabilities,
@@ -277,10 +308,6 @@ struct SystemPromptInputs {
     /// (a completion lane exists): over-budget cells auto-background and
     /// their completion notice wakes the session.
     cell_wait_budget: bool,
-    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
-    /// states how readily this session spawns subagents. `None` adds no
-    /// layer at all.
-    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     agent_dir: PathBuf,
 }
 
@@ -291,7 +318,7 @@ impl SystemPromptInputs {
             Some(&format!("{}/{}", model.provider, model.id)),
             &self.agent_dir,
         );
-        let system_prompt = crate::prompts::system_prompt::build_system_prompt(
+        let system_prompt = crate::prompts::system_prompt::system_prompt_breakdown_with_depth(
             &crate::prompts::system_prompt::BuildSystemPromptOptions {
                 settings: &self.settings,
                 resources: &self.resources,
@@ -307,10 +334,10 @@ impl SystemPromptInputs {
                 refine_child: self.refine_child,
                 host: self.host,
                 cell_wait_budget: self.cell_wait_budget,
-                subagent_effort: self.subagent_effort,
             },
+            super::rlm_host::session_rlm_max_depth(&self.settings, self.child_host.as_deref()),
         );
-        (system_prompt, model_prompts.errors)
+        (system_prompt.assembled, model_prompts.errors)
     }
 }
 
@@ -574,9 +601,10 @@ pub async fn create_session_for_client(
     turn_boundary.set_full_model(config.model_info.clone());
     turn_boundary.register_model_info_handler(&mut handlers, model_info.clone());
     let initial_subagent_model = refinement_settings.get_subagent_default_model();
-    let initial_subagent_depth = refinement_settings
-        .get_rlm_max_depth()
-        .unwrap_or(u64::from(super::rlm_host::DEFAULT_RLM_MAX_DEPTH));
+    let initial_subagent_depth = super::rlm_host::session_rlm_max_depth(
+        &refinement_settings,
+        config.rlm_subagent_host.as_deref(),
+    );
     let initial_service_tier = refinement_settings.get_default_service_tier();
     turn_boundary.register_session_model_handlers(
         &mut handlers,
@@ -803,6 +831,68 @@ pub async fn create_session_for_client(
             }
             execute(id, params, signal, update)
         });
+        // The supervisor's active count is a local atomic read. Do not await a
+        // roster, poll another process or block on a plan mutation for advice.
+        if matches!(client, PromptClient::Supervisor { .. })
+            && host.spawn
+            && config.rlm_depth.unwrap_or(0) == 0
+            && !config.refine_child
+            && !config.factory_child
+        {
+            use crate::tools::tool_definition::ToolContentBlock;
+            use futures::FutureExt;
+
+            let plans = Arc::clone(wiring.runtime.plan_driver());
+            let children = config.rlm_subagent_host.clone();
+            let rlm = Arc::clone(&wiring.rlm);
+            let check = Arc::new(std::sync::Mutex::new(DispatchCheck::default()));
+            let execute = definition.execute;
+            definition.execute = Arc::new(move |id, params, signal, update| {
+                let result = execute(id, params, signal, update);
+                let plans = Arc::clone(&plans);
+                let check = Arc::clone(&check);
+                let rlm = Arc::clone(&rlm);
+                let children = children.clone();
+                Box::pin(async move {
+                    let mut result = result.await?;
+                    if result.is_error
+                        || result.terminate == Some(true)
+                        || result.details.as_ref().is_some_and(|d| {
+                            // Checks and searches bind their evidence to a single
+                            // unmodified result. Defer advice rather than losing that binding.
+                            d.get("detachedCellId").is_some()
+                                || d.get("check").is_some()
+                                || d.get("searchOutcome").is_some()
+                        })
+                    {
+                        return Ok(result);
+                    }
+                    if let (Some(children), Ok(plan), Ok(mut check)) =
+                        (children, plans.try_lock(), check.try_lock())
+                    {
+                        // Prompt builds snapshot the bound; a chat can change it
+                        // mid-run, so recheck before each coordinator reminder.
+                        let max_depth = children
+                            .max_depth()
+                            .map_or(initial_subagent_depth, u64::from);
+                        if max_depth == 0 {
+                            return Ok(result);
+                        }
+                        let active = children
+                            .active_subagent_count()
+                            .now_or_never()
+                            .and_then(Result::ok);
+                        let admissions = rlm.admissions.load(std::sync::atomic::Ordering::Relaxed);
+                        if check.observe(&plan, active, admissions) {
+                            result.content.push(ToolContentBlock::text(
+                                "[Coordination] Multiple steps remain and no workers are running. Integrate settled results, then dispatch any new, independent, unassigned work with rlm.plan.start(..., workers=specs) or rlm.spawn_many. Keep dependent or constrained steps local.",
+                            ));
+                        }
+                    }
+                    Ok(result)
+                })
+            });
+        }
         tools.push(Arc::new(
             crate::session_engine::tool_bridge::ToolDefinitionBridge::new(definition),
         ));
@@ -857,6 +947,7 @@ pub async fn create_session_for_client(
         // A spawned child's prompt must read "depth: N (not root)" with
         // the child-agent reply doctrine, never the root identity.
         rlm_depth: config.rlm_depth.unwrap_or(0),
+        child_host: config.rlm_subagent_host,
         // An empty contract (a state with no outputs) has nothing to emit.
         factory_child: config.factory_child.then_some(
             if config.factory_contract.as_ref().is_some_and(|contract| {
@@ -873,7 +964,6 @@ pub async fn create_session_for_client(
         // The daemonless cell-wait line must match the wiring: the
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
-        subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);

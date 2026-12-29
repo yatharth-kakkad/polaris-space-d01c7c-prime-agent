@@ -8,7 +8,7 @@ broadcast `plan_changed` daemon events. Only the coordinator conversation
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 
@@ -18,11 +18,31 @@ def _validate_bool(value: Any, name: str) -> bool:
     return value
 
 
-async def write(steps: Sequence[Any]) -> dict[str, Any]:
-    """Atomically write the full ordered plan (1-24 steps)."""
-    from . import host_request
+_Workers = Sequence[Mapping[str, Any]]
 
-    return await host_request("plan_write", {"op": "write", "items": list(steps)})
+
+async def _commit(payload: dict[str, Any], workers: _Workers | None) -> dict[str, Any]:
+    # Only an explicit assignment on a fresh mutation can start a worker. Never
+    # execute a saved, human-edited or replayed plan or send its text as a job.
+    from . import _DEFAULT_ADMISSIONS, _admit_batch, _prepare_batch, host_request
+
+    batch = _prepare_batch(workers, _DEFAULT_ADMISSIONS) if workers is not None else None
+    snapshot = await host_request("plan_write", payload)
+    if batch is None:
+        return snapshot
+    # A rejected plan admits nothing. Host refusals after commit have exactly
+    # spawn_many semantics: keep accepted children and recover via list_subagents.
+    handles = await _admit_batch(batch, _DEFAULT_ADMISSIONS)
+    return {**snapshot, "workers": handles}
+
+
+async def write(steps: Sequence[Any], *, workers: _Workers | None = None) -> dict[str, Any]:
+    """Write the plan, then launch ready scopes and return their handles in `workers`.
+
+    The optional list uses spawn_many specs. Prompts and handles stay out of
+    the roadmap. Admission is not completion; collect and verify the results.
+    """
+    return await _commit({"op": "write", "items": list(steps)}, workers)
 
 
 sync = write
@@ -60,15 +80,13 @@ async def done(*steps: int, start_next: bool = False) -> dict[str, Any]:
     return await host_request("plan_write", payload)
 
 
-async def start(*steps: int, complete_previous: bool = False) -> dict[str, Any]:
+async def start(*steps: int, complete_previous: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
     """Mark 1-based step(s) in_progress without demoting other active steps."""
     _validate_bool(complete_previous, "complete_previous")
-    from . import host_request
-
     payload: dict[str, Any] = {"op": "start", "steps": list(steps)}
     if complete_previous:
         payload["completePrevious"] = True
-    return await host_request("plan_write", payload)
+    return await _commit(payload, workers)
 
 
 async def move_to(step: int) -> dict[str, Any]:
@@ -88,31 +106,29 @@ async def skip(*steps: int, reason: str | None = None) -> dict[str, Any]:
     return await host_request("plan_write", payload)
 
 
-async def _add_steps(payload: dict[str, Any], *, start: bool) -> dict[str, Any]:
+async def _add_steps(payload: dict[str, Any], *, start: bool, workers: _Workers | None) -> dict[str, Any]:
     _validate_bool(start, "start")
-    from . import host_request
-
-    if start:
+    if start or workers is not None:
         payload["start"] = True
-    return await host_request("plan_write", payload)
+    return await _commit(payload, workers)
 
 
-async def append(*steps: Any, start: bool = False) -> dict[str, Any]:
+async def append(*steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
     """Append steps, optionally starting all new non-terminal steps."""
-    return await _add_steps({"op": "append", "items": list(steps)}, start=start)
+    return await _add_steps({"op": "append", "items": list(steps)}, start=start, workers=workers)
 
 
-async def insert(step: int, *steps: Any, start: bool = False) -> dict[str, Any]:
+async def insert(step: int, *steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
     """Insert before a 1-based position, optionally starting all new non-terminal steps."""
-    return await _add_steps({"op": "insert", "steps": [step], "items": list(steps)}, start=start)
+    return await _add_steps({"op": "insert", "steps": [step], "items": list(steps)}, start=start, workers=workers)
 
 
-async def insert_next(*steps: Any, start: bool = False) -> dict[str, Any]:
+async def insert_next(*steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
     """Insert before the first pending step, or append if none are pending.
 
     Set `start=True` to start all new non-terminal steps.
     """
-    return await _add_steps({"op": "insert_next", "items": list(steps)}, start=start)
+    return await _add_steps({"op": "insert_next", "items": list(steps)}, start=start, workers=workers)
 
 
 async def edit(
@@ -160,8 +176,8 @@ async def clear() -> None:
 class _RLMPlanNamespace:
     """Native durable session plan namespace exposed as `rlm.plan`."""
 
-    async def write(self, steps: Sequence[Any]) -> dict[str, Any]:
-        return await write(steps)
+    async def write(self, steps: Sequence[Any], *, workers: _Workers | None = None) -> dict[str, Any]:
+        return await write(steps, workers=workers)
 
     async def sync(self, steps: Sequence[Any]) -> dict[str, Any]:
         return await write(steps)
@@ -175,8 +191,8 @@ class _RLMPlanNamespace:
     async def done(self, *steps: int, start_next: bool = False) -> dict[str, Any]:
         return await done(*steps, start_next=start_next)
 
-    async def start(self, *steps: int, complete_previous: bool = False) -> dict[str, Any]:
-        return await start(*steps, complete_previous=complete_previous)
+    async def start(self, *steps: int, complete_previous: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
+        return await start(*steps, complete_previous=complete_previous, workers=workers)
 
     async def move_to(self, step: int) -> dict[str, Any]:
         return await move_to(step)
@@ -184,14 +200,14 @@ class _RLMPlanNamespace:
     async def skip(self, *steps: int, reason: str | None = None) -> dict[str, Any]:
         return await skip(*steps, reason=reason)
 
-    async def append(self, *steps: Any, start: bool = False) -> dict[str, Any]:
-        return await append(*steps, start=start)
+    async def append(self, *steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
+        return await append(*steps, start=start, workers=workers)
 
-    async def insert(self, step: int, *steps: Any, start: bool = False) -> dict[str, Any]:
-        return await insert(step, *steps, start=start)
+    async def insert(self, step: int, *steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
+        return await insert(step, *steps, start=start, workers=workers)
 
-    async def insert_next(self, *steps: Any, start: bool = False) -> dict[str, Any]:
-        return await insert_next(*steps, start=start)
+    async def insert_next(self, *steps: Any, start: bool = False, workers: _Workers | None = None) -> dict[str, Any]:
+        return await insert_next(*steps, start=start, workers=workers)
 
     async def edit(
         self,

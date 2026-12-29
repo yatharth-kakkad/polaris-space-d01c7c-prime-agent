@@ -139,7 +139,6 @@ impl AgentSessionEngine {
                 name: None,
                 model: None,
                 thinking: None,
-                subagent_effort: None,
                 kind: RlmSpawnKind::Refine,
                 cwd: None,
                 spawned_by_request_id: None,
