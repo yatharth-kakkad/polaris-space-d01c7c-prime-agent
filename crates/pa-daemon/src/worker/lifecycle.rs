@@ -494,6 +494,7 @@ impl Worker {
         {
             let mut core = self.core.lock().unwrap();
             core.child_notices_after = crate::child_status_notices::next_order();
+            core.handoff_started_at = None;
             if let Some(agent_engine) = &self.agent_engine {
                 agent_engine.clear_session_closed();
             }

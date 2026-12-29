@@ -1628,6 +1628,7 @@ async fn an_aborted_run_never_exposes_an_idle_summary_with_its_old_note() {
     assert!(engine.progress_note().is_none());
 }
 
+mod timing;
 mod withdrawal;
 
 /// The runner-level durable pin for the inbox read's drain seam: a

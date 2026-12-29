@@ -511,14 +511,25 @@ impl TurnRunner {
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
 
-        let (prompt_index, checkpoint_pickup) = {
-            let core = self.core.lock().unwrap();
+        let user_prompt = first.policy != super::TurnPolicy::Injected
+            && first.custom_message.is_none()
+            && first.message != crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT;
+        let (prompt_index, checkpoint_pickup, mut work_started_at) = {
+            let mut core = self.core.lock().unwrap();
             let index = core
                 .store
                 .as_ref()
                 .map_or(0, crate::session_store::SessionFile::message_count)
                 / 2;
-            (index, core.pending_input.is_some())
+            // A queued steer can split one answer across deliveries. A fresh
+            // direct prompt or ordinary follow-up must not inherit that clock.
+            let start = core.handoff_started_at.take().filter(|_| {
+                agent_start["continuation"] == true
+                    || (user_prompt
+                        && lane == Lane::Steering
+                        && first.policy == super::TurnPolicy::Queued)
+            });
+            (index, core.pending_input.is_some(), start)
         };
         let request = PromptRequest {
             batch: batched
@@ -870,6 +881,12 @@ impl TurnRunner {
                     // The ACK gates provider dispatch for every user row, including
                     // continuations after the picked batch exhausted its reservations.
                     EngineEvent::UserMessage(message) => {
+                        // The first admitted prompt anchors the whole delivery,
+                        // including batched inputs, tool steps and provider retries.
+                        if user_prompt && accepted_rows == 0 && work_started_at.is_none() {
+                            work_started_at =
+                                crate::types::message_timestamp_ms(message).filter(|ms| *ms > 0);
+                        }
                         let reserved_id = core
                             .pending_input
                             .as_ref()
@@ -896,7 +913,13 @@ impl TurnRunner {
                     EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry("message", json!({ "message": message }));
+                            let mut fields = json!({ "message": message });
+                            if let Some(start) = work_started_at
+                                .filter(|_| crate::types::is_assistant_text_stop(message))
+                            {
+                                fields["workStartedAt"] = start.into();
+                            }
+                            let _ = store.persist_entry("message", fields);
                         }
                     }
                     // The in-flight tool-call set, updated under the same core lock
@@ -1052,8 +1075,11 @@ impl TurnRunner {
                     EngineEvent::Done(result) => {
                         match result {
                             Ok(()) => {
-                                let answered =
-                                    answered && !core.turn_cancelled && !core.abort_requested;
+                                let completed = !core.turn_cancelled && !core.abort_requested;
+                                if last_turn_ran_tools && completed {
+                                    core.handoff_started_at = work_started_at;
+                                }
+                                let answered = answered && completed;
                                 core.turn_end = Some(if answered {
                                     super::DeliveryEnd::Answer
                                 } else {
@@ -1301,6 +1327,12 @@ impl TurnRunner {
                         });
                         if aborted {
                             frame["aborted"] = json!(true);
+                        } else if let Some(start) = work_started_at.filter(|_| {
+                            messages
+                                .last()
+                                .is_some_and(crate::types::is_assistant_text_stop)
+                        }) {
+                            frame["workStartedAt"] = start.into();
                         }
                         vec![frame]
                     }

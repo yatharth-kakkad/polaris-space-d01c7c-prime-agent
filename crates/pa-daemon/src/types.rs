@@ -44,6 +44,27 @@ pub fn message_timestamp_ms(message: &Value) -> Option<u64> {
     message.get("timestamp").and_then(Value::as_u64)
 }
 
+/// Only a successful text reply can carry display timing. A tool step can
+/// include prose, and a stop with only thinking has no reply to display.
+pub(crate) fn is_assistant_text_stop(message: &Value) -> bool {
+    if message_role(message) != Some("assistant") || message["stopReason"] != "stop" {
+        return false;
+    }
+    match &message["content"] {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(blocks) => {
+            !blocks.iter().any(|block| block["type"] == "toolCall")
+                && blocks.iter().any(|block| {
+                    block["type"] == "text"
+                        && block["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                })
+        }
+        _ => false,
+    }
+}
+
 /// The lightweight session shape for list/create/rename/attach/state responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
