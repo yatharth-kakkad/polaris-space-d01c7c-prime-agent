@@ -225,6 +225,7 @@ async fn emit_retry_event(
             attempt,
             final_error,
             restored_model,
+            ..
         } => {
             // The daemon worker's contract: the episode's ONE durable
             // outcome row, so a resumed session shows the disclosure.

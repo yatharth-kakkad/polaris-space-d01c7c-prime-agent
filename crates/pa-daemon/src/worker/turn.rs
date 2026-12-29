@@ -623,7 +623,6 @@ impl TurnRunner {
             // Don't let a timer restart retries for unchanged unread mail.
             // Mail arriving during backoff is new work even at the same count.
             let mut retry_ids = None;
-            let mut last_retry_at_limit = false;
             let mut exhausted_ids = None::<std::collections::BTreeSet<String>>;
             // A failed run's `agent_end` frame, held for the frame after it.
             let mut held_run_end: Option<Value> = None;
@@ -1243,10 +1242,6 @@ impl TurnRunner {
                         if let Some(store) = &inbox {
                             retry_ids.get_or_insert_with(|| store.waiting_ids());
                         }
-                        // End's attempt can include a backup that never ran.
-                        last_retry_at_limit = attempt > 0
-                            && attempt >= max_attempts
-                            && reason == RetryStartReason::Quick;
                         last_retry_error = Some(error_message.clone());
                         let mut event = json!({
                             "type": "auto_retry_start",
@@ -1265,15 +1260,18 @@ impl TurnRunner {
                         vec![event]
                     }
                     EngineEvent::AutoRetryEnd {
+                        exhausted,
                         aborted,
                         success,
                         attempt,
                         final_error,
                         restored_model,
                     } => {
+                        // The episode can run out on a backup or mid-provider.
+                        // The display counters cannot tell us why it stopped.
                         exhausted_ids = retry_ids
                             .take()
-                            .filter(|_| last_retry_at_limit && !success && !aborted);
+                            .filter(|_| exhausted && !success && !aborted);
                         let mut event = json!({
                             "type": "auto_retry_end",
                             "success": success,

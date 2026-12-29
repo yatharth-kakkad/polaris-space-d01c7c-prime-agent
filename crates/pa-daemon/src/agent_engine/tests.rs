@@ -4,6 +4,7 @@
 #[cfg(test)]
 pub(crate) static FAUX_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub(crate) use super::turn_types::retry_event_to_engine_event;
 use super::*;
 use serde_json::Map;
 
