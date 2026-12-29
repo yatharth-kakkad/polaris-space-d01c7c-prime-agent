@@ -22,16 +22,18 @@ use pa_core::session_engine::agent_messaging::{
 };
 use pa_core::session_engine::engine::SessionEngine;
 use pa_core::session_engine::goal_boundary::custom_message_to_loop_row;
-use pa_core::session_engine::provider_adapter::model_thinking_level;
+use pa_core::session_engine::provider_adapter::{json_round_trip, model_thinking_level};
 use pa_core::session_engine::rlm_host::{
-    resolve_rlm_max_depth, rlm_child_session_dir, rlm_create_session_daemonless_error,
-    rlm_depth_limit_error, spawn_name_unavailable_error, RlmChildResult, RlmCreateSessionHandle,
-    RlmCreateSessionRequest, RlmDeleteSubagentResult, RlmHostFuture, RlmSpawnHandle, RlmSpawnKind,
-    RlmSpawnRequest, RlmSubagentEntry, RlmSubagentHost,
+    on_collect_delivery, resolve_rlm_max_depth, rlm_child_session_dir,
+    rlm_create_session_daemonless_error, rlm_depth_limit_error, spawn_name_unavailable_error,
+    RlmChildResult, RlmCreateSessionHandle, RlmCreateSessionRequest, RlmDeleteSubagentResult,
+    RlmHostFuture, RlmSpawnHandle, RlmSpawnKind, RlmSpawnRequest, RlmSubagentEntry,
+    RlmSubagentHost,
 };
 
 use pa_core::session_engine::rlm_notices::{
-    create_rlm_child_failure_message, create_rlm_child_terminal_notice, RlmChildTerminalNotice,
+    create_rlm_child_failure_message, create_rlm_child_terminal_notice, ChildCompletion,
+    RlmChildTerminalNotice, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
 use pa_daemon::rlm_child_model::{cap_text, compact_rlm_text, ANSWER_TEXT_MAX_CHARS};
 use pa_types::ai::Model;
@@ -155,6 +157,7 @@ impl InlineSessionNode {
 /// One spawned child: its node, engine, driver task, and live state.
 pub(crate) struct InlineChild {
     pub(crate) rlm_child_id: String,
+    kind: RlmSpawnKind,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent.
     factory: bool,
@@ -175,6 +178,8 @@ struct InlineChildState {
     status: &'static str,
     settled: bool,
     collected_settled: Arc<AtomicBool>,
+    /// Generation of this run's no-reply notice, only for a complete answer.
+    completion: Option<ChildCompletion>,
     /// The full final-answer text, bounded by [`ANSWER_TEXT_MAX_CHARS`].
     answer_text: Option<String>,
     error: Option<String>,
@@ -354,7 +359,7 @@ async fn child_is_unsettled(child: &Arc<InlineChild>) -> bool {
         return true;
     }
     let agent = child.engine.session.agent();
-    agent.has_queued_messages() || agent.state().await.is_streaming
+    agent.has_queued_messages() || agent.run_status().await.is_streaming
 }
 
 /// Whether inline subagent work is unsettled (TS
@@ -395,10 +400,8 @@ fn is_async_bash_completion_loop_row(row: &pa_agent::types::AgentMessage) -> boo
 }
 
 fn settled_with_visible_assistant_text(messages: &[pa_agent::types::AgentMessage]) -> bool {
-    let session_messages: Vec<pa_types::session::AgentMessage> = messages
-        .iter()
-        .filter_map(pa_core::session_engine::provider_adapter::json_round_trip)
-        .collect();
+    let session_messages: Vec<pa_types::session::AgentMessage> =
+        messages.iter().filter_map(json_round_trip).collect();
     let result =
         pa_core::session_engine::headless::select_headless_terminal_result(&session_messages);
     matches!(
@@ -523,19 +526,18 @@ async fn drive_child(child: Arc<InlineChild>) {
     loop {
         let mut boundary = TurnBoundary::new(/*json_mode*/ false)
             .with_auto_retry(auto_retry.clone(), Arc::clone(&child.retry_cancel));
-        let run_error = drive_to_quiescence(
+        let run = drive_to_quiescence(
             &child.node,
             &child.engine,
             &mut boundary,
             &child.model,
             child.api_key.clone(),
         )
-        .await
-        .err();
+        .await;
         if child.node.is_disposed() {
             return;
         }
-        settle_child(&child, run_error).await;
+        settle_child(&child, run).await;
         // A settled child keeps listening: the enable-then-check park —
         // a delivered row that lands mid-scan still wakes the driver.
         loop {
@@ -552,6 +554,8 @@ async fn drive_child(child: Arc<InlineChild>) {
         }
         let mut state = child.state.lock().await;
         state.settled = false;
+        state.answer_text = None;
+        state.completion = None;
         state.settled_at_ms = None;
         state.status = "running";
         state.started_at_ms = crate::util_time::now_ms();
@@ -559,41 +563,64 @@ async fn drive_child(child: Arc<InlineChild>) {
     }
 }
 
+/// The bounded collect payload and whether it contains the entire final answer.
+fn inline_answer(assistant: &pa_types::ai::AssistantMessage) -> (Option<String>, bool) {
+    let mut text = String::new();
+    let mut complete = assistant.stop_reason == pa_types::ai::StopReason::Stop
+        && assistant.error_message.is_none();
+    for block in &assistant.content {
+        match block {
+            pa_types::ai::AssistantContentBlock::Text(block) => text.push_str(&block.text),
+            pa_types::ai::AssistantContentBlock::Thinking(_) => {}
+            pa_types::ai::AssistantContentBlock::ToolCall(_) => complete = false,
+        }
+    }
+    if text.chars().count() > ANSWER_TEXT_MAX_CHARS {
+        return (Some(cap_text(&text, ANSWER_TEXT_MAX_CHARS)), false);
+    }
+    complete &= !text.trim().is_empty();
+    ((!text.is_empty()).then_some(text), complete)
+}
+
 /// Settle one child: capture its last assistant text as the answer,
 /// publish the terminal status, deliver the no-reply notice or the
 /// failure row to the parent, and fire the parent's activity. A terminal
 /// assistant row that stopped on a provider error settles failed like a
 /// drive error (the run path itself returns `Ok` for it).
-async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
-    // The last assistant row: its text is the answer the collect envelope
-    // and the no-reply notice carry (trailing non-assistant rows are
-    // skipped); a provider-error stop on it is the terminal error.
-    let (answer, terminal_error) =
-        if let Some(pa_types::session::AgentMessage::Assistant(assistant)) =
-            child.engine.session.last_assistant_message().await
-        {
-            let text = assistant
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    pa_types::ai::AssistantContentBlock::Text(text) => Some(text.text.clone()),
-                    pa_types::ai::AssistantContentBlock::Thinking(_)
-                    | pa_types::ai::AssistantContentBlock::ToolCall(_) => None,
-                })
-                .collect::<String>();
-            let terminal_error = if assistant.stop_reason == pa_types::ai::StopReason::Error {
-                Some(
-                    assistant
-                        .error_message
-                        .unwrap_or_else(|| "Assistant response failed".to_string()),
-                )
-            } else {
-                None
+async fn settle_child(child: &Arc<InlineChild>, run: Result<bool, String>) {
+    // Collect still reports the last assistant text, even behind trailing rows.
+    // Only a new turn ending on that row can prove a complete answer.
+    let messages = child.engine.session.agent().state().await.messages;
+    let last = messages
+        .into_iter()
+        .rev()
+        .enumerate()
+        .find_map(|(offset, row)| {
+            let pa_types::session::AgentMessage::Assistant(assistant) = json_round_trip(&row)?
+            else {
+                return None;
             };
-            ((!text.is_empty()).then_some(text), terminal_error)
+            Some((offset, assistant))
+        });
+    let (answer, terminal_error, complete) = if let Some((offset, assistant)) = last {
+        let (answer, complete) = inline_answer(&assistant);
+        let terminal_error = if assistant.stop_reason == pa_types::ai::StopReason::Error {
+            Some(
+                assistant
+                    .error_message
+                    .unwrap_or_else(|| "Assistant response failed".to_string()),
+            )
         } else {
-            (None, None)
+            None
         };
+        (
+            answer,
+            terminal_error,
+            complete && offset == 0 && matches!(run, Ok(true)),
+        )
+    } else {
+        (None, None, false)
+    };
     let name = child
         .node
         .session_name()
@@ -607,8 +634,8 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
         state.settled = true;
         state.collected_settled = Arc::new(AtomicBool::new(false));
         state.settled_at_ms = Some(crate::util_time::now_ms());
-        state.answer_text = answer.map(|text| cap_text(&text, ANSWER_TEXT_MAX_CHARS));
-        let notice = if let Some(error) = run_error.or(terminal_error) {
+        state.answer_text = answer;
+        let notice = if let Some(error) = run.err().or(terminal_error) {
             state.status = "error";
             state.error = Some(error.clone());
             Some(create_rlm_child_failure_message(
@@ -638,7 +665,12 @@ async fn settle_child(child: &Arc<InlineChild>, run_error: Option<String>) {
         // can observe the settled child before the parent's queue holds its
         // row — the quiescence check reads the child state before the
         // parent's queue and cannot return through the gap.
-        if let (Some(parent), Some(notice)) = (&parent, notice.filter(|_| !child.factory)) {
+        if let (Some(parent), Some(mut notice)) = (&parent, notice.filter(|_| !child.factory)) {
+            if complete && child.kind == RlmSpawnKind::Subagent {
+                let completion = ChildCompletion::new(&child.rlm_child_id);
+                completion.tag(&mut notice);
+                state.completion = Some(completion);
+            }
             let delivered = match serde_json::to_value(notice) {
                 Ok(value) => deliver_row(parent, value),
                 Err(error) => Err(anyhow::anyhow!(
@@ -966,6 +998,7 @@ impl RlmSubagentHost for InlineHost {
             let _ = child_node.engine.set(Arc::downgrade(&engine));
             let child = Arc::new(InlineChild {
                 rlm_child_id: child_id.clone(),
+                kind: request.kind,
                 factory: request.factory.is_some(),
                 node: Arc::clone(&child_node),
                 engine: Arc::clone(&engine),
@@ -977,6 +1010,7 @@ impl RlmSubagentHost for InlineHost {
                     status: "running",
                     settled: false,
                     collected_settled: Arc::new(AtomicBool::new(false)),
+                    completion: None,
                     answer_text: None,
                     error: None,
                     started_at_ms: crate::util_time::now_ms(),
@@ -1058,6 +1092,7 @@ impl RlmSubagentHost for InlineHost {
                 state.settled = true;
                 if was_running {
                     state.collected_settled = Arc::new(AtomicBool::new(false));
+                    state.completion = None;
                     state.settled_at_ms = Some(crate::util_time::now_ms());
                     state.status = "cancelled";
                     state.error = Some("Deleted by parent orchestrator".to_string());
@@ -1106,6 +1141,7 @@ impl RlmSubagentHost for InlineHost {
                 let mut any_new_settlement = false;
                 let mut results = Vec::with_capacity(children.len());
                 let mut collected_settlements = Vec::new();
+                let mut completions = Vec::new();
                 for (index, child) in children.iter().enumerate() {
                     let unsettled = child_is_unsettled(child).await;
                     let has_bg_bash = child
@@ -1115,6 +1151,8 @@ impl RlmSubagentHost for InlineHost {
                         .and_then(Weak::upgrade)
                         .is_some_and(|engine| engine.has_background_bash());
                     let state = child.state.lock().await;
+                    // The driver may have reopened a run during the live check.
+                    let unsettled = unsettled || (!state.settled && !child.node.is_disposed());
                     all_settled &= !unsettled;
                     let flag = &state.collected_settled;
                     if wait_any && timeout_ms > 0 {
@@ -1132,6 +1170,15 @@ impl RlmSubagentHost for InlineHost {
                     }
                     if !unsettled {
                         collected_settlements.push(Arc::clone(flag));
+                        if state.status == "done" && !child.node.is_disposed() {
+                            completions.extend(
+                                state
+                                    .completion
+                                    .as_ref()
+                                    .filter(|run| !run.delivered())
+                                    .cloned(),
+                            );
+                        }
                     }
                     results.push(RlmChildResult {
                         rlm_child_id: child.rlm_child_id.clone(),
@@ -1174,6 +1221,31 @@ impl RlmSubagentHost for InlineHost {
                 {
                     for collected in collected_settlements {
                         collected.store(true, Ordering::SeqCst);
+                    }
+                    // A wait_any report is not delivery. Keep the exact generations
+                    // from this snapshot, even if the child runs again before ack.
+                    if !completions.is_empty() {
+                        let engine = node.engine.get().cloned();
+                        on_collect_delivery(move || {
+                            completions.retain(ChildCompletion::mark_delivered);
+                            if completions.is_empty() {
+                                return;
+                            }
+                            let Some(engine) = engine.as_ref().and_then(Weak::upgrade) else {
+                                return;
+                            };
+                            engine.session.agent().remove_queued_messages(|row| {
+                                let pa_agent::types::AgentMessage::Custom(custom) = row else {
+                                    return false;
+                                };
+                                let Some(details) = custom.payload["details"].as_object() else {
+                                    return false;
+                                };
+                                custom.payload["customType"]
+                                    == RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE
+                                    && completions.iter().any(|run| run.matches(details))
+                            });
+                        });
                     }
                     return Ok(results);
                 }
@@ -1418,7 +1490,7 @@ impl AgentMessageController for InlineMessages {
         // One delivery path: the steer lane; a streaming target picks
         // the row up at its next turn boundary, the drive drains it when
         // idle.
-        let streaming = engine.session.agent().state().await.is_streaming;
+        let streaming = engine.session.agent().run_status().await.is_streaming;
         deliver_row(&target_node, row)?;
         let (delivered_at, queued_at, status) = if streaming {
             (
@@ -1473,6 +1545,35 @@ mod tests {
             offline: true,
             agents_view_requested: false,
             attach_agent: None,
+        }
+    }
+
+    #[test]
+    fn inline_collect_distinguishes_the_whole_answer_from_incomplete_text() {
+        use pa_ai::faux::{faux_assistant_text_message, FauxAssistantMessageOptions};
+        use pa_types::ai::StopReason;
+
+        let exact = "ë".repeat(ANSWER_TEXT_MAX_CHARS);
+        let clipped = format!("{exact}x");
+        for (text, stop_reason, complete) in [
+            (exact.as_str(), StopReason::Stop, true),
+            (clipped.as_str(), StopReason::Stop, false),
+            ("  ", StopReason::Stop, false),
+            ("partial", StopReason::Length, false),
+            ("interrupted", StopReason::Aborted, false),
+            ("failed", StopReason::Error, false),
+        ] {
+            let assistant = faux_assistant_text_message(
+                text,
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(stop_reason),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                inline_answer(&assistant),
+                (Some(cap_text(text, ANSWER_TEXT_MAX_CHARS)), complete)
+            );
         }
     }
 
@@ -1678,7 +1779,7 @@ mod tests {
         for waiter in &mut waiters {
             assert!(futures::poll!(waiter.as_mut()).is_pending());
         }
-        settle_child(&children[1], /*run_error*/ None).await;
+        settle_child(&children[1], /*run*/ Ok(true)).await;
         for waiter in waiters {
             let results = tokio::time::timeout(timeout, waiter)
                 .await

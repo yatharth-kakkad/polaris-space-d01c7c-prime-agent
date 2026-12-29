@@ -16,7 +16,8 @@ use pa_core::session_engine::rlm_host::{
     RlmSubagentHost,
 };
 use pa_core::session_engine::rlm_notices::{
-    create_rlm_child_failure_message, create_rlm_child_terminal_notice, RlmChildTerminalNotice,
+    create_rlm_child_failure_message, create_rlm_child_terminal_notice, ChildCompletion,
+    RlmChildTerminalNotice,
 };
 use pa_types::daemon::{DaemonCommand, DaemonSessionLifecycle, PromptInput};
 use pa_types::session::CustomMessage;
@@ -199,10 +200,8 @@ struct ChildRecord {
     /// The terminal notice was claimed: exactly one of the settle watcher,
     /// the delete path, or a late natural settle delivers it.
     notice_delivered: bool,
-    /// Number of active blocking `rlm.collect(..., timeout_ms > 0)` calls
-    /// currently waiting directly on this child's settlement. While > 0, the
-    /// settle watcher withholds `[child-exited: no-reply ...]` so it cannot
-    /// interrupt and auto-background the waiting collect cell.
+    /// Blocking collects hold the no-reply notice until their reply is
+    /// delivered or dropped. A hold alone never consumes the notice.
     active_collectors: Arc<std::sync::atomic::AtomicUsize>,
     /// A factory state's child: the factory reads its settle through
     /// collect, so no terminal notice reaches the parent conversation.
@@ -244,6 +243,16 @@ struct PublishedChildOutcome {
 }
 
 impl ChildRecord {
+    /// Roll back a refused cancellation, including any provisional answer
+    /// captured while the worker's abort was in flight.
+    fn restore_after_refusal(&mut self) {
+        if self.run.apply(RunEvent::CancelRefused) {
+            self.answer_captured = false;
+            self.answer_text = None;
+            self.answer_preview = None;
+        }
+    }
+
     fn finish_run(&mut self) {
         if !self.run.apply(RunEvent::Funnel) {
             return;
@@ -394,6 +403,7 @@ pub struct SupervisorChildSessions {
 pub type DeleteNotifier = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 pub(crate) type ChildUpdateSink = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
+type CollectionSink = Arc<dyn Fn(&ChildCompletion) + Send + Sync>;
 
 /// Structured subagent lifecycle events emitted for passive daemon broadcast subscribers.
 #[derive(Debug, Clone)]
@@ -507,6 +517,7 @@ struct SupervisorChildSessionsInner {
     /// `/context` children immediately, not wait for the next refresh.
     delete_notifier: std::sync::Mutex<Option<DeleteNotifier>>,
     child_update_sink: std::sync::Mutex<Option<ChildUpdateSink>>,
+    collection_sink: std::sync::Mutex<Option<CollectionSink>>,
     subagent_lifecycle_sink: std::sync::Mutex<Option<SubagentLifecycleSink>>,
     /// The parent session's semantic-edge recorder (wired once the session
     /// engine is built; the settle watcher records a returned child's last
@@ -525,18 +536,28 @@ impl Drop for SupervisorChildSessionsInner {
 
 /// RAII guard for active `collect` and child-settle watchers on
 /// [`SupervisorChildSessions`].
-pub(crate) struct WaiterGuard(Arc<std::sync::atomic::AtomicUsize>);
+pub(crate) struct WaiterGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+    notify_on_release: Option<Arc<tokio::sync::Notify>>,
+}
 
 impl WaiterGuard {
     pub(super) fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self(Arc::clone(counter))
+        Self {
+            counter: Arc::clone(counter),
+            notify_on_release: None,
+        }
     }
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(signal) = &self.notify_on_release {
+            signal.notify_waiters();
+        }
     }
 }
 
@@ -746,6 +767,7 @@ impl SupervisorChildSessions {
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
+                collection_sink: std::sync::Mutex::new(None),
                 subagent_lifecycle_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
             }),
@@ -791,6 +813,15 @@ impl SupervisorChildSessions {
         *self
             .inner
             .child_update_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Withdraw a pending no-reply notice on first delivery of its full answer.
+    pub(crate) fn set_collection_sink(&self, sink: CollectionSink) {
+        *self
+            .inner
+            .collection_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
     }
@@ -885,7 +916,8 @@ impl SupervisorChildSessions {
     }
 
     /// A settled run no longer holds the quiescence barrier, but the parent
-    /// must stay resident if neither a notice nor a collect claimed its failure.
+    /// must stay resident until its failure is claimed for delivery or the
+    /// parent actually receives the error. The latter cannot cancel a notice.
     pub(crate) async fn has_unnoticed_failure(&self) -> bool {
         let children = self.inner.children.lock().await;
         for record in children.iter() {
@@ -893,7 +925,11 @@ impl SupervisorChildSessions {
             if matches!(record.run.verdict(), Some(RunVerdict::Error(_)))
                 && !record.retirement.closed_by_parent()
                 && !record.notice_delivered
-                && !record.settlement_collected()
+                && !record
+                    .run
+                    .received_error
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
             {
                 return true;
             }

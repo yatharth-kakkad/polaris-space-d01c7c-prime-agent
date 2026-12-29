@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use pa_core::session_engine::rlm_notices::{
+    ChildCompletion, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
+};
 use serde_json::Value;
 
 /// The custom kinds ONLY the daemon's notice producer creates (pa-core
@@ -43,8 +46,23 @@ pub(crate) fn reserved_intake_error() -> String {
 /// socket round-trip is milliseconds, so the sweep only reclaims dead mints.
 const MINT_TTL: Duration = Duration::from_secs(60);
 
-fn pending() -> &'static Mutex<HashMap<String, Instant>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+/// Order a mint against a session replacement without relying on clock
+/// resolution. Like the one-shot capabilities, this order is process-local.
+pub(crate) fn next_order() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Only a verified, answer-bearing settlement carries a live completion.
+pub(crate) struct Mint {
+    minted_at: Instant,
+    pub(crate) order: u64,
+    pub(crate) completion: Option<ChildCompletion>,
+}
+
+fn pending() -> &'static Mutex<HashMap<String, Mint>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Mint>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -54,22 +72,44 @@ fn pending() -> &'static Mutex<HashMap<String, Instant>> {
 /// observe, or replay one. The registry has NO capacity bound on purpose (review round
 /// 3): eviction could drop a still-live mint; growth is bounded and mints age out.
 pub(crate) fn mint() -> String {
+    mint_for(/*completion*/ None)
+}
+
+/// Keep the run's live delivery flag with the one-shot capability, not
+/// on the wire. Collection can win even after the RPC has been sent.
+pub(crate) fn mint_for(completion: Option<ChildCompletion>) -> String {
     let nonce = uuid::Uuid::new_v4().to_string();
     let mut registry = pending().lock().unwrap();
     let now = Instant::now();
-    registry.retain(|_, minted| now.duration_since(*minted) < MINT_TTL);
-    registry.insert(nonce.clone(), now);
+    registry.retain(|_, mint| now.duration_since(mint.minted_at) < MINT_TTL);
+    registry.insert(
+        nonce.clone(),
+        Mint {
+            minted_at: now,
+            order: next_order(),
+            completion,
+        },
+    );
     nonce
 }
 
-/// Consume a minted capability exactly once: the queue admission of a
-/// reserved-kind custom row requires it. `false` answers everything a
-/// caller could send — an absent, unknown, or already-consumed nonce.
+/// Claim the mint exactly once, releasing the registry before admission.
+pub(crate) fn take(nonce: Option<&str>) -> Option<Mint> {
+    let nonce = nonce?;
+    pending().lock().unwrap().remove(nonce)
+}
+
+/// Admission and withdrawal must agree even for the same child's next run.
+pub(crate) fn matches_completion(row: &Value, completion: &ChildCompletion) -> bool {
+    row["customType"] == RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE
+        && row["details"]
+            .as_object()
+            .is_some_and(|details| completion.matches(details))
+}
+
+#[cfg(test)]
 pub(crate) fn consume(nonce: Option<&str>) -> bool {
-    let Some(nonce) = nonce else {
-        return false;
-    };
-    pending().lock().unwrap().remove(nonce).is_some()
+    take(nonce).is_some()
 }
 
 #[cfg(test)]
@@ -85,6 +125,16 @@ mod tests {
             !consume(Some(&nonce)),
             "the same mint never consumes twice (replay-proof)"
         );
+    }
+
+    #[test]
+    fn collection_after_claim_reaches_the_in_flight_admission() {
+        let run = ChildCompletion::new("child");
+        let nonce = mint_for(Some(run.clone()));
+        let claimed = take(Some(&nonce)).unwrap().completion.unwrap();
+        assert!(!claimed.delivered());
+        assert!(run.mark_delivered());
+        assert!(claimed.delivered());
     }
 
     #[test]

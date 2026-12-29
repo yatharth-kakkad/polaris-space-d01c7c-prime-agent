@@ -904,6 +904,13 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         if !coalescing {
             arrivals.clear();
             core_guard.inbox_batch_allow_inline = true;
+        } else if arrivals.is_empty() {
+            // The journal restores a queued wake without its batch. Recover
+            // the unshown waiters before extending it, or withdrawing only
+            // the new arrival could erase the recovered row's wake.
+            arrivals.extend(inbox.waiting_messages().into_iter().filter(|earlier| {
+                earlier.id != message.id && !core_guard.inbox_shown_unaccepted.contains(&earlier.id)
+            }));
         }
         if !allow_inline {
             core_guard.inbox_batch_allow_inline = false;
@@ -1486,6 +1493,67 @@ fn interrupted_bash(meta: &serde_json::Map<String, Value>) -> bool {
             .get("exitCode")
             .and_then(Value::as_i64)
             .is_some_and(|code| code < 0)
+}
+
+/// A confirmed collect supersedes only this run's pending no-reply notice.
+/// The delivery flag closes the other side of the race in `handle_queue`.
+pub(super) fn withdraw_child_completion_notice(
+    recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
+    core: &Arc<Mutex<SessionCore>>,
+    inbox: Option<(
+        &Arc<pa_core::session_engine::inbox::SessionInbox>,
+        &pa_core::session_engine::inbox::InboxArrivals,
+    )>,
+    notice: &pa_core::session_engine::rlm_notices::ChildCompletion,
+    engine: Option<&dyn crate::engine::SessionEngine>,
+) -> bool {
+    // Same order as admission and pickup: core, live store, arrivals.
+    // A late callback must not trim the replacement session's wake rows.
+    let mut guard = core.lock().unwrap();
+    if let (Some(engine), Some((store, _))) = (engine, inbox) {
+        if !engine.inbox_is_live(store) {
+            return false;
+        }
+    }
+    let keep = |item: &QueuedItem| {
+        item.queue_key.is_some()
+            || item.admission_id.is_some()
+            || item.agent_message.is_some()
+            || item.done.is_some()
+            || !item
+                .custom_message
+                .as_ref()
+                .is_some_and(|row| crate::child_status_notices::matches_completion(row, notice))
+    };
+    let before = guard.steering.len() + guard.follow_up.len();
+    guard.steering.retain(keep);
+    guard.follow_up.retain(keep);
+    let mut changed = guard.steering.len() + guard.follow_up.len() != before;
+    if let Some((inbox, arrivals)) = inbox {
+        let removed = inbox.remove_where(|message| {
+            message.class == pa_types::inbox_notice::INBOX_CLASS_CHILD_EXITED
+                && notice.matches(&message.meta)
+                && !guard.inbox_shown_unaccepted.contains(&message.id)
+        });
+        if !removed.is_empty() {
+            changed |= refresh_inbox_wake_rows_locked(&mut guard, arrivals, inbox);
+        }
+    }
+    if !changed {
+        return false;
+    }
+    if let Some(engine) = engine {
+        clear_withdrawn_progress_note(&guard, engine);
+    }
+    drop(guard);
+    checkpoint_queue_recovery(
+        recovery,
+        core,
+        QueueCheckpoint::Settle {
+            operation: "queue_purged",
+        },
+    );
+    true
 }
 
 /// Withdraw one queued bash completion notice: the kernel read the finished

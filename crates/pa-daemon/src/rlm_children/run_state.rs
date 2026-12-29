@@ -1,5 +1,6 @@
-//! One child's run and task-prompt state. [`RunState::apply`] is their only writer.
+//! One child's run and task-prompt phases. [`RunState::apply`] is their only writer.
 
+use pa_core::session_engine::rlm_notices::ChildCompletion;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -15,6 +16,10 @@ pub(super) struct RunState {
     ended_at_ms: Option<u64>,
     /// Shared with a deleted child's tombstone, never with a subsequent run.
     pub(super) collected_settled: Arc<AtomicBool>,
+    /// Only a verified, complete final answer can retire its own no-reply notice.
+    pub(super) completion: Option<ChildCompletion>,
+    /// A returned error can release passivation but never retires a failure notice.
+    pub(super) received_error: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -73,6 +78,8 @@ impl RunState {
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
             collected_settled: Arc::new(AtomicBool::new(false)),
+            completion: None,
+            received_error: None,
         }
     }
 
@@ -84,6 +91,8 @@ impl RunState {
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
             collected_settled: Arc::new(AtomicBool::new(false)),
+            completion: None,
+            received_error: None,
         }
     }
 
@@ -95,6 +104,8 @@ impl RunState {
             changed: Arc::new(Notify::new()),
             ended_at_ms: None,
             collected_settled: Arc::new(AtomicBool::new(false)),
+            completion: None,
+            received_error: None,
         }
     }
 
@@ -152,6 +163,9 @@ impl RunState {
             | (phase @ RunPhase::Settled(_), RunEvent::Funnel) => (phase, false),
         };
         self.phase = next;
+        if !matches!(self.verdict(), Some(RunVerdict::Done)) {
+            self.completion = None;
+        }
         match (was_running, self.is_running()) {
             (true, false) => self.ended_at_ms = Some(now_ms()),
             (false, true) => {
@@ -239,6 +253,23 @@ mod tests {
         assert!(ended.is_some());
         run.apply(RunEvent::Funnel);
         assert_eq!(run.ended_at_ms(), ended, "the funnel keeps the settle time");
+    }
+
+    #[test]
+    fn only_the_original_done_verdict_keeps_its_completion() {
+        let mut run = RunState::admitted();
+        run.apply(RunEvent::IdleRead {
+            final_turn_error: None,
+        });
+        let completion = ChildCompletion::new("child");
+        run.completion = Some(completion.clone());
+        run.apply(RunEvent::Funnel);
+        assert_eq!(
+            run.completion.as_ref().map(ChildCompletion::run_id),
+            Some(completion.run_id())
+        );
+        run.apply(RunEvent::DeleteCancel);
+        assert!(run.completion.is_none());
     }
 
     #[test]

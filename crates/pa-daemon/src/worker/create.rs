@@ -589,6 +589,34 @@ impl Worker {
         // record only once the disclosure is durable (a requested record with no
         // disclosure row is vacuously durable; no requested record adds no key).
         let mut interrupted_compaction_persisted = interrupted_compaction_requested;
+        // Install before publishing `created`: even the first prompt can
+        // collect an answer while its follow-up is still in flight.
+        if let Some(agent_engine) = &self.agent_engine {
+            if let Some(children) = &agent_engine.children {
+                // The registry outlives session replacement. Resolve the live
+                // inbox at collection, without retaining the owning engine.
+                let engine = Arc::downgrade(agent_engine);
+                let core = Arc::clone(&self.core);
+                let recovery = Arc::clone(&self.recovery);
+                let arrivals = Arc::clone(&self.inbox_arrivals);
+                let events = Arc::clone(&self.events);
+                children.set_collection_sink(Arc::new(move |completion| {
+                    let Some(engine) = engine.upgrade() else {
+                        return;
+                    };
+                    let inbox = engine.inbox();
+                    if super::queue::withdraw_child_completion_notice(
+                        &recovery,
+                        &core,
+                        inbox.as_ref().map(|store| (store, &arrivals)),
+                        completion,
+                        Some(engine.as_ref()),
+                    ) {
+                        let _ = super::emit_action_update_fresh(&core, &events);
+                    }
+                }));
+            }
+        }
         // The core lock stays inside this block: everything after it may await,
         // and a std MutexGuard must never ride an await point.
         let (summary, rlm_depth, persisted_plan) = {

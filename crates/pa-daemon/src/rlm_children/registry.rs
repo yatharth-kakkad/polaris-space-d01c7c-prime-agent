@@ -126,7 +126,7 @@ impl SupervisorChildSessionsInner {
                 // already claimed the terminal notice keeps the claim, and
                 // an unclaimed one stays owed exactly once.
                 let mut row = record.lock().await;
-                row.run.apply(RunEvent::CancelRefused);
+                row.restore_after_refusal();
                 row.notice_delivered = notice_was_delivered;
                 drop(row);
                 // The pre-abort update published `cancelled`; publish the
@@ -283,7 +283,7 @@ impl SupervisorChildSessionsInner {
                         // a later successful stop can still record its cancel
                         // edge (the recorder's dedup never saw this attempt).
                         if was_running {
-                            record.lock().await.run.apply(RunEvent::CancelRefused);
+                            record.lock().await.restore_after_refusal();
                         }
                         close_error.get_or_insert(error);
                         continue;

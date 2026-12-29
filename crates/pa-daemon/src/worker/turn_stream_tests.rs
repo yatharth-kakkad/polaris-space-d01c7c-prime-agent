@@ -20,6 +20,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
     let core = Arc::new(Mutex::new(SessionCore {
         active_session_id: "burst-session".to_string(),
         generation: "gen".to_string(),
+        child_notices_after: crate::child_status_notices::next_order(),
         last_event_sequence: 0,
         store: None,
         cwd: String::new(),

@@ -4,6 +4,7 @@ use pa_core::session_engine::rlm_host::RlmSpawnKind;
 use pa_core::session_engine::semantic_edges::{
     ChildCancelledReason, SemanticEdgeIdentity, SemanticEdgeLedgerEvent, SemanticEdgeRecorder,
 };
+use pa_types::ai::StopReason;
 use pa_types::platform::transport::bind_transport;
 use pa_types::session::AgentMessage;
 use serde_json::{json, Value};
@@ -211,6 +212,12 @@ async fn spawn_fake_supervisor(
                                 )
                                 .unwrap();
                             }
+                            if let Some((stop, text)) = &child_subagents.final_turn {
+                                use super::lifecycle::exit_capture_tests::assistant_row_ending;
+                                let row =
+                                    assistant_row_ending(text, *stop, /*error_message*/ None);
+                                std::fs::write(&*child_session_file, format!("{row}\n")).unwrap();
+                            }
                             if matches!(child, FakeChild::LeavesBeforeAnswerCapture) {
                                 use super::lifecycle::exit_capture_tests::assistant_row_ending;
                                 let answer = assistant_row_ending(
@@ -314,10 +321,14 @@ async fn spawn_fake_supervisor(
                             if matches!(child, FakeChild::TextLate) && reads == 0 {
                                 response_success(Some(&id), command_type, Some(json!({})))
                             } else {
+                                let text = child_subagents
+                                    .final_turn
+                                    .as_ref()
+                                    .map_or("the child final answer", |(_, text)| text.as_str());
                                 response_success(
                                     Some(&id),
                                     command_type,
-                                    Some(json!({ "text": "the child final answer" })),
+                                    Some(json!({ "text": text })),
                                 )
                             }
                         }
@@ -414,6 +425,8 @@ struct FakeChildSubagents {
     quiescent_waits: std::sync::atomic::AtomicUsize,
     wait_for_idle_requests: AtomicU32,
     answer_reads: AtomicU32,
+    /// The live answer and its corresponding durable assistant row.
+    final_turn: Option<(StopReason, String)>,
     background_jobs: AtomicU32,
     /// The fake answers `abort` with a real refusal (the cancel path's
     /// failed-abort lane).
@@ -2167,7 +2180,15 @@ async fn a_child_failure_without_error_text_is_not_a_successful_exit() {
     push_flagged_child(&sessions, "f20-worker", "child-live").await;
     let record = Arc::clone(&sessions.inner.children.lock().await[0]);
     record.lock().await.run = RunState::reseeded(RunVerdict::Error(None));
+    assert!(sessions.has_unnoticed_failure().await);
+    let snapshot = sessions
+        .collect(vec![], 10_000, /*wait_any*/ true)
+        .await
+        .unwrap();
+    assert_eq!(snapshot[0].status, "error");
+    assert!(sessions.has_unnoticed_failure().await);
     sessions.inner.watch_child_settle(&record).await;
+    assert!(!sessions.has_unnoticed_failure().await);
 
     let follow_up = follow_up_rx.try_recv().expect("failure without text");
     assert_failure_row(
@@ -4821,53 +4842,71 @@ async fn republish_outcomes_after_registration_replays_settled_child_via_backgro
     assert_eq!(received[1]["command"]["outcome"]["repliedSinceTask"], true);
 }
 
-/// Regression test for the `.16` late-wake answer-overwrite bug:
-/// when a parent is actively blocked in `rlm.collect([child], timeout_ms > 0)`,
-/// the child's settlement must NOT emit a `[child-exited: no-reply ...]` follow-up
-/// notice that would interrupt/auto-background the waiting collect cell or wake an
-/// already-finished parent turn.
-#[tokio::test]
-async fn active_collect_suppresses_spurious_child_exited_follow_up() {
-    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+/// Start collecting before the fake admits the prompt.
+async fn collect_final_turn(stop: StopReason, text: &str) -> (RlmChildResult, Option<Value>) {
+    let (follow_up_tx, follow_up_rx) = mpsc::unbounded_channel();
+    let gate = Arc::new(FakePeerGate {
+        armed: AtomicBool::new(true),
+        ..FakePeerGate::default()
+    });
     let (sessions, _kill_rx) = sessions_with_fake_child_subagents(
         follow_up_tx,
-        /*idle_delay_ms*/ 120,
+        0,
         FakeKill::Success,
         FakeChild::Healthy,
-        Arc::new(FakeChildSubagents::default()),
+        Arc::new(FakeChildSubagents {
+            final_turn: Some((stop, text.to_owned())),
+            prompt_gate: Some(Arc::clone(&gate)),
+            ..FakeChildSubagents::default()
+        }),
     )
     .await;
-
-    let handle = sessions
-        .spawn(RlmSpawnRequest {
-            prompt: "verify artifact".to_string(),
-            name: Some("verify-check-1".to_string()),
-            model: None,
-            thinking: None,
-            subagent_effort: None,
-            cwd: None,
-            kind: RlmSpawnKind::Subagent,
-            spawned_by_request_id: None,
-            factory: None,
-        })
+    let handle = spawn_child(&sessions).await;
+    let mut collect = sessions.collect(vec![handle.rlm_child_id], 10_000, /*wait_any*/ false);
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    gate.release.notify_one();
+    let [result]: [_; 1] = collect
         .await
-        .expect("spawn child");
+        .unwrap()
+        .try_into()
+        .expect("one selected child");
+    (result, settled_follow_up(&sessions, follow_up_rx).await)
+}
 
-    // Blocking collect waits directly for the child's settlement.
-    let results = sessions
-        .collect(vec![handle.rlm_child_id.clone()], 10_000, false)
-        .await
-        .expect("collect child");
-    assert_eq!(results.len(), 1);
+/// The running feed flips only after the watcher has finished delivering or
+/// suppressing the notice, so an empty channel is meaningful at that point.
+async fn settled_follow_up(
+    sessions: &SupervisorChildSessions,
+    mut follow_up_rx: mpsc::UnboundedReceiver<Value>,
+) -> Option<Value> {
+    let mut running = sessions.subscribe_running();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        running.wait_for(|running| !running),
+    )
+    .await
+    .expect("watcher completes after collect")
+    .expect("running feed stays open");
+    let notice = follow_up_rx.try_recv().ok();
     assert!(
-        results[0].settled,
-        "child must settle cleanly inside collect"
+        matches!(
+            follow_up_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ),
+        "at most one notice is owed"
     );
+    notice
+}
 
-    // Give any background watcher a brief window to race; zero follow-up notices must arrive.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(
-        follow_up_rx.try_recv().is_err(),
-        "spurious [child-exited] follow-up must be suppressed when collected inline"
+/// Regression test for the `.16` late-wake answer-overwrite bug: a blocking
+/// collect that delivers the complete answer must not wake the parent again.
+#[tokio::test]
+async fn active_collect_suppresses_spurious_child_exited_follow_up() {
+    let (result, notice) = collect_final_turn(StopReason::Stop, "the child final answer").await;
+    assert_eq!((result.status, result.settled), ("done", true));
+    assert_eq!(
+        result.answer_text.as_deref(),
+        Some("the child final answer")
     );
+    assert_eq!(notice, None);
 }

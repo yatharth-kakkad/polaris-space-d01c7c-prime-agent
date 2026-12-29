@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use pa_core::kernel::normalize_requested_rlm_subagent_session_name;
-use pa_core::session_engine::rlm_host::RlmSpawnKind;
+use pa_core::session_engine::rlm_host::{on_collect_delivery, RlmSpawnKind};
 
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
-use super::run_state::{RunEvent, RunState};
+use super::run_state::{RunEvent, RunState, RunVerdict};
 use super::{
     bail, clamp_child_thinking, create_default_rlm_subagent_session_name, json, now_ms,
     resolve_child_cwd, rlm_child_label, rlm_depth_limit_error, spawn_name_unavailable_error, Arc,
@@ -864,7 +864,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 for record in &records {
                     let mut record = record.lock().await;
                     // Cancellation while acquiring the next lock must release this hold.
-                    collector_guards.push(super::WaiterGuard::enter(&record.active_collectors));
+                    let mut guard = super::WaiterGuard::enter(&record.active_collectors);
+                    guard.notify_on_release = Some(record.run.notifier());
+                    collector_guards.push(guard);
                     // Freeze the reported generations for this waiter. A concurrent
                     // collect cannot consume a settlement that arrives while we wait.
                     if wait_any {
@@ -972,6 +974,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // Publish observations only once the whole snapshot can be returned.
             let board_counts = this.board_contributions().await;
             let mut results = Vec::with_capacity(records.len() + deleted_results.len());
+            let mut completions = Vec::new();
+            let mut errors = Vec::new();
             for (record, read) in records.iter().zip(reads) {
                 let mut record = record.lock().await;
                 let posts = board_counts
@@ -985,8 +989,40 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     result.factory_task_busy = None;
                 }
                 if result.settled {
-                    if !record.refine_child {
-                        record.notice_delivered = true;
+                    if !record.notice_delivered
+                        && !record.refine_child
+                        && matches!(record.run.verdict(), Some(RunVerdict::Error(_)))
+                        && result
+                            .error
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    {
+                        let flag = record
+                            .run
+                            .received_error
+                            .get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+                        if !flag.load(Ordering::Acquire) {
+                            errors.push(Arc::clone(flag));
+                        }
+                    }
+                    // Bind the trusted, uncapped answer to this exact snapshot.
+                    // A later run or a late answer cannot qualify this reply.
+                    if let Some(completion) = record.run.completion.as_ref().filter(|completion| {
+                        !completion.delivered()
+                            && completion.child_id() == result.rlm_child_id
+                            && matches!(record.run.verdict(), Some(RunVerdict::Done))
+                            && !record.factory
+                            && !record.refine_child
+                            && !record.decision_child
+                            && !record.replied_since_task
+                            && !record.retirement.retiring()
+                            && !record.retirement.closed_by_parent()
+                            && result
+                                .answer_text
+                                .as_deref()
+                                .is_some_and(|text| !text.trim().is_empty())
+                    }) {
+                        completions.push(completion.clone());
                     }
                     collected.push((
                         Arc::clone(&record.run.collected_settled),
@@ -1019,6 +1055,27 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 if let (false, Some(log)) = (flag.swap(true, Ordering::SeqCst), log) {
                     log.collected(deleted);
                 }
+            }
+            // The observation above drives wait_any, not notice delivery. Keep
+            // every hold through the reply; dropping an unconfirmed callback
+            // wakes the watchers without marking any completion delivered.
+            if !completions.is_empty() || !errors.is_empty() {
+                let sink = this
+                    .collection_sink
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                on_collect_delivery(move || {
+                    for error in errors {
+                        error.store(true, Ordering::Release);
+                    }
+                    for completion in completions {
+                        if let (true, Some(sink)) = (completion.mark_delivered(), &sink) {
+                            sink(&completion);
+                        }
+                    }
+                    drop(collector_guards);
+                });
             }
             Ok(results)
         })

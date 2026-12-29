@@ -6,6 +6,15 @@ use super::{
     MAX_HANDLED_HOST_REQUEST_IDS,
 };
 
+/// A collect has two independent lifetimes: waiting on the selected
+/// children, then waiting for Python to accept the complete reply. An
+/// explicit cancellation ends the wait. Merely ending the originating cell
+/// revokes acknowledgement, not the reply to a saved asyncio task.
+pub(super) enum CollectReply {
+    Waiting(tokio::sync::oneshot::Sender<()>),
+    Sent(Vec<super::CollectAction>),
+}
+
 impl Inner {
     /// Dispatch one typed request from kernel code and reply over the
     /// protocol: the manager answers `rlm.end_turn` itself, registered
@@ -27,10 +36,67 @@ impl Inner {
                 }
             }
         }
+        let collecting = data["type"] == "rlm.collect";
+        // Register before dispatch so cancellation cannot race the start of
+        // the async host task. Untracked/legacy readers still get snapshots,
+        // but cannot cause a notice to be withdrawn.
+        let receipt = if collecting && data["acceptReceipt"] == true {
+            let cell = data["cell"]
+                .as_str()
+                .and_then(|id| lock(&self.guarded).active_execution(id));
+            cell.filter(|e| e.namespace_code && !e.opts.internal && !e.opts.runtime_bootstrap)
+                .and_then(|e| {
+                    let mut b = lock(&e.buffers);
+                    if b.settled
+                        || b.collect_replies.len() >= MAX_HANDLED_HOST_REQUEST_IDS
+                        || b.collect_replies.contains_key(request_id)
+                        || !lock(&self.guarded).holds(&e)
+                    {
+                        return None;
+                    }
+                    let (cancel, wait) = tokio::sync::oneshot::channel();
+                    b.collect_replies
+                        .insert(request_id.to_owned(), CollectReply::Waiting(cancel));
+                    Some((Arc::downgrade(&e), wait))
+                })
+        } else {
+            None
+        };
         let inner = Arc::clone(self);
         let request_id = request_id.to_string();
         let task = tokio::spawn(async move {
-            let result = inner.handle_host_request(&data).await;
+            let (owner, cancel) = receipt.unzip();
+            let request = inner.handle_host_request(&data, cancel);
+            let result = if collecting {
+                let (mut result, actions) = super::COLLECT_RECEIPTS
+                    .scope(std::cell::RefCell::default(), async {
+                        let result = request.await;
+                        (
+                            result,
+                            super::COLLECT_RECEIPTS.with(std::cell::RefCell::take),
+                        )
+                    })
+                    .await;
+                if let Some(execution) = owner.as_ref().and_then(std::sync::Weak::upgrade) {
+                    let mut b = lock(&execution.buffers);
+                    if let Some(slot) = b.collect_replies.get_mut(&request_id) {
+                        if let Some(body) = result
+                            .as_mut()
+                            .ok()
+                            .and_then(Value::as_object_mut)
+                            .filter(|_| !actions.is_empty())
+                        {
+                            *slot = CollectReply::Sent(actions);
+                            body.insert("collectReceipt".into(), Value::String(request_id.clone()));
+                        } else {
+                            b.collect_replies.remove(&request_id);
+                        }
+                    }
+                }
+                result
+            } else {
+                request.await
+            };
             let reply = match result {
                 Ok(result) => json!({ "status": "ok", "result": result }),
                 Err(error) => {
@@ -42,6 +108,10 @@ impl Inner {
             };
             let frame = json!({ "type": "host_reply", "id": request_id, "data": reply });
             if let Err(error) = inner.write_line(&frame).await {
+                if let Some(cell) = owner.and_then(|e| e.upgrade()) {
+                    let unreceived = lock(&cell.buffers).collect_replies.remove(&request_id);
+                    drop(unreceived);
+                }
                 inner.append_diagnostic(&format!(
                     "failed to send host request reply for {request_id}: {error:#}"
                 ));
@@ -53,7 +123,11 @@ impl Inner {
         g.host_inflight.push(task);
     }
 
-    async fn handle_host_request(self: &Arc<Self>, data: &Value) -> anyhow::Result<Value> {
+    async fn handle_host_request(
+        self: &Arc<Self>,
+        data: &Value,
+        cancelled: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> anyhow::Result<Value> {
         let Some(obj) = data.as_object() else {
             return Err(anyhow!("host request payload must be an object"));
         };
@@ -105,6 +179,18 @@ impl Inner {
             return super::FACTORY_SPAWN_ORIGIN.scope(origin, request).await;
         }
         if request_type == "rlm.collect" {
+            let request = async move {
+                if let Some(cancel) = cancelled {
+                    tokio::select! {
+                        biased;
+                        // A dropped sender is ordinary cell completion, not cancellation.
+                        Ok(()) = cancel => Ok(Value::Null),
+                        result = request => result,
+                    }
+                } else {
+                    request.await
+                }
+            };
             // A host without a wake lane must return at its normal budget to drain messages.
             let cell = data["cell"]
                 .as_str()
@@ -132,6 +218,7 @@ impl Inner {
                 });
                 return result;
             }
+            return request.await;
         }
         request.await
     }

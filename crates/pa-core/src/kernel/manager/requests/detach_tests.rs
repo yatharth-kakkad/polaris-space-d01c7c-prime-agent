@@ -1,7 +1,9 @@
 //! The request path's detach, stop, and residency tests: cells that
 //! auto-background on a wake or their wait budget, the stops and
 //! retirements that reach them, and the residency hold their terminal
-//! outcome releases. Every case drives a fake POSIX kernel script.
+//! outcome releases. Collect tests use the checkout's Python runtime.
+
+mod collect_receipts;
 
 /// Wait until `ready` holds; fail with `what` past `within`.
 async fn wait_until(within: std::time::Duration, what: &str, mut ready: impl FnMut() -> bool) {
@@ -268,9 +270,10 @@ async fn an_ok_settle_consumes_the_owed_snapshot() {
 /// `3s` — past the stop watcher's `1s` grace window.
 fn cooperative_kernel(dir: &std::path::Path) -> std::path::PathBuf {
     const COOPERATIVE_KERNEL: &str = r#"#!/usr/bin/env python3
-import json, os, queue, sys, threading, time
+import json, queue, sys, threading
 print(json.dumps({"event": "ready", "protocol": 3, "python": "3.13.0"}), flush=True)
 cells = queue.Queue()
+interrupted = threading.Event()
 def reader():
     # The real runtime's shape: stdin parses on a daemon thread, so the
     # interrupt lands MID-CELL and settles it (a caught KeyboardInterrupt).
@@ -280,27 +283,23 @@ def reader():
         except Exception:
             continue
         if req.get("type") == "interrupt":
-            if running and running[0]:
-                rid = running[0]
-                running[0] = None
-                print(json.dumps({"event": "stdout", "id": rid, "text": "interrupted\n"}), flush=True)
-                print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+            interrupted.set()
         elif req.get("type") == "execute":
             cells.put(req)
     cells.put(None)
-running = []
 threading.Thread(target=reader, daemon=True).start()
 while True:
     req = cells.get()
     if req is None:
         break
     rid = req.get("id")
-    running.append(rid)
     print(json.dumps({"event": "stdout", "id": rid, "text": "starting\n"}), flush=True)
-    time.sleep(3.0)
-    if running.pop() == rid:
-        print(json.dumps({"event": "stdout", "id": rid, "text": "finished\n"}), flush=True)
-        print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
+    # Finish the work on interrupt, not just its reply. Sleeping the
+    # remainder also delays the replacement by another full cell time.
+    text = "interrupted\n" if interrupted.wait(3.0) else "finished\n"
+    interrupted.clear()
+    print(json.dumps({"event": "stdout", "id": rid, "text": text}), flush=True)
+    print(json.dumps({"event": "done", "id": rid, "status": "ok"}), flush=True)
 "#;
     let python = dir.join("cooperative-kernel");
     std::fs::write(&python, COOPERATIVE_KERNEL).expect("write fake kernel");
@@ -1394,22 +1393,34 @@ async fn a_stale_retirement_never_touches_the_replacement_cell() {
     // The first cell runs; capture ITS execution while it is the
     // active one, then cancel it — it settles on the interrupt, while
     // its watcher keeps running out its grace.
+    let started = Arc::new(tokio::sync::Notify::new());
     let _first = {
         let manager = manager.clone();
+        let signal = Arc::clone(&started);
         tokio::spawn(async move {
-            let _ = manager.execute("cell", ExecuteOptions::default()).await;
+            manager
+                .execute(
+                    "cell",
+                    ExecuteOptions {
+                        on_stream: Some(Arc::new(move |chunk, _| {
+                            if chunk.contains("starting") {
+                                signal.notify_one();
+                            }
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
         })
     };
-    let stale = loop {
-        let active = lock(&manager.inner.guarded)
-            .active_executions
-            .last()
-            .cloned();
-        if let Some(active) = active {
-            break active;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    };
+    tokio::time::timeout(Duration::from_secs(6), started.notified())
+        .await
+        .expect("first cell started");
+    let stale = lock(&manager.inner.guarded)
+        .active_executions
+        .last()
+        .cloned()
+        .expect("the first cell is active");
     assert!(manager.abort_user_execution(), "the first cell is live");
     // The first cell settled on its interrupt; admit the replacement
     // INSIDE the old watcher's grace window (the watcher is still
