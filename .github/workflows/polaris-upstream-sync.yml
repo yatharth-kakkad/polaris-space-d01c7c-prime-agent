@@ -62,6 +62,8 @@ env:
 
 jobs:
   sync-upstream:
+    # Only the publishing fork maintains the scheduled polaris branch.
+    if: github.event_name != 'schedule' || github.repository == 'yatharth-kakkad/prime-agent'
     name: sync upstream -> staging branch
     runs-on: ubuntu-24.04
     timeout-minutes: 15
