@@ -41,7 +41,7 @@ use crate::types::{
 use crate::utils_inner::diagnostics::now_ms;
 use crate::utils_inner::http::{send, HttpResponse, RequestOptions};
 use crate::utils_inner::json_parse::parse_json_with_repair;
-use crate::utils_inner::sse::SseDecoder;
+use crate::utils_inner::sse::{ServerSentEvent, SseDecoder};
 use crate::utils_inner::stream_failure::{
     record_stream_failure, stream_failure_from_stop_reason, ProviderError,
 };
@@ -581,28 +581,17 @@ async fn run_sse_stream(
     let stream_result: Result<(), ProviderError> = async {
         let mut decoder = SseDecoder::new();
         loop {
-            let Some(chunk) = response.next_text().await? else {
-                break;
+            let chunk = response.next_text().await?;
+            let events = match chunk.as_deref() {
+                Some(text) => decoder.push_text(text),
+                None => decoder.finish(),
             };
-            process_sse_chunk(&chunk, &mut decoder, model, &mut processor)?;
-        }
-        for sse in decoder.finish() {
-            if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
-                continue;
+            let done = process_sse_events(events, &mut processor)?;
+            if done || chunk.is_none() {
+                break;
             }
-            let event = parse_json_with_repair(&sse.data).map_err(|error| {
-                CodexStreamError::Protocol(CodexProtocolError {
-                    message: format!("Invalid Codex SSE JSON: {error}"),
-                    payload: Some(Value::String(sse.data.clone())),
-                })
-                .into_provider_error()
-            })?;
-            let mapped = map_codex_event_retaining_usage(event, &mut processor)
-                .map_err(CodexStreamError::into_provider_error)?;
-            processor.handle_event(&mapped.event)?;
         }
-        finish_codex_stream(&processor, options.base.signal.as_ref())?;
-        Ok(())
+        finish_codex_stream(&processor, options.base.signal.as_ref())
     }
     .await;
     if stream_result.is_err() {
@@ -641,20 +630,23 @@ fn map_codex_event_retaining_usage(
     map_codex_event(event)
 }
 
-fn process_sse_chunk(
-    chunk: &str,
-    decoder: &mut SseDecoder,
-    _model: &Model,
+fn process_sse_events(
+    events: Vec<ServerSentEvent>,
     processor: &mut ResponsesStreamProcessor<'_>,
-) -> Result<(), ProviderError> {
-    for sse in decoder.push_text(chunk) {
-        if sse.data.trim().is_empty() || sse.data.trim() == "[DONE]" {
+) -> Result<bool, ProviderError> {
+    for sse in events {
+        let data = sse.data.trim();
+        if data.is_empty() {
             continue;
+        }
+        // [DONE] ends the transport, but finish_codex_stream still requires a terminal response.
+        if data == "[DONE]" {
+            return Ok(true);
         }
         let event = parse_json_with_repair(&sse.data).map_err(|error| {
             CodexStreamError::Protocol(CodexProtocolError {
                 message: format!("Invalid Codex SSE JSON: {error}"),
-                payload: Some(Value::String(sse.data.clone())),
+                payload: Some(Value::String(sse.data)),
             })
             .into_provider_error()
         })?;
@@ -662,10 +654,10 @@ fn process_sse_chunk(
             .map_err(CodexStreamError::into_provider_error)?;
         processor.handle_event(&mapped.event)?;
         if mapped.done {
-            return Ok(());
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn parse_gpt_version(model_id: &str) -> Option<(u32, u32)> {
@@ -2085,6 +2077,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn codex_sse_finishes_on_a_terminal_frame_without_http_eof() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::timeout;
+
+        for (frame, reason, failure) in [
+            (
+                r#"{"type":"response.done","response":{"status":"completed"}}"#,
+                StopReason::Stop,
+                None,
+            ),
+            (
+                r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+                StopReason::Stop,
+                None,
+            ),
+            (
+                r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+                StopReason::Length,
+                None,
+            ),
+            ("[DONE]", StopReason::Error, Some("stream_drop")),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let model = codex_test_model(listener.local_addr().unwrap().port());
+            let options = OpenAICodexResponsesOptions::from_base(StreamOptions {
+                api_key: Some(mock_codex_token()),
+                transport: Some(Transport::Sse),
+                timeout_ms: Some(30_000),
+                ..Default::default()
+            });
+            let stream =
+                stream_openai_codex_responses(&model, &codex_test_context("hi"), Some(&options));
+            let output = timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_ne!(socket.read(&mut [0; 2048]).await.unwrap(), 0);
+                // No Content-Length or EOF: keep the socket open until the provider settles.
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {frame}\n\n"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                stream.result().await
+            })
+            .await
+            .expect("the terminal frame should end the stream without HTTP EOF");
+            let kind = output
+                .diagnostics
+                .as_ref()
+                .and_then(|items| items.first())
+                .and_then(|item| item.details.as_ref())
+                .and_then(|details| details.get("kind"))
+                .and_then(Value::as_str);
+            assert_eq!((output.stop_reason, kind), (reason, failure), "{frame}");
+        }
+    }
+
     /// Discussion #4501 over SSE: the mapper still surfaces the Codex API error unchanged
     /// while the failed response's reported usage stays on the message.
     #[test]
@@ -2116,7 +2165,7 @@ mod tests {
         let events = codex_failed_response_events();
         let body = serde_json::to_string(&events.last().cloned().unwrap()).unwrap();
         let chunk = format!("event: response.failed\ndata: {body}\n\n");
-        let result = process_sse_chunk(&chunk, &mut decoder, &model, &mut processor);
+        let result = process_sse_events(decoder.push_text(&chunk), &mut processor);
         let Err(ProviderError::Http(http)) = &result else {
             panic!("expected the codex api error, got {result:?}");
         };
