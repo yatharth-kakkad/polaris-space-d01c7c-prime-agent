@@ -486,7 +486,7 @@ impl Worker {
             }
             let (mut core, reply) = match self.lock_agent_delivery(&delivery).await {
                 Ok(locked) => locked,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let pending = core.steering.len() + core.follow_up.len();
             if let Err(error) =
@@ -579,7 +579,7 @@ impl Worker {
             std::sync::MutexGuard<'_, super::SessionCore>,
             Option<crate::rlm_children::ChildReplyAdmission<'_>>,
         ),
-        DaemonResponse,
+        Box<DaemonResponse>,
     > {
         let children = self
             .agent_engine
@@ -612,12 +612,12 @@ impl Worker {
         } else {
             return Ok((core, reply));
         };
-        Err(response_failure(
+        Err(Box::new(response_failure(
             None,
             "worker_deliver_message",
             error,
             None,
-        ))
+        )))
     }
 
     pub(crate) async fn deliver_agent_message_via_inbox(
@@ -645,7 +645,7 @@ impl Worker {
         let allow_inline = crate::agent_inbox::record_arrival_allow_inline(engine);
         let (mut core, reply) = match self.lock_agent_delivery(&delivery).await {
             Ok(locked) => locked,
-            Err(response) => return response,
+            Err(response) => return *response,
         };
         let queued = match admit_inbox_notice_locked_with_route(
             &mut core,
