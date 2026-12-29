@@ -1,0 +1,1 @@
+- Fixed a shutdown bug that could discard queued messages and pending recovery reviews when a journal write stopped partway through a character.

@@ -189,16 +189,17 @@ pub struct WorkerRecoveryRecord {
     pub recorded_at: String,
 }
 
-fn parse_worker_records(path: &Path) -> Result<HashMap<String, WorkerRecoveryRecord>> {
+fn read_worker_journal(path: &Path) -> Result<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("read journal {}", path.display())),
+    }
+}
+
+fn parse_worker_records(lines: &[&str]) -> HashMap<String, WorkerRecoveryRecord> {
     let mut latest = HashMap::new();
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(latest),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read journal {}", path.display()));
-        }
-    };
-    for line in decode_journal_lines(&bytes, path)? {
+    for line in lines {
         if line.is_empty() {
             continue;
         }
@@ -207,7 +208,7 @@ fn parse_worker_records(path: &Path) -> Result<HashMap<String, WorkerRecoveryRec
         };
         latest.insert(record.active_session_id.clone(), record);
     }
-    Ok(latest)
+    latest
 }
 
 /// One parked queue row in a worker queue snapshot: a restored queued
@@ -339,20 +340,21 @@ impl WorkerRecoveryJournal {
     /// # Errors
     ///
     /// Returns an error when write ownership cannot be acquired, the parent directory cannot
-    /// be created, either
-    /// record pass cannot read an existing journal, or the
-    /// torn-tail heal cannot rewrite it.
+    /// be created, an existing journal cannot be read, or the torn-tail heal cannot rewrite it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let write_owner = journal_write_owner(path)?;
-        let queue_snapshots = parse_queue_snapshot_records(path)?;
-        let journal = WorkerRecoveryJournal {
-            _write_owner: write_owner,
-            path: path.to_path_buf(),
-            latest: parse_worker_records(path)?,
-            queue_snapshots,
+        let journal = {
+            let bytes = read_worker_journal(path)?;
+            let lines = decode_journal_lines(&bytes, path)?;
+            Self {
+                _write_owner: write_owner,
+                path: path.to_path_buf(),
+                latest: parse_worker_records(&lines),
+                queue_snapshots: parse_queue_snapshot_records(&lines, path)?,
+            }
         };
         if tail_is_torn(path)? {
             // Recovery can still contain busy verdicts and queued prompts.
@@ -370,7 +372,9 @@ impl WorkerRecoveryJournal {
     /// Returns an error when an existing journal cannot be read; a missing
     /// journal reads as an empty set.
     pub fn read_latest(path: &Path) -> Result<Vec<WorkerRecoveryRecord>> {
-        Ok(parse_worker_records(path)?.into_values().collect())
+        let bytes = read_worker_journal(path)?;
+        let lines = decode_journal_lines(&bytes, path)?;
+        Ok(parse_worker_records(&lines).into_values().collect())
     }
 
     /// Does the journal prove live work at the worker's last exit? A
@@ -379,6 +383,37 @@ impl WorkerRecoveryJournal {
     #[must_use]
     pub fn read_interrupted(path: &Path) -> bool {
         Self::read_latest(path).is_ok_and(|records| records.iter().any(|record| record.busy))
+    }
+
+    /// Check for interrupted or parked work without taking write ownership
+    /// or healing the journal. Unlike `read_interrupted`, a positive answer
+    /// here is not proof that a worker should restart at boot.
+    pub(crate) fn read_retained_work(path: &Path) -> Result<bool> {
+        let bytes = read_worker_journal(path)?;
+        let lines = decode_journal_lines(&bytes, path)?;
+        if parse_worker_records(&lines)
+            .values()
+            .any(|record| record.busy)
+        {
+            return Ok(true);
+        }
+        // Retention checks raw lanes: a row we cannot restore is not proof
+        // of an empty queue. Only a newer snapshot for that session clears it.
+        let mut snapshots = HashMap::new();
+        for (id, record) in lines.into_iter().filter_map(queue_snapshot) {
+            let queued = ["steering", "follow_up"].into_iter().any(|lane| {
+                record
+                    .get(lane)
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+            });
+            let review = record
+                .get("recovery_review_required")
+                .and_then(Value::as_bool)
+                == Some(true);
+            snapshots.insert(id, queued || review);
+        }
+        Ok(snapshots.into_values().any(std::convert::identity))
     }
 
     /// The newest `busy` record's `recorded_at`, when the journal proves
@@ -638,7 +673,9 @@ impl WorkerRecoveryJournal {
         path: &Path,
         active_session_id: &str,
     ) -> Result<Option<QueueSnapshotLanes>> {
-        Ok(parse_queue_snapshot_records(path)?
+        let bytes = read_worker_journal(path)?;
+        let lines = decode_journal_lines(&bytes, path)?;
+        Ok(parse_queue_snapshot_records(&lines, path)?
             .remove(active_session_id)
             .map(|record| {
                 (
@@ -670,34 +707,29 @@ const QUEUE_SNAPSHOT_RECORD_TYPE: &str = "queue_snapshot";
 /// item records.
 const QUEUE_SNAPSHOT_VERSION: u32 = 2;
 
-fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, StoredSnapshot>> {
+fn queue_snapshot(line: &str) -> Option<(String, Value)> {
+    let record = serde_json::from_str::<Value>(line).ok()?;
+    if record.get("type")?.as_str()? != QUEUE_SNAPSHOT_RECORD_TYPE {
+        return None;
+    }
+    let id = record.get("active_session_id")?.as_str()?.to_string();
+    Some((id, record))
+}
+
+fn parse_queue_snapshot_records(
+    lines: &[&str],
+    path: &Path,
+) -> Result<HashMap<String, StoredSnapshot>> {
     let mut latest = HashMap::new();
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(latest),
-        Err(error) => {
-            return Err(error).with_context(|| format!("read journal {}", path.display()))
-        }
-    };
-    for line in decode_journal_lines(&bytes, path)? {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if record.get("type").and_then(Value::as_str) != Some(QUEUE_SNAPSHOT_RECORD_TYPE) {
-            continue;
-        }
+    for (active_session_id, record) in lines.iter().copied().filter_map(queue_snapshot) {
         let version = record.get("version").and_then(Value::as_u64);
         if version != Some(1) && version != Some(u64::from(QUEUE_SNAPSHOT_VERSION)) {
             continue;
         }
-        let Some(active_session_id) = record.get("active_session_id").and_then(Value::as_str)
-        else {
-            continue;
-        };
         let entry = WorkerQueueSnapshotRecord {
             version: QUEUE_SNAPSHOT_VERSION,
             r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
-            active_session_id: active_session_id.to_string(),
+            active_session_id: active_session_id.clone(),
             steering: parse_snapshot_lane(record.get("steering")),
             follow_up: parse_snapshot_lane(record.get("follow_up")),
             recovery_review_required: match record.get("recovery_review_required") {
@@ -745,7 +777,7 @@ fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, StoredSna
             );
         }
         latest.insert(
-            active_session_id.to_string(),
+            active_session_id,
             StoredSnapshot {
                 queue: entry,
                 picked_input,
@@ -812,6 +844,7 @@ mod tests {
             )
             .unwrap();
         assert!(!journal.queue_review_required("s1"));
+        assert!(WorkerRecoveryJournal::read_retained_work(&path).unwrap());
         journal
             .record_queue_review(
                 "s1",
@@ -845,12 +878,17 @@ mod tests {
             )
             .unwrap();
         drop(journal);
-        let journal = WorkerRecoveryJournal::open(&path).unwrap();
+        let mut journal = WorkerRecoveryJournal::open(&path).unwrap();
         assert!(journal.queue_review_required("s1"));
         assert_eq!(
             journal.latest_queue_snapshot("s1"),
             Some((vec![row.clone()], vec![row], true))
         );
+        // Emptying both lanes does not acknowledge the pending review.
+        journal
+            .record_queue_snapshot("s1", &[], &[], /*suspended*/ false)
+            .unwrap();
+        assert!(WorkerRecoveryJournal::read_retained_work(&path).unwrap());
         // Only the already-supported v2 snapshot type is emitted. Older parsers
         // ignore unknown object fields and still read these same lanes.
         for line in fs::read_to_string(&path).unwrap().lines() {
@@ -880,7 +918,8 @@ mod tests {
         fs::write(&sentinel, b"original data").unwrap();
 
         assert!(tail_is_torn(&path).is_err());
-        assert!(parse_worker_records(&path).is_err());
+        assert!(WorkerRecoveryJournal::read_latest(&path).is_err());
+        assert!(WorkerRecoveryJournal::read_retained_work(&path).is_err());
         assert!(WorkerRecoveryJournal::open(&path).is_err());
         assert_eq!(fs::read(&sentinel).unwrap(), b"original data");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -917,10 +956,12 @@ mod tests {
             .record("s2", "sess2", Some("/b.jsonl"), true, "create")
             .unwrap();
         assert!(WorkerRecoveryJournal::read_interrupted(&path));
+        assert!(WorkerRecoveryJournal::read_retained_work(&path).unwrap());
         journal
             .record("s2", "sess2", None, false, "shutdown")
             .unwrap();
         assert!(!WorkerRecoveryJournal::read_interrupted(&path));
+        assert!(!WorkerRecoveryJournal::read_retained_work(&path).unwrap());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1216,6 +1257,7 @@ mod tests {
     #[test]
     fn worker_journal_missing_or_unreadable_file_is_not_interrupted() {
         let path = temp_path("missing.recovery.jsonl");
+        assert!(!WorkerRecoveryJournal::read_retained_work(&path).unwrap());
         assert!(!WorkerRecoveryJournal::read_interrupted(&path));
         std::fs::write(&path, "not json").unwrap();
         assert!(!WorkerRecoveryJournal::read_interrupted(&path));
