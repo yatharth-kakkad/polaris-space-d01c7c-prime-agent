@@ -1661,8 +1661,11 @@ mod tests {
                     Some("/tmp/sess-parked.jsonl"),
                     /*busy*/ false,
                     "shutdown",
-                    &[],
-                    &[item],
+                    crate::worker::QueueLanes {
+                        steering: Vec::new(),
+                        follow_up: vec![item],
+                        picked: None,
+                    },
                     /*suspended*/ true,
                     /*recovery_review_required*/ true,
                 )

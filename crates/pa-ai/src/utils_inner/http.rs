@@ -91,6 +91,9 @@ pub struct HttpResponse {
     signal: Option<CancellationToken>,
     /// Per-chunk read idle timeout in milliseconds (prevents silent half-open stream hangs).
     chunk_timeout_ms: u64,
+    /// When a provider is awaiting a protocol event, carry the time spent reading
+    /// across heartbeat chunks. Decoding and downstream work are not idle time.
+    pub(crate) progress_wait: Option<std::time::Duration>,
     /// Trailing bytes of a UTF-8 sequence split across body chunks, held until the rest arrives.
     utf8_tail: Vec<u8>,
     /// The request's connection-error profile: body-read failures on the AWS http2 profile surface
@@ -99,6 +102,11 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    pub(crate) fn remaining_idle_time(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.chunk_timeout_ms)
+            .saturating_sub(self.progress_wait.unwrap_or_default())
+    }
+
     /// Read the next text chunk from the body (None at end of stream). A UTF-8 sequence split
     /// across body chunks is held until it completes; a sequence still incomplete at end of
     /// stream yields one U+FFFD.
@@ -111,8 +119,25 @@ impl HttpResponse {
             return Err(ProviderError::Aborted);
         }
         let timeout_ms = self.chunk_timeout_ms;
-        let timeout = std::time::Duration::from_millis(timeout_ms);
+        let tracking = self.progress_wait.is_some();
+        let timeout = self.remaining_idle_time();
+        let stalled = || {
+            ProviderError::Connection(ProviderConnectionError {
+                kind: ConnectionErrorKind::Timeout,
+                profile: self.connection.clone(),
+                cause: if tracking {
+                    format!("stream stalled for {timeout_ms}ms without provider progress")
+                } else {
+                    format!("stream stalled for {timeout_ms}ms without receiving data")
+                },
+            })
+        };
+        // A ready body can win even a zero-duration Tokio timeout.
+        if tracking && timeout.is_zero() {
+            return Err(stalled());
+        }
         let signal = self.signal.clone();
+        let started = tracking.then(tokio::time::Instant::now);
         let next = tokio::time::timeout(timeout, self.body.chunk());
         let timed = match signal {
             Some(signal) => {
@@ -123,14 +148,13 @@ impl HttpResponse {
             }
             None => next.await,
         };
+        if let Some((waited, started)) = self.progress_wait.as_mut().zip(started) {
+            *waited = waited.saturating_add(started.elapsed());
+        }
         match timed {
             Ok(Ok(chunk)) => Ok(chunk),
             Ok(Err(error)) => Err(self.body_error(&error)),
-            Err(_) => Err(ProviderError::Connection(ProviderConnectionError {
-                kind: ConnectionErrorKind::Timeout,
-                profile: self.connection.clone(),
-                cause: format!("stream stalled for {timeout_ms}ms without receiving data"),
-            })),
+            Err(_) => Err(stalled()),
         }
     }
 
@@ -341,6 +365,7 @@ pub async fn send(request: RequestOptions) -> Result<HttpResponse, ProviderError
         body: response,
         signal,
         chunk_timeout_ms: timeout_ms,
+        progress_wait: None,
         utf8_tail: Vec::new(),
         connection: request.connection,
     })

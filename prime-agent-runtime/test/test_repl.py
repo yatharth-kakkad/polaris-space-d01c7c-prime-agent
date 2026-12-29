@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
 import queue
 import shutil
 import signal
@@ -1386,6 +1387,132 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
         alone = self.repl.execute("alone", "assert r.exit_code == expected")[-1]
         self.assertNotEqual(alone["check"]["probe"], assertion["probe"])
 
+    @unittest.skipUnless(os.name == "posix", "uses a FIFO to order the opaque write")
+    def test_verification_fences_a_runner_overlapping_an_opaque_shell(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.mkfifo(os.path.join(folder, "release"))
+            with open(os.path.join(folder, "subject"), "w", encoding="utf-8") as f:
+                f.write("good")
+            with open(os.path.join(folder, "test_subject.py"), "w", encoding="utf-8") as f:
+                f.write("from pathlib import Path\nfrom unittest import TestCase\nclass Case(TestCase):\n"
+                        "    def test_value(self): self.assertEqual(Path('subject').read_text(), 'good')\n")
+            setup = ("import os\nfrom contextlib import chdir\nfrom rlm import bash\n"
+                     f"with chdir({folder!r}):\n")
+            command = "python3 -m unittest test_subject"
+            overlap = self.repl.execute("overlap", setup + (
+                "    fd = os.open('release', os.O_RDWR)\n"
+                "    try:\n"
+                "        writer = bash('read -r line < release && printf bad > subject')\n"
+                "        try:\n"
+                f"            result = await bash({command!r})\n"
+                "        finally:\n"
+                "            os.write(fd, b'go\\n')\n"
+                "            await writer\n"
+                "    finally:\n"
+                "        os.close(fd)\n"
+                "assert result.exit_code == 0"
+            ))[-1]
+            with open(os.path.join(folder, "subject"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "bad")
+            sequential = self.repl.execute("sequential", setup + (
+                "    await bash('printf good > subject')\n"
+                f"    result = await bash({command!r})\n"
+                "assert result.exit_code == 0"
+            ))[-1]
+        self.assertEqual(overlap["status"], "ok")
+        self.assertEqual([c["exitCode"] for c in overlap["commands"]], [0, 0])
+        self.assertFalse(overlap["commands"][1]["fresh"])
+        self.assertNotIn("check", overlap)
+        self.assertNotIn("assertionCheck", overlap)
+        self.assertTrue(sequential["check"]["passed"])
+        self.assertTrue(sequential["assertionCheck"]["passed"])
+
+    @unittest.skipUnless(os.name == "posix", "uses FIFOs to order the cross-cell write")
+    def test_verification_fences_an_opaque_writer_from_an_earlier_cell(self):
+        with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as other:
+            for pipe in ("go", "ack"):
+                os.mkfifo(os.path.join(folder, pipe))
+            with open(os.path.join(folder, "subject"), "w", encoding="utf-8") as f:
+                f.write("good")
+            with open(os.path.join(folder, "test_subject.py"), "w", encoding="utf-8") as f:
+                f.write("import signal\nfrom pathlib import Path\nfrom unittest import TestCase\n"
+                        "class Case(TestCase):\n"
+                        "    def test_before(self):\n"
+                        "        self.assertEqual(Path('subject').read_text(), 'good')\n"
+                        "        signal.alarm(10)\n"
+                        "        Path('go').write_text('go\\n')\n"
+                        "        self.assertEqual(Path('ack').read_text(), 'done')\n"
+                        "        signal.alarm(0)\n"
+                        "    def test_after(self): self.assertEqual(Path('subject').read_text(), 'bad')\n")
+            started = self.repl.execute("start", (
+                f"import os\nfrom rlm import bash\nos.chdir({folder!r})\n"
+                "writer = bash('read -r x < go && printf bad > subject && printf done > ack')"
+            ))[-1]
+            self.assertEqual(started["status"], "ok")
+            before = "r = await bash('python3 -m unittest test_subject.Case.test_before')"
+            after = "r = await bash('python3 -m unittest test_subject.Case.test_after')"
+            try:
+                assertion = self.repl.execute("assertion", (
+                    "from pathlib import Path\nassert Path('subject').read_text() == 'good'"
+                ))[-1]
+                self.repl.execute("leave", f"os.chdir({other!r})")
+                independent = self.repl.execute("independent", "assert not Path('subject').exists()")[-1]
+                self.repl.execute("return", f"os.chdir({folder!r})")
+                failed = self.repl.execute("failed", after)[-1]
+                overlap = self.repl.execute("overlap", before)[-1]
+            finally:
+                self.repl.execute("finish", "if writer.running: writer.kill()\nawait writer")
+            sequential = self.repl.execute("sequential", after)[-1]
+        self.assertFalse(failed["check"]["passed"])
+        self.assertTrue(sequential["check"]["passed"])
+        self.assertEqual(overlap["commands"][0]["exitCode"], 0)
+        self.assertFalse(overlap["commands"][0]["fresh"])
+        self.assertNotIn("check", overlap)
+        self.assertEqual(assertion["status"], "ok")
+        self.assertNotIn("check", assertion)
+        self.assertTrue(independent["check"]["passed"])
+
+    def test_verification_does_not_credit_an_unjoined_task_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "test_join.py"), "w", encoding="utf-8") as f:
+                f.write("import sqlite3, unittest\nfrom contextlib import closing\n"
+                        "class Case(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        with closing(sqlite3.connect('gate.db', timeout=5)) as gate:\n"
+                        "            gate.execute('BEGIN IMMEDIATE')\n"
+                        "            self.assertEqual(2+2, 4)\n")
+            command = f'cd "{folder}" && python3 -m unittest test_join'
+            # The runner cannot pass until FIRST_COMPLETED has stopped waiting for the child.
+            done = self.repl.execute("detached", (
+                "import asyncio, sqlite3\nfrom rlm import bash\n"
+                f"gate = sqlite3.connect({os.path.join(folder, 'gate.db')!r})\n"
+                "gate.execute('BEGIN IMMEDIATE')\n"
+                "started, ready, release = asyncio.Event(), asyncio.Event(), asyncio.Event()\n"
+                "async def child():\n"
+                "    try:\n"
+                "        started.set()\n"
+                f"        return await bash({command!r})\n"
+                "    finally:\n"
+                "        ready.set()\n"
+                "        await release.wait()\n"
+                "task = asyncio.create_task(child())\n"
+                "early = asyncio.create_task(started.wait())\n"
+                "try:\n"
+                "    await asyncio.wait({task, early}, return_when=asyncio.FIRST_COMPLETED)\n"
+                "finally:\n"
+                "    gate.close()\n"
+                "await ready.wait()"
+            ))[-1]
+            joined = self.repl.execute("joined", (
+                "release.set()\nfirst = await task\n"
+                f"second, = await asyncio.gather(bash({command!r}))\n"
+                "first.exit_code, second.exit_code"
+            ))
+        self.assertEqual(one(joined, "result")["text"], "(0, 0)")
+        self.assertTrue(joined[-1]["check"]["passed"])
+        self.assertIsNone(done["commands"][0]["exitCode"])
+        self.assertNotIn("check", done)
+
     def test_verification_retains_failure_from_a_task_launching_after_cell_done(self):
         command = "python3 -m unittest missing_delayed_test"
         self.repl.execute("schedule", (
@@ -1429,6 +1556,26 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
         )
 
     @unittest.skipUnless(os.name == "posix", "foreground output fence is POSIX-only")
+    def test_caught_spawn_failure_cannot_certify_the_whole_cell(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "test_ok.py"), "w", encoding="utf-8") as f:
+                f.write("import unittest\nclass Case(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2+2, 4)\n")
+            events = self.repl.execute("broken-launch", (
+                "from contextlib import chdir\nfrom unittest.mock import patch\nimport os\nfrom rlm import bash\n"
+                f"with chdir({folder!r}):\n"
+                "    r = await bash('python3 -m unittest test_ok')\n"
+                "    with patch.dict(os.environ, PRIME_AGENT_BASH_SHELL=os.path.abspath('missing-shell')):\n"
+                "        try:\n            await bash('python3 -m unittest test_ok')\n"
+                "        except OSError:\n            pass\n"
+                "        else:\n            raise AssertionError('spawn succeeded')\n"
+                "print(r.output, end='')"
+            ))
+        done = events[-1]
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual([c["exitCode"] for c in done["commands"]], [0])
+        self.assertNotIn("check", done)
+        self.assertTrue(done["commandsClipped"])
+
     def test_verification_binds_exact_output_to_the_prelaunch_write_cutoff(self):
         early = "  printf 'first  line\\n'  "
         final = "printf 'last\\n'"
@@ -1591,6 +1738,55 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
                 self.assertNotIn("searchOutcome", done)
         self.repl.send({"type": "execute", "id": "capped", "code": record + "text", "max_output_chars": 100})
         self.assertNotIn("searchOutcome", self.repl.until_done("capped")[-1])
+
+    def test_an_opaque_shell_cannot_validate_an_earlier_assertion_against_later_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "value")
+            setup = self.repl.execute("setup", (
+                f"from pathlib import Path\nfrom rlm import bash\np = Path({path!r})\np.write_text('ok')"
+            ))
+            self.assertEqual(setup[-1]["status"], "ok")
+            write = f"await bash({('printf changed > ' + shlex.quote(path))!r})"
+            for ident, code in [
+                ("last-expr", f"assert p.read_text() == 'ok'\n{write}"),
+                ("last-body", f"assert p.read_text() == 'changed'\nr = {write}\nprint(r.exit_code)"),
+                ("same-line", f"assert p.read_text() == 'changed'; r = {write}"),
+            ]:
+                with self.subTest(ident=ident):
+                    done = self.repl.execute(ident, code)[-1]
+                    self.assertEqual(done["status"], "ok")
+                    self.assertEqual(done["commands"][0]["exitCode"], 0)
+                    self.assertNotIn("check", done)
+            for sep in ("\n", "; "):
+                checked = self.repl.execute("after", f"r = {write}{sep}assert p.read_text() == 'changed'")
+                self.assertTrue(checked[-1]["check"]["passed"])
+            failed = self.repl.execute("error", f"r = {write}\nassert p.read_text() == 'other'")
+            self.assertFalse(failed[-1]["check"]["passed"])
+
+    def test_a_mutating_runner_cannot_revalidate_a_prior_assertion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "subject")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("before")
+            with open(os.path.join(folder, "test_writer.py"), "w", encoding="utf-8") as f:
+                f.write("from pathlib import Path\nimport unittest\nclass Case(unittest.TestCase):\n"
+                        "    def test_write(self): Path('subject').write_text('after')\n")
+            setup = self.repl.execute("prepare", (
+                "from pathlib import Path\nfrom rlm import bash\nfrom contextlib import chdir\n"
+                f"p = Path({path!r})\nasync def run_suite():\n"
+                "    with chdir(p.parent): return await bash('python3 -m unittest test_writer')"
+            ))
+            self.assertEqual(setup[-1]["status"], "ok")
+            for sep in ("\n", "; "):
+                with self.subTest(sep=sep):
+                    before = self.repl.execute("prior", f"assert p.read_text() == 'before'{sep}r = await run_suite()")[-1]
+                    self.assertTrue(before["check"]["passed"])
+                    self.assertNotIn("assertionCheck", before)
+                    after = self.repl.execute("later", f"r = await run_suite(){sep}assert p.read_text() == 'after'")[-1]
+                    self.assertTrue(after["check"]["passed"])
+                    self.assertTrue(after["assertionCheck"]["passed"])
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("before")
 
     def test_verification_rejects_vacuous_assertion_successes(self):
         vacuous = [

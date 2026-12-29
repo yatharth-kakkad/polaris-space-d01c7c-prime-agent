@@ -14,7 +14,17 @@ pub struct ServerSentEvent {
 struct DecoderState {
     event: Option<String>,
     data: Vec<String>,
+    data_bytes: usize,
     raw: Vec<String>,
+}
+
+fn field_value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    let value = rest.strip_prefix(':')?;
+    Some(value.strip_prefix(' ').unwrap_or(value))
 }
 
 impl DecoderState {
@@ -22,6 +32,7 @@ impl DecoderState {
         if self.event.is_none() && self.data.is_empty() {
             return None;
         }
+        self.data_bytes = 0;
         let event = ServerSentEvent {
             event: self.event.take(),
             data: std::mem::take(&mut self.data).join("\n"),
@@ -38,20 +49,10 @@ impl DecoderState {
         if line.starts_with(':') {
             return None;
         }
-        let (field_name, value) = match line.find(':') {
-            Some(index) => {
-                let name = &line[..index];
-                let mut value = &line[index + 1..];
-                if let Some(stripped) = value.strip_prefix(' ') {
-                    value = stripped;
-                }
-                (name, value)
-            }
-            None => (line, ""),
-        };
-        if field_name == "event" {
+        if let Some(value) = field_value(line, "event") {
             self.event = Some(value.to_string());
-        } else if field_name == "data" {
+        } else if let Some(value) = field_value(line, "data") {
+            self.data_bytes += value.trim_start().len();
             self.data.push(value.to_string());
         }
         None
@@ -68,6 +69,13 @@ pub struct SseDecoder {
 impl SseDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bytes of pending data values, excluding leading whitespace. A comment
+    /// or an unrelated field cannot grow the current event's payload.
+    pub(crate) fn pending_data_bytes(&self) -> usize {
+        let partial = field_value(&self.buffer, "data").unwrap_or_default();
+        self.state.data_bytes + partial.trim_start().len()
     }
 
     /// Feed a chunk of decoded text; returns complete events in order.

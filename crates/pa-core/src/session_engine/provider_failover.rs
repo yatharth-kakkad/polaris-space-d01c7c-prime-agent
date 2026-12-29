@@ -10,15 +10,14 @@ use pa_agent::types::{AssistantMessage, StopReason};
 use pa_types::ai::Model;
 
 use super::auto_retry::{
-    end_turn_on_auth_rejection, run_turn_with_auto_retry, AuthRecoveryCallback, AutoRetryEvent,
-    RetryStartReason,
+    end_turn_on_auth_rejection, retry_decision, run_turn_with_auto_retry, AuthRecoveryCallback,
+    AutoRetryEvent, RetryDecision, RetryStartReason,
 };
 use super::provider_park::{is_quota_block_failure, ParkDecisionCallback};
 use super::provider_retry::{
-    has_provider_stream_failure, is_agent_lifecycle_failure, is_context_overflow_failure,
-    is_permanent_provider_failure_kind, is_unsupported_tool_failure, jittered_delay_ms,
+    has_provider_stream_failure, is_context_overflow_failure, jittered_delay_ms,
     provider_retry_delay, provider_stream_failure_kind, provider_stream_failure_retry_after_ms,
-    provider_stream_failure_status, retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
+    retry_jitter_rand01, ProviderRetryDelay, ProviderRetryPolicy,
 };
 
 /// Per-provider retry budget and backoff schedule (settings
@@ -149,6 +148,7 @@ where
             if switched {
                 let restored_model = restore().await?;
                 emit(AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
                     attempt: total_attempts,
@@ -158,6 +158,7 @@ where
                 .await?;
             } else if total_attempts > 0 {
                 emit(AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: message.stop_reason == StopReason::Aborted,
                     success: true,
                     attempt: total_attempts,
@@ -173,6 +174,7 @@ where
                 let _ = restore().await?;
             }
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: true,
                 success: false,
                 attempt: total_attempts,
@@ -184,23 +186,17 @@ where
         }
         let failure_kind = provider_stream_failure_kind(&message);
         let is_auth_failure = failure_kind.as_deref() == Some("auth");
-        // Permanent and deterministic failures never walk the chain: a
-        // rejected request fails the same way on every provider.
-        let non_retryable = is_agent_lifecycle_failure(&message)
-            // A context overflow fails identically on every provider (TS
-            // `_isRetryableError`): the recovery owns it.
-            || is_context_overflow_failure(&message, context_window)
-            || is_unsupported_tool_failure(&message)
-            || is_permanent_provider_failure_kind(
-                failure_kind.as_deref(),
-                if is_auth_failure {
-                    auth_retries_on_provider
-                } else {
-                    total_retries
-                },
-                provider_stream_failure_status(&message),
-            );
-        if non_retryable {
+        let decision = retry_decision(
+            &message,
+            context_window,
+            failure_kind.as_deref(),
+            if is_auth_failure {
+                auth_retries_on_provider
+            } else {
+                total_retries
+            },
+        );
+        if decision != RetryDecision::Retry {
             if switched {
                 let _ = restore().await?;
             }
@@ -213,6 +209,7 @@ where
                     && !is_context_overflow_failure(&message, context_window))
             {
                 emit(AutoRetryEvent::End {
+                    exhausted: decision == RetryDecision::Exhausted,
                     aborted: false,
                     success: false,
                     attempt: total_attempts,
@@ -228,6 +225,7 @@ where
                 let _ = restore().await?;
             }
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: total_attempts,
@@ -255,6 +253,7 @@ where
                     let _ = restore().await?;
                 }
                 emit(AutoRetryEvent::End {
+                    exhausted: true,
                     aborted: false,
                     success: false,
                     attempt: total_attempts,
@@ -283,6 +282,7 @@ where
                         let _ = restore().await?;
                     }
                     emit(AutoRetryEvent::End {
+                        exhausted: switched || failover.max_retries > 0,
                         aborted: false,
                         success: false,
                         attempt: next_total_attempts,
@@ -356,6 +356,7 @@ where
                     ),
                 };
                 emit(AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: false,
                     success: false,
                     attempt: total_attempts,
@@ -379,6 +380,7 @@ where
                 let _ = restore().await?;
             }
             emit(AutoRetryEvent::End {
+                exhausted: false,
                 aborted: true,
                 success: false,
                 attempt: next_total_attempts,
@@ -667,6 +669,7 @@ mod tests {
             assert_eq!(
                 events.lock().unwrap().last(),
                 Some(&AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: true,
                     success: false,
                     attempt: if switched { 3 } else { 0 },
@@ -691,6 +694,7 @@ mod tests {
             assert_eq!(
                 harness.events.last(),
                 Some(&AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: true,
                     success: true,
                     attempt: if switched { 3 } else { 1 },
@@ -766,6 +770,7 @@ mod tests {
                     },
                 },
                 AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: false,
                     success: true,
                     attempt: 3,
@@ -806,6 +811,7 @@ mod tests {
         assert_eq!(
             end,
             &AutoRetryEvent::End {
+                exhausted: true,
                 aborted: false,
                 success: false,
                 attempt: MAX_TOTAL_PROVIDER_RETRIES,
@@ -844,6 +850,7 @@ mod tests {
         assert_eq!(
             end,
             &AutoRetryEvent::End {
+                exhausted: true,
                 aborted: false,
                 success: false,
                 attempt: MAX_TOTAL_PROVIDER_RETRIES,
@@ -882,6 +889,7 @@ mod tests {
         assert_eq!(
             harness.events.as_slice(),
             &[AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: 0,
@@ -907,6 +915,7 @@ mod tests {
         assert_eq!(
             harness.events.as_slice(),
             &[AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: 0,
@@ -962,6 +971,7 @@ mod tests {
         assert_eq!(
             *events.lock().unwrap(),
             vec![AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: 0,
@@ -998,6 +1008,7 @@ mod tests {
         assert_eq!(
             end,
             &AutoRetryEvent::End {
+                exhausted: true,
                 aborted: false,
                 success: false,
                 attempt: 3,
@@ -1106,7 +1117,11 @@ mod tests {
         );
         assert!(matches!(
             harness.events.last(),
-            Some(AutoRetryEvent::End { success: false, .. })
+            Some(AutoRetryEvent::End {
+                exhausted: true,
+                success: false,
+                ..
+            })
         ));
     }
 
@@ -1202,6 +1217,7 @@ mod tests {
         assert_eq!(
             events[2],
             AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: true,
                 attempt: 2,
@@ -1278,6 +1294,7 @@ mod tests {
             assert_eq!(
                 events[1],
                 AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: false,
                     success: true,
                     attempt: 1,
@@ -1341,6 +1358,7 @@ mod tests {
         assert_eq!(
             events[1],
             AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: false,
                 attempt: 1,
@@ -1414,6 +1432,7 @@ mod tests {
         assert_eq!(
             events.lock().unwrap().last(),
             Some(&AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: true,
                 attempt: 2,

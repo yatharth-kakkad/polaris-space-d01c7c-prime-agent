@@ -277,6 +277,7 @@ async fn transient_failure_is_retried_until_success_with_events() {
                 ..
             },
             AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: true,
                 attempt: 2,
@@ -336,6 +337,7 @@ async fn exhausted_retries_surface_the_final_error() {
     assert_eq!(
         events.last(),
         Some(&AutoRetryEvent::End {
+            exhausted: true,
             aborted: false,
             success: false,
             attempt: 3,
@@ -430,6 +432,7 @@ async fn stream_drop_retries_until_the_turn_completes() {
                     ..
                 },
                 AutoRetryEvent::End {
+                    exhausted: false,
                     aborted: false,
                     success: true,
                     attempt: 1,
@@ -481,6 +484,7 @@ async fn stream_drop_exhausts_retries_surfacing_the_class() {
     let events = events.lock().unwrap().clone();
     let final_error = match events.last() {
         Some(AutoRetryEvent::End {
+            exhausted: true,
             aborted: false,
             success: false,
             attempt: 3,
@@ -536,6 +540,7 @@ async fn permanent_failures_never_retry_but_disclose() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -585,6 +590,7 @@ async fn payment_failures_settle_once_with_the_disclosure() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -636,6 +642,7 @@ async fn safety_failures_are_permanent_never_retry_but_disclose() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -718,6 +725,7 @@ async fn cancelled_wait_aborts_with_retry_cancelled() {
     assert_eq!(
         events.lock().unwrap().last(),
         Some(&AutoRetryEvent::End {
+            exhausted: false,
             aborted: true,
             success: false,
             attempt: 1,
@@ -753,6 +761,7 @@ async fn aborted_signal_racing_failure_stops_aborted() {
     assert_eq!(
         *events.lock().unwrap(),
         vec![AutoRetryEvent::End {
+            exhausted: false,
             aborted: true,
             success: false,
             attempt: 0,
@@ -792,6 +801,7 @@ async fn an_aborted_retry_attempt_carries_cancellation_provenance() {
     assert_eq!(
         events.lock().unwrap().last(),
         Some(&AutoRetryEvent::End {
+            exhausted: false,
             aborted: true,
             success: true,
             attempt: 1,
@@ -838,6 +848,7 @@ async fn server_retry_after_over_cap_ends_the_loop() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -890,6 +901,7 @@ async fn disabled_policy_never_retries_but_discloses() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -959,6 +971,7 @@ async fn unsupported_tool_failures_surface_with_the_disclosure() {
     assert_eq!(
         events.lock().unwrap().as_slice(),
         &[AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -1014,6 +1027,7 @@ async fn an_auth_rejection_whose_recovery_ends_the_turn_never_retries() {
     assert_eq!(
         *events.lock().unwrap(),
         vec![AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 0,
@@ -1156,6 +1170,7 @@ async fn auth_401_after_transient_retry_still_refreshes_once_and_recovers() {
     assert_eq!(
         events[2],
         AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: true,
             attempt: 2,
@@ -1227,6 +1242,7 @@ async fn auth_401_refreshes_and_retries_when_max_retries_is_zero() {
         assert_eq!(
             events[1],
             AutoRetryEvent::End {
+                exhausted: false,
                 aborted: false,
                 success: true,
                 attempt: 1,
@@ -1284,6 +1300,7 @@ async fn auth_401_refreshes_and_retries_when_max_retries_is_zero() {
     assert_eq!(
         events[1],
         AutoRetryEvent::End {
+            exhausted: false,
             aborted: false,
             success: false,
             attempt: 1,
@@ -1410,6 +1427,10 @@ async fn persistent_empty_replies_fail_after_the_full_budget() {
     );
     assert!(matches!(
         events.lock().unwrap().last(),
-        Some(AutoRetryEvent::End { success: false, .. })
+        Some(AutoRetryEvent::End {
+            exhausted: true,
+            success: false,
+            ..
+        })
     ));
 }

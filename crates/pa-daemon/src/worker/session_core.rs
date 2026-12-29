@@ -35,6 +35,7 @@ pub(crate) struct SessionCore {
     pub(crate) cwd: String,
     pub(crate) steering: VecDeque<QueuedItem>,
     pub(crate) follow_up: VecDeque<QueuedItem>,
+    pub(super) pending_input: Option<super::queue::PendingInput>,
     pub(crate) busy: bool,
     pub(crate) created: bool,
     pub(crate) attached_client_ids: Vec<String>,
@@ -132,6 +133,11 @@ pub(crate) struct SessionCore {
     pub(crate) abort_suspended_queue: bool,
     /// Only explicit `resume_queue` clears an uncertain worker recovery.
     pub(crate) recovery_review_required: bool,
+    /// A released review cannot authorize a later failure of the same queue.
+    pub(crate) recovery_review_epoch: u64,
+    /// The live context may contain an unconfirmed user row. Even if cancellation
+    /// withdrew every replayable row, only a fresh worker can verify the file.
+    pub(super) input_reopen_required: bool,
     /// Restored next-turn rows (TS `_pendingNextTurnMessages`,
     /// `restore_next_turn`): delivered as prefix rows with the next turn.
     pub(crate) pending_next_turn: Vec<Value>,
@@ -251,6 +257,9 @@ impl SessionCore {
             queued_input_suspended: false,
             abort_suspended_queue: false,
             recovery_review_required: false,
+            recovery_review_epoch: 0,
+            input_reopen_required: false,
+            pending_input: None,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,

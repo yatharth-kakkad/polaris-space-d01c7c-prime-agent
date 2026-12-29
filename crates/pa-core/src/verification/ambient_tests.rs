@@ -18,6 +18,37 @@ fn observe_command(
 }
 
 #[test]
+fn resumed_pre_edit_assertions_resolve_only_the_matching_failure() {
+    let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+    let failed = driver
+        .observe_repl_execution(
+            "assert ready()",
+            "AssertionError",
+            &json!({"probe": "ready", "passed": false}),
+            /*is_error*/ true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let mut resumed =
+        VerificationDriver::from_persisted(Some(failed), /*is_coordinator*/ true);
+    for probe in ["other", "ready"] {
+        let result = resumed
+            .observe_repl_execution(
+                &format!("assert {probe}()"),
+                "",
+                &json!({"probe": probe, "passed": true}),
+                /*is_error*/ false,
+                None,
+            )
+            .unwrap();
+        assert_eq!(result.is_some(), probe == "ready");
+    }
+    let state = resumed.current().unwrap();
+    assert_eq!((state.counts.total, state.counts.passed), (1, 1));
+}
+
+#[test]
 fn independent_ambient_failures_require_matching_passes() {
     let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
     driver.observe_file_writes(&["a.rs".into()], None).unwrap();
@@ -91,6 +122,74 @@ fn waived_ambient_slot_does_not_hide_new_failures() {
     observe_command(&mut driver, "B", /*passed*/ true).unwrap();
     assert_eq!(driver.current().unwrap().obligations[0], waived);
     assert!(driver.open_obligation_summary().is_none());
+}
+
+fn full_ledger_with_one_pass() -> VerificationDriver {
+    let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+    for n in 1..VERIFICATION_MAX_OBLIGATIONS {
+        driver
+            .declare(&json!({"id": n.to_string(), "statement":"check"}), None)
+            .unwrap();
+    }
+    driver
+        .observe_repl_execution(
+            "await bash(command)",
+            "",
+            &json!({"probe":"A", "passed":true, "runner":true}),
+            /*is_error*/ false,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    driver
+}
+
+#[test]
+fn a_named_contract_can_reuse_a_completed_unwatched_pass_at_capacity() {
+    let mut driver = full_ledger_with_one_pass();
+    let mut locked = driver.current().unwrap().obligations;
+    locked.pop().unwrap();
+    let new = json!({"id":"build", "statement":"build succeeds"});
+    driver.declare(&new, None).unwrap();
+    let mut state = driver.current().unwrap();
+    assert_eq!(state.obligations.pop().unwrap().id, "build");
+    assert_eq!(state.obligations, locked);
+}
+
+#[test]
+fn a_new_failure_can_reuse_a_completed_unwatched_pass_at_capacity() {
+    let mut driver = full_ledger_with_one_pass();
+    observe_command(&mut driver, "B", /*passed*/ false).unwrap();
+    assert!(observe_command(&mut driver, "B", /*passed*/ false).is_none());
+    let state = driver.current().unwrap();
+    assert_eq!(state.counts.failed, 1);
+    assert!(!ambient_overflow(&state));
+    assert!(driver
+        .declare(&json!({"id":"build", "statement":"build succeeds"}), None)
+        .is_err());
+}
+
+#[test]
+fn a_full_ledger_preserves_watched_passes_until_refresh() {
+    for passed in ["B", "A"] {
+        let mut driver = VerificationDriver::new(/*is_coordinator*/ true);
+        for n in 2..VERIFICATION_MAX_OBLIGATIONS {
+            driver
+                .declare(&json!({"id": n.to_string(), "statement":"check"}), None)
+                .unwrap();
+        }
+        driver.observe_file_writes(&["f.py".into()], None).unwrap();
+        for probe in ["A", "B"] {
+            observe_command(&mut driver, probe, /*passed*/ false).unwrap();
+        }
+        observe_command(&mut driver, passed, /*passed*/ true).unwrap();
+        // An external write may not be discovered until the next watch refresh.
+        let full = driver.current().unwrap();
+        observe_command(&mut driver, "C", /*passed*/ false).unwrap();
+        let overflow = driver.current().unwrap();
+        assert_eq!(overflow.obligations, full.obligations);
+        assert!(ambient_overflow(&overflow));
+    }
 }
 
 #[test]

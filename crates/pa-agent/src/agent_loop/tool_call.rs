@@ -6,9 +6,9 @@ use std::sync::Arc;
 
 use crate::abort::{is_abort_error, AbortSignal};
 use crate::types::{
-    AfterToolCallContext, AgentContext, AgentEvent, AgentMessage, AgentToolResult,
-    AgentToolUpdateCallback, AssistantMessage, BeforeToolCallContext, Message, ToolCall,
-    ToolProgressCadence, ToolResultMessage, UserContent, UserMessage,
+    AfterToolCallContext, AgentContext, AgentEvent, AgentMessage, AgentToolFailure,
+    AgentToolResult, AgentToolUpdateCallback, AssistantMessage, BeforeToolCallContext, Message,
+    ToolCall, ToolProgressCadence, ToolResultMessage, UserContent, UserMessage,
 };
 
 use super::abort::race_with_abort;
@@ -236,7 +236,10 @@ pub(crate) async fn execute_prepared_tool_call(
             )
             .await;
             ExecutedToolCallOutcome {
-                result: error_tool_result(signal, &error, elapsed_ms),
+                result: match error.downcast::<AgentToolFailure>() {
+                    Ok(AgentToolFailure(result)) => result,
+                    Err(error) => error_tool_result(signal, &error, elapsed_ms),
+                },
                 is_error: true,
             }
         }

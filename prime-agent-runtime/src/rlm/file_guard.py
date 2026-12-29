@@ -156,8 +156,8 @@ def _record_write_path_locked(canonical: str) -> None:
         return
     # A second write to a coalesced path still invalidates an in-flight check.
     _write_generation += 1
-    if canonical in _pending_write_paths:
-        return
+    # The host keeps the most recently written paths, not their first occurrences.
+    _pending_write_paths.pop(canonical, None)
     if len(_pending_write_paths) >= MAX_ACTIVITY_ITEMS:
         return
     _pending_write_paths[canonical] = None
