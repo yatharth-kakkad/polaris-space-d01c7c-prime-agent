@@ -1202,6 +1202,34 @@ def _non_empty_str_arg(value: Any, name: str) -> str:
     return value.strip()
 
 
+_RESULT_READ_LIMIT = 12_288
+
+
+class _RLMResultsNamespace:
+    async def read(self, reference: str, start: int = 0, limit: int = _RESULT_READ_LIMIT) -> str:
+        """Return a character slice of a result from this session, without printing it.
+
+        ``start`` and ``limit`` count Unicode characters; ``limit`` is at most
+        12,288. For example, ``await rlm.results.read(reference, start=12288,
+        limit=12288)`` reads the next page.
+        """
+        if not isinstance(reference, str):
+            raise TypeError("reference must be a string")
+        if len(reference) != 32 or any(ch not in "0123456789abcdef" for ch in reference):
+            raise ValueError("reference must be a 32-character lowercase hexadecimal string")
+        for name, value, maximum in (("start", start, 2**63 - 1), ("limit", limit, _RESULT_READ_LIMIT)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
+            if not 0 <= value <= maximum:
+                raise ValueError(f"{name} must be between 0 and {maximum}")
+
+        reply = await host_request("result_read", {"reference": reference, "start": start, "limit": limit})
+        text = reply.get("text") if isinstance(reply, dict) else None
+        if not isinstance(text, str) or len(text) > limit:
+            raise RuntimeError("result_read returned invalid text")
+        return text
+
+
 class _RLMSessionNamespace:
     """Session transcript and model controls: ``await rlm.session.messages()``, ``get_model()``, ``set_model()``."""
 
@@ -1332,6 +1360,7 @@ async def _read_transcript(
 class _RLMNamespace:
     harness = _harness_state
     session = _RLMSessionNamespace()
+    results = _RLMResultsNamespace()
     get_harness_state = staticmethod(get_harness_state)
 
     async def spawn(
@@ -1464,6 +1493,7 @@ class _RLMNamespace:
 rlm = _RLMNamespace()
 harness = _harness_state
 factory = rlm.factory
+results = rlm.results
 
 
 class _NotCallableModule(types.ModuleType):
@@ -1512,6 +1542,7 @@ __all__ = [
     "persistent_shells",
     "plan",
     "query",
+    "results",
     "sandbox",
     "verify",
     "progress_note",

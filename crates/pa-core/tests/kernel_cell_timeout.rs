@@ -384,6 +384,80 @@ async fn a_cell_past_its_wait_budget_auto_backgrounds_and_the_turn_continues() {
     assert!(outcome.result.stdout.contains("after"), "{outcome:?}");
 }
 
+/// The assignment leaves the cell status ok with no result text. Only the
+/// terminal check can tell the verifier this detached command failed.
+#[tokio::test]
+async fn a_detached_runner_failure_is_recorded_before_the_completion_notice() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let run = run_cells(
+        &kernel_python,
+        Embedding::DaemonWorker,
+        vec![
+            ("call-1", json!({ "code": "import asyncio\ngate = asyncio.Event()" })),
+            (
+                "call-2",
+                json!({
+                    "code": "await gate.wait()\nr = await bash('python3 -m unittest missing_test_for_detached_cell')",
+                    "timeout": 1
+                }),
+            ),
+            ("call-3", json!({ "code": "gate.set()" })),
+        ],
+    )
+    .await;
+
+    let outcome = background_outcome(&run.outcomes).await;
+    assert_eq!(
+        outcome.result.status,
+        pa_core::kernel::shared::ExecuteStatus::Ok
+    );
+    let state = run
+        .engine
+        .verification_driver
+        .lock()
+        .await
+        .current()
+        .expect("detached failure");
+    assert_eq!(state.counts.failed, 1);
+}
+
+/// A result belongs to the execution's branch, not the active one at delivery.
+#[tokio::test]
+async fn an_old_detached_failure_does_not_modify_a_replacement_branch() {
+    let Some(kernel_python) = kernel_python() else {
+        return;
+    };
+    let run = run_cells(&kernel_python, Embedding::DaemonWorker, vec![
+        ("before", json!({"code":"import asyncio\ngate = asyncio.Event()"})),
+        ("wait", json!({"code":"await gate.wait()\nr = await bash('python3 -m unittest absent_on_old_branch')", "timeout":1})),
+    ]).await;
+    run.engine
+        .session
+        .rebuild_branch_context(Vec::new())
+        .await
+        .unwrap();
+    run.provider.push_tool_call_turn(
+        None,
+        vec![("release", "python_repl", json!({"code":"gate.set()"}))],
+    );
+    run.provider.push_text_turn("Released.");
+    run.prompt("release").await;
+    let outcome = background_outcome(&run.outcomes).await;
+    assert_eq!(
+        outcome.result.status,
+        pa_core::kernel::shared::ExecuteStatus::Ok
+    );
+    assert!(run
+        .engine
+        .verification_driver
+        .lock()
+        .await
+        .current()
+        .is_none());
+}
+
 /// A backgrounded cell waiting at an await point no longer locks the kernel:
 /// the next cell runs at once beside it, and the backgrounded cell's
 /// `[cell-done]` notice still carries its output tail.

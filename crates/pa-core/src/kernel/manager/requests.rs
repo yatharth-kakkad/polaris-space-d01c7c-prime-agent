@@ -3,6 +3,8 @@
 
 use std::sync::atomic::Ordering;
 
+use crate::kernel::shared::{failed_runner, report_late_checks};
+
 use super::{
     anyhow, json, lock, merge_signals, oneshot, AbortSignal, ActiveExecution, Admission, Arc,
     AsyncWriteExt, AtomicBool, Duration, ExecBuffers, ExecuteOptions, ExecuteResult, ExecuteStatus,
@@ -392,6 +394,11 @@ impl ReplKernelManager {
         let on_stream = Mutex::new(opts.on_stream.take());
         let execution = Arc::new(ActiveExecution {
             request_id: request_id.clone(),
+            late_checks: if namespace_code && !opts.internal && !opts.runtime_bootstrap {
+                self.inner.options.host_handlers.late_checks()
+            } else {
+                None
+            },
             started,
             max_chars,
             namespace_code,
@@ -707,6 +714,7 @@ impl ReplKernelManager {
                     let shown = (early.result.stdout.len(), early.result.stderr.len());
                     let at_detach = self.inner.foreground_successes.load(Ordering::SeqCst);
                     let completion = execution.opts.on_background_cell.clone();
+                    let on_late_checks = execution.late_checks.clone();
                     let detached_execution = Arc::clone(&execution);
                     let inner = Arc::downgrade(&self.inner);
                     tokio::spawn(async move {
@@ -719,7 +727,39 @@ impl ReplKernelManager {
                             Err(_) => Err(anyhow!("Kernel has been shut down")),
                         };
                         let mut result = match settled {
-                            Ok(settled) => settled.result,
+                            Ok(settled) => {
+                                // Before the notice or stop acknowledgement, retain failures
+                                // from the terminal frame. A late pass never earns credit.
+                                if let (Some(handler), Some(fields)) =
+                                    (on_late_checks, settled.done_fields)
+                                {
+                                    let failures: Vec<_> = fields["commands"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .take(64) // Runtime cap on terminal command records.
+                                        .filter(|cmd| cmd["runner"].as_bool() == Some(true))
+                                        .filter_map(|cmd| {
+                                            failed_runner(&cmd["probe"], &cmd["exitCode"])
+                                        })
+                                        .collect();
+                                    // The aggregate may just be a cancelled cell after a
+                                    // successful runner. Only a typed assertion can add a
+                                    // separate failure when there are runner records.
+                                    let has_runner =
+                                        fields["commands"].as_array().is_some_and(|cmds| {
+                                            cmds.iter().any(|cmd| cmd["runner"] == true)
+                                        });
+                                    let assertion = if has_runner {
+                                        "assertionCheck"
+                                    } else {
+                                        "check"
+                                    };
+                                    report_late_checks(handler, failures, fields.get(assertion))
+                                        .await;
+                                }
+                                settled.result
+                            }
                             Err(error) => {
                                 // The kernel ended without settling the cell
                                 // (teardown, crash, restart): the terminal

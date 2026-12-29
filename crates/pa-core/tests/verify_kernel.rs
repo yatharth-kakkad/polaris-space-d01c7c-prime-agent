@@ -18,11 +18,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pa_agent::scripted::{tool_call_turn_steps, ScriptedProvider, ScriptedTurn};
+use pa_agent::scripted::ScriptedProvider;
 use pa_core::session::manager::SessionManager;
-use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
+use pa_core::session_engine::engine::{create_session, SessionEngine, SessionEngineConfig};
 use pa_core::session_engine::PromptOptions;
+use pa_types::verification::{ObligationStatus, SessionVerificationState};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn kernel_python() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PA_CORE_KERNEL_PYTHON") {
@@ -111,11 +113,19 @@ fn registry_model() -> pa_types::ai::Model {
     .expect("faux registry model")
 }
 
-#[tokio::test]
-async fn real_kernel_verify_roundtrip_blocks_substitution_and_tracks_staleness() {
-    let Some(python) = kernel_python() else {
-        return;
-    };
+struct Kernel {
+    engine: SessionEngine,
+    provider: Arc<ScriptedProvider>,
+    temp: tempfile::TempDir,
+    _env: EnvOverride,
+    _env_lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+async fn kernel() -> Option<Kernel> {
+    // Each real kernel needs its process-wide env overrides until shutdown.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let env_lock = ENV.lock().await;
+    let python = kernel_python()?;
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -130,13 +140,28 @@ async fn real_kernel_verify_roundtrip_blocks_substitution_and_tracks_staleness()
     let cwd = temp.path().join("work");
     std::fs::create_dir_all(&cwd).expect("work");
     std::fs::write(cwd.join("calc.py"), "VALUE = 5\n").expect("write calc.py");
+    // run_path reads source directly, even for same-size edits within one second.
+    std::fs::write(
+        cwd.join("test_calc.py"),
+        r#"import unittest
+from runpy import run_path
+
+class Checks(unittest.TestCase):
+    def test_a(self):
+        self.assertTrue(run_path("calc.py")["a"])
+
+    def test_b(self):
+        self.assertTrue(run_path("calc.py")["b"])
+"#,
+    )
+    .expect("write test_calc.py");
 
     let prev_pythonpath = std::env::var("PYTHONPATH").ok();
     let merged_pythonpath = match prev_pythonpath {
         Some(prev) if !prev.is_empty() => format!("{}:{prev}", runtime_src.display()),
         _ => runtime_src.display().to_string(),
     };
-    let _env = EnvOverride::apply(&[
+    let env = EnvOverride::apply(&[
         (
             "PRIME_AGENT_KERNEL_PYTHON",
             Some(python.display().to_string()),
@@ -150,6 +175,78 @@ async fn real_kernel_verify_roundtrip_blocks_substitution_and_tracks_staleness()
     let mut session = SessionManager::in_memory(&cwd);
     session.materialize_session_file(Some(sessions_dir));
 
+    let model = scripted_model();
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+
+    let engine = create_session(SessionEngineConfig {
+        cell_wake: None,
+        on_background_cell: None,
+        on_late_sent_agent_message: None,
+        board_post_hook: None,
+        semantic_edges: None,
+        cron_store: None,
+        queued_steering_probe: None,
+        should_stop_after_turn: None,
+        image_model_router: None,
+        steering_mode: None,
+        follow_up_mode: None,
+        cwd,
+        agent_dir,
+        model: Some(model),
+        thinking_level: None,
+        subagent_effort: None,
+        stream_fn: Some(provider.stream_fn()),
+        tools: Vec::new(),
+        custom_system_prompt: None,
+        prompt_guidelines: Vec::new(),
+        session_manager: Some(session),
+        extra_host_handlers: None,
+        conversation_log_path: None,
+        additional_skill_paths: Vec::new(),
+        additional_prompt_paths: Vec::new(),
+        extra_builtin_skill_overrides: Vec::new(),
+        initial_skill_triggers: Vec::new(),
+        rlm_subagent_host: None,
+        usage_store: None,
+        inbox: None,
+        progress_note_emit: None,
+        rlm_depth: None,
+        factory_child: false,
+        refine_child: false,
+        factory_contract: None,
+        daemonless: true,
+        telemetry: None,
+        model_info: Some(registry_model()),
+        mcp_manager: None,
+        kernel_ready_gate: None,
+        prewarm_ipython_kernel: None,
+        on_background_work_settled: None,
+        on_file_activity: None,
+        pending_file_shifts: None,
+        plan_driver: None,
+        plan_mutation_hook: None,
+        bash_notice_wake: None,
+        queued_goal_context_purge: None,
+    })
+    .await
+    .expect("create_session");
+    Some(Kernel {
+        engine,
+        provider,
+        temp,
+        _env: env,
+        _env_lock: env_lock,
+    })
+}
+
+#[tokio::test]
+async fn real_kernel_verify_roundtrip_blocks_substitution_and_tracks_staleness() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let Kernel {
+        engine, provider, ..
+    } = &kernel;
     let cell_code = r#"
 import pathlib
 from rlm import file_guard
@@ -211,68 +308,11 @@ p_clean = await rlm.plan.done(2)
 assert "warnings" not in p_clean, p_clean
 print("VERIFY_KERNEL_E2E_OK")
 "#;
-
-    let model = scripted_model();
-    let provider = Arc::new(ScriptedProvider::new(model.clone()));
-    provider.push_turn(ScriptedTurn::Events(tool_call_turn_steps(
-        &model,
+    provider.push_tool_call_turn(
         Some("exercising rlm.verify"),
         vec![("call-verify-1", "python_repl", json!({ "code": cell_code }))],
-    )));
+    );
     provider.push_text_turn("All verification checks completed.");
-
-    let engine = create_session(SessionEngineConfig {
-        cell_wake: None,
-        on_background_cell: None,
-        on_late_sent_agent_message: None,
-        board_post_hook: None,
-        semantic_edges: None,
-        cron_store: None,
-        queued_steering_probe: None,
-        should_stop_after_turn: None,
-        image_model_router: None,
-        steering_mode: None,
-        follow_up_mode: None,
-        cwd,
-        agent_dir,
-        model: Some(model),
-        thinking_level: None,
-        subagent_effort: None,
-        stream_fn: Some(provider.stream_fn()),
-        tools: Vec::new(),
-        custom_system_prompt: None,
-        prompt_guidelines: Vec::new(),
-        session_manager: Some(session),
-        extra_host_handlers: None,
-        conversation_log_path: None,
-        additional_skill_paths: Vec::new(),
-        additional_prompt_paths: Vec::new(),
-        extra_builtin_skill_overrides: Vec::new(),
-        initial_skill_triggers: Vec::new(),
-        rlm_subagent_host: None,
-        usage_store: None,
-        inbox: None,
-        progress_note_emit: None,
-        rlm_depth: None,
-        factory_child: false,
-        refine_child: false,
-        factory_contract: None,
-        daemonless: true,
-        telemetry: None,
-        model_info: Some(registry_model()),
-        mcp_manager: None,
-        kernel_ready_gate: None,
-        prewarm_ipython_kernel: None,
-        on_background_work_settled: None,
-        on_file_activity: None,
-        pending_file_shifts: None,
-        plan_driver: None,
-        plan_mutation_hook: None,
-        bash_notice_wake: None,
-        queued_goal_context_purge: None,
-    })
-    .await
-    .expect("create_session");
 
     let outcome = engine
         .prompt("run verify e2e", PromptOptions::default())
@@ -364,4 +404,280 @@ print("VERIFY_KERNEL_E2E_OK")
             && o.status == pa_types::verification::ObligationStatus::Failed
     }));
     assert_eq!(provider.calls().len() - requests.len(), 2);
+}
+
+const CHECK_A: &str = "python3 -m unittest test_calc.Checks.test_a";
+const CHECK_B: &str = "python3 -m unittest test_calc.Checks.test_b";
+
+fn write_calc(source: &str) -> String {
+    format!("from pathlib import Path\nPath('calc.py').write_text('{source}')")
+}
+
+fn run_test(command: &str) -> String {
+    // A nonzero command exit is not a Python exception. Don't assert in the cell.
+    format!("result = await bash('{command}')\nprint(result.exit_code)")
+}
+
+fn status(kernel: &Kernel, state: &SessionVerificationState, command: &str) -> ObligationStatus {
+    let cwd = kernel.temp.path().join("work").canonicalize().unwrap();
+    let probe = hex::encode(Sha256::digest(format!("{}\0{command}", cwd.display())));
+    state
+        .obligations
+        .iter()
+        .find(|o| o.probe_hash.as_ref() == Some(&probe))
+        .unwrap_or_else(|| panic!("missing {command} in {state:?}"))
+        .status
+}
+
+impl Kernel {
+    async fn run_cells(
+        &self,
+        cells: &[(&str, &str, &str)],
+        gate: Option<&str>,
+    ) -> SessionVerificationState {
+        let before = self.provider.calls().len();
+        for &(id, code, _) in cells {
+            self.provider
+                .push_tool_call_turn(None, vec![(id, "python_repl", json!({ "code": code }))]);
+        }
+        self.provider.push_text_turn("Finished.");
+        if gate.is_some() {
+            self.provider
+                .push_text_turn("The check remains unresolved.");
+        }
+        self.engine
+            .prompt("update calc.py", PromptOptions::default())
+            .await
+            .unwrap();
+
+        let entries = serde_json::to_value(self.engine.session.entries().await).unwrap();
+        for &(id, _, stdout) in cells {
+            let result = entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| &entry["message"])
+                .find(|m| m["role"] == "toolResult" && m["toolCallId"] == id)
+                .unwrap_or_else(|| panic!("missing tool result for {id}"));
+            let details = &result["details"];
+            assert_eq!(details["status"], "ok", "{id}: {result}");
+            assert_eq!(
+                details["stdout"].as_str().unwrap_or_default().trim(),
+                stdout,
+                "{id}: {result}"
+            );
+        }
+        let state = self.engine.verification_driver.lock().await.current();
+        let requests = self.provider.calls();
+        assert_eq!(
+            requests.len() - before,
+            cells.len() + 1 + usize::from(gate.is_some()),
+            "{state:?}"
+        );
+        if let Some(expected) = gate {
+            let follow_up =
+                serde_json::to_string(requests.last().unwrap().messages.last().unwrap()).unwrap();
+            assert!(follow_up.contains(expected), "{follow_up}");
+        }
+        state.expect("ambient verification state")
+    }
+}
+
+#[tokio::test]
+async fn passing_one_runner_does_not_erase_another_failure() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let state = kernel
+        .run_cells(
+            &[
+                ("break", &write_calc("a = b = False"), ""),
+                ("fail-a", &run_test(CHECK_A), "1"),
+                ("fail-b", &run_test(CHECK_B), "1"),
+                ("fix-b", &write_calc("a, b = False, True"), ""),
+                ("pass-b", &run_test(CHECK_B), "0"),
+            ],
+            Some("failed"),
+        )
+        .await;
+    assert_eq!(
+        (
+            status(&kernel, &state, CHECK_A),
+            status(&kernel, &state, CHECK_B)
+        ),
+        (ObligationStatus::Failed, ObligationStatus::Passed)
+    );
+}
+
+#[tokio::test]
+async fn completed_failure_survives_an_unawaited_runner_in_the_same_cell() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let mixed = format!("{}\nother = bash('{CHECK_B}')", run_test(CHECK_A));
+    let state = kernel
+        .run_cells(
+            &[
+                ("edit", &write_calc("a, b = False, True"), ""),
+                ("mixed", &mixed, "1"),
+                ("drain", "print((await other).exit_code)", "0"),
+            ],
+            Some("failed"),
+        )
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Failed);
+    assert_eq!(state.counts.passed, 0);
+}
+
+#[tokio::test]
+async fn only_a_runner_after_the_last_same_cell_edit_can_verify_it() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let test = run_test(CHECK_A);
+    let broken = format!("{}\n{test}", write_calc("a = False"));
+    let fixed = format!("{}\n{test}", write_calc("a = True"));
+    let outdated = format!("{test}\n{}", write_calc("a = False"));
+    let state = kernel
+        .run_cells(&[("broken", &broken, "1")], Some("failed"))
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Failed);
+    let state = kernel
+        .run_cells(&[("fixed", &fixed, "0")], /*gate*/ None)
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Passed);
+    let state = kernel
+        .run_cells(&[("outdated", &outdated, "0")], Some("stale"))
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Stale);
+}
+
+#[tokio::test]
+async fn the_same_runner_in_a_different_workspace_cannot_clear_a_failure() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let setup = r"from pathlib import Path
+from contextlib import chdir
+Path('calc.py').write_text('a = False')
+Path('other').mkdir()
+Path('other/test_calc.py').write_text(Path('test_calc.py').read_text())
+Path('other/calc.py').write_text('a = True')";
+    let check =
+        format!("with chdir('other'): result = await bash('{CHECK_A}')\nprint(result.exit_code)");
+    let state = kernel
+        .run_cells(
+            &[
+                ("setup", setup, ""),
+                ("first", &run_test(CHECK_A), "1"),
+                ("elsewhere", &check, "0"),
+            ],
+            Some("failed"),
+        )
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_green_runner_cannot_hide_a_separate_assertion_failure() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let code = format!(
+        "{}\n{}\nassert result.exit_code == 1",
+        write_calc("a = True"),
+        run_test(CHECK_A)
+    );
+    kernel
+        .provider
+        .push_tool_call_turn(None, vec![("mixed", "python_repl", json!({"code":code}))]);
+    kernel.provider.push_text_turn("Done.");
+    kernel.provider.push_text_turn("The assertion failed.");
+    kernel
+        .engine
+        .prompt("test", PromptOptions::default())
+        .await
+        .unwrap();
+    let state = kernel
+        .engine
+        .verification_driver
+        .lock()
+        .await
+        .current()
+        .unwrap();
+    assert_eq!((state.counts.failed, state.counts.passed), (1, 0));
+    let entries = serde_json::to_value(kernel.engine.session.entries().await).unwrap();
+    let result = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["message"])
+        .find(|row| row["toolCallId"] == "mixed")
+        .unwrap();
+    assert_eq!(result["details"]["shellOutcomes"][0]["exitCode"], 0);
+    assert_eq!(
+        result["details"]["assertionCheck"]["probe"],
+        state.obligations[0].probe_hash.as_deref().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn changing_a_watched_artifact_outside_python_stales_the_passive_check() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let fixed = format!("{}\n{}", write_calc("a = True"), run_test(CHECK_A));
+    let state = kernel
+        .run_cells(
+            &[
+                ("fixed", &fixed, "0"),
+                (
+                    "external",
+                    "r = await bash('printf broken > calc.py')\nprint(r.exit_code)",
+                    "0",
+                ),
+                (
+                    "state",
+                    "print((await rlm.verify.status())['obligations'][0]['status'])",
+                    "stale",
+                ),
+            ],
+            Some("stale"),
+        )
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Stale);
+}
+
+#[tokio::test]
+async fn an_unfinished_rerun_or_a_later_shell_cannot_refresh_an_old_pass() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let fixed = format!("{}\n{}", write_calc("a = True"), run_test(CHECK_A));
+    let state = kernel
+        .run_cells(&[("fixed", &fixed, "0")], /*gate*/ None)
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Passed);
+    let rerun = format!("h = bash('{CHECK_A}')");
+    let state = kernel
+        .run_cells(
+            &[
+                ("launch", &rerun, ""),
+                ("drain", "print((await h).exit_code)", "0"),
+            ],
+            /*gate*/ None,
+        )
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Stale);
+    let mixed = format!(
+        "{}\nother = await bash('printf bad > calc.py')",
+        run_test(CHECK_A)
+    );
+    let state = kernel
+        .run_cells(
+            &[("rerun", &run_test(CHECK_A), "0"), ("mixed", &mixed, "0")],
+            /*gate*/ None,
+        )
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Stale);
 }

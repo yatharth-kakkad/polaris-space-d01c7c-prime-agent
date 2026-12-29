@@ -583,9 +583,25 @@ impl KernelExecutor for KernelManagerExecutor {
                 .await?;
             let mut cell = convert_execute_result(result.result);
             if cell.detached.is_none() {
-                cell.check = result
-                    .done_fields
-                    .and_then(|mut fields| fields.get_mut("check").map(serde_json::Value::take));
+                if let Some(serde_json::Value::Object(mut fields)) = result.done_fields {
+                    let mut receipt = fields
+                        .remove("check")
+                        .filter(serde_json::Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(commands) = fields.remove("commands") {
+                        receipt["shellOutcomes"] = commands;
+                    }
+                    if let Some(assertion) = fields.remove("assertionCheck") {
+                        receipt["assertionCheck"] = assertion;
+                    }
+                    if fields.get("commandsClipped").is_some_and(|v| v == true) {
+                        receipt["commandsClipped"] = serde_json::Value::Bool(true);
+                    }
+                    cell.check = receipt
+                        .as_object()
+                        .is_some_and(|obj| !obj.is_empty())
+                        .then_some(receipt);
+                }
             }
             Ok(cell)
         })

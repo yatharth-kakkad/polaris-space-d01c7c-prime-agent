@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use pa_agent::agent_loop::{AfterToolCallFn, BeforeToolCallFn};
+use pa_agent::agent_loop::BeforeToolCallFn;
 use pa_agent::types::{
     AfterToolCallContext, AfterToolCallResult, AgentMessage, BeforeToolCallContext,
     BeforeToolCallResult, Message, ShouldStopAfterTurnContext, ToolResultContent,
@@ -159,7 +159,8 @@ impl LoopGuard {
 
     /// Hook for `AgentOptions::after_tool_call`.
     #[must_use]
-    pub(crate) fn after_tool_call_hook(&self) -> AfterToolCallFn {
+    #[cfg(test)]
+    fn after_tool_call_hook(&self) -> pa_agent::agent_loop::AfterToolCallFn {
         let guard = self.clone();
         Arc::new(move |context, _signal| {
             let guard = guard.clone();

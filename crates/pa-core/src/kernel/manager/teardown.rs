@@ -168,7 +168,7 @@ impl Inner {
             let had_awaited_snapshot = g
                 .background_bash_handles
                 .values()
-                .any(|activity| activity.awaited_snapshot);
+                .any(|(activity, _)| activity.awaited_snapshot);
             let had_background_work = !g.background_bash_handles.is_empty();
             g.background_bash_handles.clear();
             g.pending_background_output.clear();

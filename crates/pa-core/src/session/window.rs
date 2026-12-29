@@ -151,6 +151,126 @@ struct ContentMetadata {
     kind: String,
 }
 
+/// Read the latest verification state on the persisted active branch without
+/// opening a mutable session or writing a window cache. A clear or absent state
+/// is `Ok(None)`; an unreadable or ambiguous ancestry is an error.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read as a stable, supported session.
+pub(crate) fn read_verification_state(
+    path: &Path,
+) -> anyhow::Result<Option<pa_types::verification::SessionVerificationState>> {
+    use std::io::BufRead;
+
+    use anyhow::{bail, Context};
+
+    // Bound the ID index independently of the number and size of file rows.
+    const MAX_SCANNED_IDS: usize = 1_000_000;
+    const MAX_SCANNED_ID_BYTES: usize = 16 * 1024 * 1024;
+
+    if !cfg!(unix) {
+        bail!("cannot certify a session file generation on this platform");
+    }
+    if !std::fs::metadata(path)?.is_file() {
+        bail!("session path is not a regular file");
+    }
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        bail!("session file is not a nonempty regular file");
+    }
+    let generation = Generation::of(&metadata);
+    {
+        let mut line = String::new();
+        std::io::BufReader::new(&mut file).read_line(&mut line)?;
+        let FileEntry::Header { header } = serde_json::from_str(&line)? else {
+            bail!("session file has an invalid header");
+        };
+        if header.version != Some(super::CURRENT_SESSION_VERSION) {
+            bail!("session file version cannot be read without migration");
+        }
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    if last[0] != b'\n' {
+        bail!("session file has an incomplete final row");
+    }
+    let mut reader = ReverseLines {
+        file,
+        position: metadata.len(),
+        pending: Vec::new(),
+        reads: WindowReadStats::default(),
+        line_start: 0,
+    };
+    let mut expected: Option<String> = None;
+    let mut seen = HashSet::new();
+    let mut seen_bytes = 0usize;
+    let state = loop {
+        let line = reader
+            .next()?
+            .context("session ancestry ends before its root")?;
+        // This lookup needs no read-range history; keep it bounded by one row.
+        reader.reads.jsonl_ranges.clear();
+        let meta: Envelope = serde_json::from_slice(&line)?;
+        if meta.kind == "session" {
+            if reader.line_start != 0 || expected.is_some() {
+                bail!("session ancestry is incomplete or ambiguous");
+            }
+            break None;
+        }
+        let id = meta.id.as_deref().context("session row has no id")?;
+        seen_bytes = seen_bytes
+            .checked_add(id.len())
+            .context("session ancestry id size overflow")?;
+        if seen.len() >= MAX_SCANNED_IDS || seen_bytes > MAX_SCANNED_ID_BYTES {
+            bail!("session ancestry exceeds the read limit");
+        }
+        if !seen.insert(id.to_owned()) {
+            bail!("session ancestry contains duplicate ids");
+        }
+        if expected.as_deref().is_some_and(|expected| expected != id) {
+            continue;
+        }
+        if meta
+            .parent_id
+            .as_ref()
+            .is_some_and(|parent| seen.contains(parent))
+        {
+            bail!("session ancestry has a forward or cyclic parent");
+        }
+        if meta.kind == "custom"
+            && meta.custom_type.as_deref()
+                == Some(pa_types::verification::VERIFICATION_STATE_CUSTOM_TYPE)
+        {
+            let FileEntry::Custom { payload, .. } = serde_json::from_slice(&line)? else {
+                bail!("invalid verification state row");
+            };
+            let data = payload.data.context("verification state has no data")?;
+            if data.get("state").is_none() {
+                bail!("verification state has no state field");
+            }
+            let persisted = crate::verification::parse_persisted_verification_state(&data)
+                .context("invalid persisted verification state")?;
+            if persisted.state.as_ref().is_some_and(|state| {
+                state.schema != pa_types::verification::VERIFICATION_SCHEMA_VERSION
+            }) {
+                bail!("unsupported verification state schema");
+            }
+            break persisted.state;
+        }
+        match meta.parent_id {
+            Some(parent) => expected = Some(parent),
+            None => break None,
+        }
+    };
+    if !generation.valid(&reader.file, path)? {
+        bail!("session file changed while reading verification state");
+    }
+    Ok(state)
+}
+
 /// Whole-branch accounting older than the retained suffix.
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct WindowStats {

@@ -181,6 +181,13 @@ impl Event {
     }
 }
 
+/// Verification exits go directly to the owning manager, never through the
+/// display or host-request surfaces available to user code.
+pub(crate) enum KernelEvent {
+    Standard(Event),
+    VerifyExit { id: String, data: Value },
+}
+
 /// Parse one protocol line into an event, or explain why the frame is invalid.
 ///
 /// `done` and `host_request` route strictly by non-empty string id: silently
@@ -191,6 +198,13 @@ impl Event {
 /// Returns a human-readable error string when the line is not valid JSON, not a
 /// JSON object, names an unknown event, or frames an id-less frame.
 pub fn parse_event(line: &str) -> Result<Event, String> {
+    match parse_kernel_event(line)? {
+        KernelEvent::Standard(event) => Ok(event),
+        KernelEvent::VerifyExit { .. } => Err("private verification event".to_owned()),
+    }
+}
+
+pub(super) fn parse_kernel_event(line: &str) -> Result<KernelEvent, String> {
     let mut value: Value = serde_json::from_str(line)
         .map_err(|_| format!("unparseable protocol line: {}", clip(line)))?;
     // `display` and `host_request` carry bulk `data` payloads (attachments, agent messages); move
@@ -200,7 +214,7 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
         Some(map)
             if matches!(
                 map.get("event").and_then(Value::as_str),
-                Some("display" | "host_request")
+                Some("display" | "host_request" | "verify_exit")
             ) =>
         {
             map.remove("data").unwrap_or(Value::Null)
@@ -214,13 +228,6 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
         .get("event")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("unknown protocol event: {}", clip(line)))?;
-    let known = matches!(
-        kind,
-        "ready" | "stdout" | "stderr" | "result" | "display" | "host_request" | "error" | "done"
-    );
-    if !known {
-        return Err(format!("unknown protocol event: {}", clip(line)));
-    }
     let id =
         |key: &str| -> Option<String> { obj.get(key).and_then(Value::as_str).map(str::to_string) };
     match kind {
@@ -250,6 +257,15 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
             Ok(Event::Result { id, text })
         }
         "display" => Ok(Event::Display { id: id("id"), data }),
+        "verify_exit" => {
+            let id = id("id")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "verify_exit frame without id".to_owned())?;
+            if !data.is_object() {
+                return Err("verify_exit frame without data".to_owned());
+            }
+            return Ok(KernelEvent::VerifyExit { id, data });
+        }
         "host_request" => {
             let rid =
                 id("id").ok_or_else(|| format!("host_request frame without id: {}", clip(line)))?;
@@ -282,8 +298,9 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
             let id = id("id").ok_or_else(|| format!("done frame without id: {}", clip(line)))?;
             Ok(Event::Done { id, fields: value })
         }
-        _ => unreachable!("kind validated above"),
+        _ => Err(format!("unknown protocol event: {}", clip(line))),
     }
+    .map(KernelEvent::Standard)
 }
 
 fn clip(line: &str) -> &str {
@@ -324,6 +341,18 @@ mod tests {
     #[test]
     fn host_request_requires_id() {
         assert!(parse_event(r#"{"event":"host_request","data":{}}"#).is_err());
+    }
+
+    #[test]
+    fn verify_exit_requires_a_cell_and_a_private_payload() {
+        for line in [
+            r#"{"event":"verify_exit","id":"","data":{}}"#,
+            r#"{"event":"verify_exit","id":null,"data":{}}"#,
+            r#"{"event":"verify_exit","id":"cell"}"#,
+        ] {
+            assert!(parse_kernel_event(line).is_err());
+        }
+        assert!(parse_event(r#"{"event":"verify_exit","id":"cell","data":{}}"#).is_err());
     }
 
     #[test]

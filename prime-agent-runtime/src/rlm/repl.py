@@ -35,6 +35,7 @@ import types
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 from . import file_guard
@@ -85,14 +86,19 @@ _loop: asyncio.AbstractEventLoop | None = None
 _serve_task: asyncio.Task[Any] | None = None
 
 
-# Deliberately recognize only direct test runners. A pipeline's exit status
-# can belong to a formatter rather than the test, so don't infer a pass there.
+# Only simple direct runners and a literal `cd ... &&` prefix. Shell syntax,
+# including a second line, can make a different command own the final status.
 _TEST_COMMAND = re.compile(
-    r"(?:cd\s+[^;&|\n]+?\s*&&\s*)?(?:uv run )?"
+    r"(?:cd[ \t]+(?:[\w./:~+-]+|([\"'])[\w./:~+ -]+\1)[ \t]*&&[ \t]*)?(?:uv run )?"
     r"(?:pytest|python(?:3(?:\.\d+)?)? -m (?:pytest|unittest)|cargo test|go test|"
-    r"npm test|pnpm test|make test|ctest|lake build|lean)(?:\s+[^;&|`$\n]*)?"
+    r"npm test|pnpm test|make test|ctest|lake build|lean)(?:[ \t][\w./:=+@,\t -]*)?"
 )
-_DRY_RUN = re.compile(r"(?:^|\s)(?:--(?:no-run|collect-only|dry-run|help|list|version)|-h)(?:\s|$)")
+_DRY_RUN = re.compile(
+    r"(?:^|\s)(?:--(?:no-run|co|collect-?only|dry-run|help|list|version|show-only|"
+    r"setup-plan|fixtures(?:-per-test)?|markers|just-print|recon|question|touch)|-[hVN])(?:[\s=]|$)"
+    r"|\bmake test\b.*\s-[a-zA-Z]*[nqt]|\bgo test\b.*\s-(?:n|c|list)(?:[\s=]|$)"
+)
+_MAX_COMMANDS = 64
 
 
 def _constant_truth(node: ast.expr) -> bool | None:
@@ -143,6 +149,15 @@ def _constant_expression(node: ast.expr) -> bool:
     return all(_constant_expression(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
 
+@dataclass
+class _Command:
+    probe: str
+    runner: bool
+    generation: int
+    exit_code: int | None = None
+    output_digest: str | None = None
+
+
 class _CellExecution:
     def __init__(self, *, capture_output: bool = True) -> None:
         self.finished = asyncio.Event()
@@ -155,27 +170,64 @@ class _CellExecution:
         self.stderr_chunks: list[str] = []
         self.stderr_buffered = 0
         self.stderr_chars = 0
-        self.checks: dict[str, tuple[str, int | None]] = {}
+        self.commands: dict[str, _Command] = {}
+        self.commands_clipped = False
+        self.runner_digest = None
         self.assertion: str | None = None
+        self.assertion_lines: set[int] = set()
+        self.assertion_failed = False
         self.assertion_can_verify = False
-        self.used_inference = False
+        self.external_verdict = False
 
-    def check_result(self, status: str) -> dict[str, Any] | None:
-        # Only commands started AND awaited in this cell qualify. Never credit a
-        # later cell for reading an old handle, even if it now reports success.
-        if self.checks:
-            if any(code is None for _, code in self.checks.values()):
-                return None
-            probe = "\n".join(cmd for cmd, _ in self.checks.values())
-            passed = all(code == 0 for _, code in self.checks.values())
-        elif self.assertion and not self.used_inference and (status != "ok" or self.assertion_can_verify):
-            probe, passed = self.assertion, True
+    def add_evidence(self, done: dict[str, Any], generation: int | None) -> None:
+        commands = list(self.commands.values())
+        if commands:
+            done["commands"] = [
+                {
+                    "probe": cmd.probe,
+                    "runner": cmd.runner,
+                    "exitCode": cmd.exit_code,
+                    "fresh": cmd.generation == generation,
+                    **({"outputDigest": cmd.output_digest} if cmd.output_digest else {}),
+                }
+                for cmd in commands
+            ]
+        if self.commands_clipped:
+            done["commandsClipped"] = True
+
+        # A pending, stale or foreign handle cannot certify the cell, but must
+        # not erase a completed failure from the legacy aggregate either.
+        failed = any(cmd.exit_code not in (None, 0) for cmd in commands)
+        incomplete = generation is None or self.commands_clipped or any(
+            cmd.exit_code is None or cmd.generation != generation for cmd in commands
+        )
+        ok = done["status"] == "ok"
+        passed = ok and not failed and not incomplete
+        if self.runner_digest is not None and (passed or failed):
+            done["check"] = {"passed": passed, "probe": self.runner_digest.hexdigest()}
+
+        # An external verdict cannot supply success. It cannot erase a
+        # directly observed failed assertion in the same cell either.
+        if not self.assertion or (self.external_verdict and not self.assertion_failed):
+            return
+        if self.runner_digest is not None:
+            # An unrelated cell error or a failed shell isn't an assertion failure.
+            if not self.assertion_failed and not (passed and self.assertion_can_verify):
+                return
+            field = "assertionCheck"
         else:
-            return None
-        return {
-            "passed": passed and status == "ok",
-            "probe": hashlib.sha256(probe.encode("utf-8", "surrogatepass")).hexdigest(),
-        }
+            if (incomplete and not failed and not self.assertion_failed) or (ok and not self.assertion_can_verify):
+                return
+            field = "check"
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            # A deleted working directory cannot identify an assertion safely.
+            return
+        # `assert result.exit_code == 0` is only the same check with the same launches.
+        scope = "\0".join(("assert", cwd, self.assertion, *(cmd.probe for cmd in commands)))
+        probe = hashlib.sha256(scope.encode("utf-8", "surrogatepass")).hexdigest()
+        done[field] = {"passed": passed, "probe": probe}
 
     def record_output(self, stream: str, text: str) -> None:
         if not self._capture_output or not text:
@@ -363,18 +415,44 @@ def is_active() -> bool:
     return _protocol_fd >= 0
 
 
-def record_check(activity_id: str, command: str, exit_code: int | None) -> None:
-    """Attach a launched or awaited test to the owning cell only."""
+def record_launch(activity_id: str, command: str, generation: int, *, launch_cwd: str) -> str | None:
+    """Register a shell and return its probe for late failure reporting if it is a test."""
+    stripped = command.strip(" \t")
+    runner = bool(_TEST_COMMAND.fullmatch(stripped) and not _DRY_RUN.search(stripped))
+    # Neither a launch cwd nor a shell argv entry can contain NUL.
+    raw = f"{launch_cwd}\0{command}".encode("utf-8", "surrogatepass")
+    probe = hashlib.sha256(raw).hexdigest()
     cell = _current_cell_execution.get()
     if cell is None or cell.finished.is_set():
-        return
+        # Inherited contexts cannot certify success, but can still report a late failure.
+        return probe if runner else None
+    if len(cell.commands) >= _MAX_COMMANDS:
+        cell.commands_clipped = True
+    else:
+        cell.commands[activity_id] = _Command(probe, runner, generation)
+        if runner:
+            if cell.runner_digest is None:
+                cell.runner_digest = hashlib.sha256()
+            else:
+                cell.runner_digest.update(b"\0")
+            cell.runner_digest.update(raw)
+    return probe if runner else None
+
+
+def record_check(activity_id: str, *, exit_code: int | None = None, output: str | None = None) -> bool:
+    """Only a terminal await in the launching cell supplies an exit."""
+    cell = _current_cell_execution.get()
+    if cell is None or cell.finished.is_set():
+        return False
+    cmd = cell.commands.get(activity_id)
+    if cmd is None:
+        cell.commands_clipped = True
+        return False
     if exit_code is not None:
-        if activity_id in cell.checks:
-            cell.checks[activity_id] = (cell.checks[activity_id][0], exit_code)
-        return
-    command = command.strip()
-    if _TEST_COMMAND.fullmatch(command) and not _DRY_RUN.search(command):
-        cell.checks[activity_id] = (command, None)
+        cmd.exit_code = exit_code
+        if output is not None:
+            cmd.output_digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
+    return True
 
 
 def current_cell_id() -> str | None:
@@ -470,8 +548,8 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     if _host_closed:
         raise RuntimeError("host connection closed; host_request cannot be answered")
     _check_payload("host_request", data)
-    if data.get("type") in ("rlm.query", "rlm.map") and (cell := _current_cell_execution.get()):
-        cell.used_inference = True
+    if data.get("type") in ("rlm.query", "rlm.map", "verify_begin") and (cell := _current_cell_execution.get()):
+        cell.external_verdict = True
     rid = uuid.uuid4().hex
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
@@ -920,6 +998,12 @@ def _error_event(cell_id: str, exc: BaseException) -> dict[str, Any]:
     # No cell frame (e.g. SyntaxError): exception-only keeps filename, source, and caret.
     te = traceback.TracebackException.from_exception(exc, lookup_lines=False)
     stack = _cell_stack(te.stack)
+    if (
+        isinstance(exc, AssertionError) and stack and len(stack) == 1
+        and stack[0].name == "<module>" and (cell := _current_cell_execution.get())
+        and stack[0].lineno in cell.assertion_lines
+    ):
+        cell.assertion_failed = True
     if stack is None:
         lines = traceback.format_exception_only(type(exc), exc)
     else:
@@ -974,11 +1058,12 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     tree = ast.parse(code, filename)
     if __debug__ and "assert" in code and (cell := _current_cell_execution.get()):
         # Top-level assertions must execute for the cell to return successfully.
-        checks = [stmt.test for stmt in tree.body if isinstance(stmt, ast.Assert)]
+        checks = [stmt for stmt in tree.body if isinstance(stmt, ast.Assert)]
         if checks:
-            cell.assertion = "\n".join(ast.dump(test) for test in checks)
+            cell.assertion_lines = {stmt.lineno for stmt in checks}
+            cell.assertion = "\n".join(ast.dump(stmt.test) for stmt in checks)
             cell.assertion_can_verify = any(
-                _constant_truth(test) is not True and not _constant_expression(test) for test in checks
+                _constant_truth(stmt.test) is not True and not _constant_expression(stmt.test) for stmt in checks
             )
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
@@ -1113,13 +1198,14 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
             _send({"event": "result", "id": cell_id, "text": result_text})
         if error is not None:
             _send(error)
+        generation = None
         try:
             file_guard.flush_activity()
+            generation = file_guard.write_generation()
         except Exception:
             pass
         done = {"event": "done", "id": cell_id, "status": status}
-        if check := execution.check_result(status):
-            done["check"] = check
+        execution.add_evidence(done, generation)
         _send(done)
     finally:
         if suppress_token is not None:

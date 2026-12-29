@@ -21,6 +21,7 @@ from types import FunctionType, SimpleNamespace
 from unittest import mock
 
 from rlm import bash
+from rlm.verify import _Probe, _in_probe
 
 # The package re-exports the bash() function under the same name, so reach the
 # module through sys.modules for internals.
@@ -1405,6 +1406,65 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             result = await bash("echo ok")
         self.assertEqual(result.exit_code, 0)
         self.assertIn("ok", result.output)
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX foreground status and FIFO gate")
+class BashVerificationTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        gate = os.path.join(self.enterContext(tempfile.TemporaryDirectory()), "release")
+        os.mkfifo(gate)
+        self.gate = os.open(gate, os.O_RDWR)
+        self.addCleanup(os.close, self.gate)
+        self.block = f"read -r line < {shlex.quote(gate)}"
+
+    async def test_foreground_status_is_not_terminal_evidence_even_after_reap(self):
+        from rlm import repl
+
+        cell = repl._CellExecution()
+        self.addCleanup(repl._current_cell_execution.reset, repl._current_cell_execution.set(cell))
+        for probe in (None, _Probe("run", cwd=os.getcwd())):
+            with self.subTest(explicit=probe is not None):
+                token = _in_probe.set(probe)
+                try:
+                    handle = bash(f"printf fg; ({self.block}; exit 7) &")
+
+                    async def check_result(*, running):
+                        result = await asyncio.wait_for(handle, timeout=5)
+                        self.assertEqual((result.exit_code, result.output, handle.running), (0, "fg", running))
+                        if probe is None:
+                            cmd = cell.commands[handle._activity_id]
+                            self.assertEqual((cmd.exit_code, cmd.output_digest), (None, None))
+                        else:
+                            self.assertEqual((probe.failed, probe.pending), (True, {handle._activity_id}))
+
+                    try:
+                        await check_result(running=True)
+                    finally:
+                        os.write(self.gate, b"release\n")
+                        await asyncio.wait_for(handle._wait_reaped(), timeout=5)
+                    await check_result(running=False)
+                finally:
+                    _in_probe.reset(token)
+
+    async def test_foreign_handle_reads_veto_only_the_reading_probe(self):
+        owner = _Probe("owner", cwd=os.getcwd())
+        self.addCleanup(_in_probe.reset, _in_probe.set(owner))
+        handle = bash(self.block)
+        try:
+            for read in (handle.poll, handle.output, handle.tail):
+                read()  # The owner can inspect its own pending command.
+                other = _Probe("other", cwd=os.getcwd())
+                token = _in_probe.set(other)
+                try:
+                    read()
+                finally:
+                    _in_probe.reset(token)
+                self.assertTrue(other.failed, read.__name__)
+        finally:
+            os.write(self.gate, b"release\n")
+            await asyncio.wait_for(handle, timeout=5)
+        handle.output()  # It can also inspect the result after a terminal await.
+        self.assertEqual((owner.failed, owner.pending), (False, set()))
 
 
 class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
