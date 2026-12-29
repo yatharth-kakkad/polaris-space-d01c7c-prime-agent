@@ -444,6 +444,8 @@ impl InboxState {
 /// appends one journal record, and `open` replays the journal so a
 /// daemon restart keeps unread messages.
 pub struct SessionInbox {
+    // Rehydrating a queue from the journal must not make old deliveries live.
+    recovered_through: u64,
     state: Mutex<InboxState>,
     /// The daemon's post-drain seam (set once at session build): every
     /// successful read runs it so the queued wake rows can retract or
@@ -522,6 +524,7 @@ impl SessionInbox {
 
     fn with_state(state: InboxState) -> Self {
         Self {
+            recovered_through: state.next_id,
             state: Mutex::new(state),
             read_hook: Mutex::new(None),
         }
@@ -715,6 +718,21 @@ impl SessionInbox {
     /// default filter) return in arrival order and leave the store.
     pub fn read(&self, filter: &InboxReadFilter) -> Vec<InboxMessage> {
         self.remove_where(|message| filter.matches(message))
+    }
+
+    /// Can a required tool continuation show this entire live batch now?
+    /// Never wait for the journal, accept recovered IDs or mask a persistence error.
+    #[must_use]
+    pub fn try_matches_waiting(&self, batch: &[InboxMessage]) -> bool {
+        self.state.try_lock().is_ok_and(|state| {
+            state.persistence_error.is_none()
+                && state.messages.len() == batch.len()
+                && state
+                    .messages
+                    .first_key_value()
+                    .is_some_and(|(first, _)| *first > self.recovered_through)
+                && state.messages.values().eq(batch)
+        })
     }
 
     /// The waiting messages in arrival order: the wake-row refresh
@@ -1144,6 +1162,25 @@ mod tests {
 
     fn drain(inbox: &SessionInbox) -> Vec<InboxMessage> {
         inbox.read(&InboxReadFilter::default())
+    }
+
+    #[test]
+    fn recovered_and_live_mail_cannot_pass_as_one_new_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = || {
+            notice(
+                "build",
+                INBOX_CLASS_BASH_DONE,
+                "done",
+                json!({"exitCode": 0}),
+            )
+        };
+        let first = SessionInbox::open(Some(dir.path())).push(item(), 1);
+        let reopened = SessionInbox::open(Some(dir.path()));
+        let second = reopened.push(item(), 2);
+        assert!(!reopened.try_matches_waiting(&reopened.waiting_messages()));
+        reopened.remove_where(|m| m.id == first.id);
+        assert!(reopened.try_matches_waiting(&[second]));
     }
 
     /// Push, drain, and count round-trip through the store's in-memory

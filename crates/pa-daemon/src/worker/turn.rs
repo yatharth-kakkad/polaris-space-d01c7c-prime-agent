@@ -11,6 +11,7 @@ use super::{
     INBOX_ARRIVAL_QUEUE_KEY,
 };
 
+use anyhow::Context;
 use pa_core::session_engine::auto_retry::RetryStartReason;
 use std::sync::{Arc, Mutex};
 
@@ -556,7 +557,7 @@ impl TurnRunner {
             })
         };
         let engine = engine.clone();
-        let core = Arc::clone(&self.core);
+        let core_lock = Arc::clone(&self.core);
         let events = self.events.clone();
         let turn_coalescer = Arc::clone(&coalescer);
         let herdr = std::sync::Arc::clone(&self.herdr);
@@ -621,11 +622,14 @@ impl TurnRunner {
             .iter()
             .position(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY));
         let inbox_arrivals = self.inbox_arrivals.clone();
-        let inbox = self
+        let inbox_engine = self
             .inbox_engine
             .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|engine| engine.inbox());
+            .and_then(std::sync::Weak::upgrade);
+        let inbox = inbox_engine
+            .as_deref()
+            .and_then(crate::agent_engine::AgentSessionEngine::inbox);
+        let input_session_id = review_session_id.clone();
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
@@ -716,7 +720,7 @@ impl TurnRunner {
                 if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
                     engine.on_turn_done();
                 }
-                let mut core = core.lock().unwrap();
+                let mut core = core_lock.lock().unwrap();
                 // The run's TRUE end — an `agent_end` with no queued work
                 // taking the next turn — keys both the note clear here and
                 // the pane's idle debounce below. An internal boundary that
@@ -745,15 +749,17 @@ impl TurnRunner {
                     engine.clear_progress_note();
                 }
                 // Durable model cleanup is independent of visual abort-row
-                // suppression and emits no client-facing frame. An admitted user
-                // row passes too: the core put it in the live context, so the
+                // suppression and emits no client-facing frame. Admitted input
+                // passes too: the core put it in the live context, so the
                 // transcript must keep it or report the failed write, even when
                 // the aborting command suppresses the normal terminal frames.
                 if core.abort_requested
                     && input_failure.is_none()
                     && !matches!(
                         &event,
-                        EngineEvent::ModelChange(_) | EngineEvent::UserMessage(_)
+                        EngineEvent::ModelChange(_)
+                            | EngineEvent::UserMessage(_)
+                            | EngineEvent::ReadyInbox(_)
                     )
                     && (core.suppress_aborted_row || !(abort_settle || aborted_row))
                 {
@@ -845,6 +851,8 @@ impl TurnRunner {
                         );
                     }
                 }
+                let mut input_error = None;
+                let mut ready_inbox = None;
                 match &event {
                     EngineEvent::ModelChange(change) => {
                         if let Some(Err(error)) = core.store.as_mut().map(|store| {
@@ -881,12 +889,7 @@ impl TurnRunner {
                                 store.persist_entry("message", fields)
                             };
                             if let Err(error) = write {
-                                input_failure = Some(format!(
-                                    "Cannot confirm the user input write; reopen the session before reviewing the queue: {error:#}"
-                                ));
-                                core.abort_requested = true;
-                                core.input_reopen_required = true;
-                                return false;
+                                input_error = Some(("user input", error));
                             }
                         }
                     }
@@ -936,17 +939,34 @@ impl TurnRunner {
                             superseded_cells.extend(ids);
                         }
                     }
-                    EngineEvent::CustomMessage(message) => {
-                        if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry(
-                                "custom_message",
-                                json!({
-                                    "customType": message.get("customType").cloned().unwrap_or(Value::Null),
-                                    "content": message.get("content").cloned().unwrap_or(Value::Null),
-                                    "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
-                                    "details": message.get("details").cloned().unwrap_or(Value::Null),
-                                }),
-                            );
+                    EngineEvent::CustomMessage(message) | EngineEvent::ReadyInbox(message) => {
+                        let fields = json!({
+                            "customType": message.get("customType").cloned().unwrap_or(Value::Null),
+                            "content": message.get("content").cloned().unwrap_or(Value::Null),
+                            "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
+                            "details": message.get("details").cloned().unwrap_or(Value::Null),
+                        });
+                        if matches!(event, EngineEvent::ReadyInbox(_)) {
+                            // A first prompt may only publish the inbox inside run_prompt.
+                            // Never trim a successor's queue against a retired inbox.
+                            ready_inbox = inbox_engine
+                                .as_deref()
+                                .and_then(crate::agent_engine::AgentSessionEngine::inbox)
+                                .filter(|live| {
+                                    !core.inbox_shown_unaccepted.is_empty()
+                                        && inbox.as_ref().is_none_or(|old| Arc::ptr_eq(old, live))
+                                });
+                            let write = ready_inbox
+                                .as_ref()
+                                .and(core.store.as_mut())
+                                .filter(|store| store.session_id() == input_session_id)
+                                .context("Selected inbox or session is no longer available")
+                                .and_then(|store| store.persist_entry("custom_message", fields));
+                            if let Err(error) = write {
+                                input_error = Some(("inbox notice", error));
+                            }
+                        } else if let Some(store) = core.store.as_mut() {
+                            let _ = store.persist_entry("custom_message", fields);
                         }
                     }
                     EngineEvent::Compaction { entry, .. } => {
@@ -977,9 +997,21 @@ impl TurnRunner {
                     }
                     _ => {}
                 }
+                if let Some((kind, error)) = input_error {
+                    input_failure = Some(format!(
+                        "Cannot confirm the {kind} write; reopen the session before reviewing the queue: {error:#}"
+                    ));
+                    core.abort_requested = true;
+                    core.input_reopen_required = true;
+                    return false;
+                }
                 // The `committing`/`running` transitions ride the events that mark the moments.
                 let mut action_frame: Option<SessionActionSnapshot> = None;
-                if !emitting_prefix_rows.get()
+                if let Some(inbox) = &ready_inbox {
+                    // This row was never picked. Only its frozen IDs leave the live batch.
+                    consume_shown_inbox_items_locked(&mut core, &inbox_arrivals, inbox);
+                    action_frame = Some(session_snapshot(&core));
+                } else if !emitting_prefix_rows.get()
                     && accepted_rows < batch_len
                     && (matches!(event, EngineEvent::UserMessage(_))
                         || (custom_accepted_row && matches!(event, EngineEvent::CustomMessage(_))))
@@ -1218,6 +1250,7 @@ impl TurnRunner {
                         "isError": is_error,
                     })],
                     EngineEvent::ToolResultMessage(message)
+                    | EngineEvent::ReadyInbox(message)
                     | EngineEvent::CustomMessage(message) => vec![
                         json!({ "type": "message_start", "message": message }),
                         json!({ "type": "message_end", "message": message }),
@@ -1391,7 +1424,11 @@ impl TurnRunner {
                 // after the row frames it follows; an unchanged projection
                 // stays silent.
                 if let Some(snapshot) = action_frame {
-                    if core.last_action_snapshot.as_ref() != Some(&snapshot) {
+                    // A client may have attached to the pending queue without
+                    // the arrival changing the cached broadcast projection.
+                    if ready_inbox.is_some()
+                        || core.last_action_snapshot.as_ref() != Some(&snapshot)
+                    {
                         core.last_action_snapshot = Some(snapshot.clone());
                         frames.push(json!({
                             "type": "session_action_update",
@@ -1448,6 +1485,17 @@ impl TurnRunner {
                     turn_coalescer.send_direct(&direct_payloads, &events);
                 }
                 drop(core);
+                if ready_inbox.is_some() {
+                    // Recovery locks before core. A checkpoint error cannot undo
+                    // the committed row; the turn's settle checkpoints again.
+                    checkpoint_queue_recovery(
+                        &recovery,
+                        &core_lock,
+                        QueueCheckpoint::Settle {
+                            operation: "queue_mutated",
+                        },
+                    );
+                }
                 // The waiting response must observe the frames'
                 // sequences and resolves only after the idle flip.
                 if let Some(result) = done_result {
@@ -1456,7 +1504,7 @@ impl TurnRunner {
                 true
             };
             let aborted_probe = {
-                let core = Arc::clone(&core);
+                let core = Arc::clone(&core_lock);
                 // `abort_retry` stops an in-flight retry without
                 // aborting the turn itself.
                 move || {
@@ -1469,7 +1517,7 @@ impl TurnRunner {
             if checkpoint_pickup {
                 if let Err(error) = super::queue::try_checkpoint_queue_recovery(
                     &recovery,
-                    &core,
+                    &core_lock,
                     QueueCheckpoint::Admitted {
                         operation: "input_picked",
                     },
@@ -1481,7 +1529,7 @@ impl TurnRunner {
                 }
             }
             let parked = {
-                let mut core = core.lock().unwrap();
+                let mut core = core_lock.lock().unwrap();
                 std::mem::take(&mut core.pending_next_turn)
             };
             emitting_prefix_rows.set(!parked.is_empty());
@@ -1495,7 +1543,7 @@ impl TurnRunner {
             // lazy engine restores context through it. Accepted user rows
             // persist only after core admission, inside the run.
             let (file_backed, prompt_context_leaf) = {
-                let core = core.lock().unwrap();
+                let core = core_lock.lock().unwrap();
                 core.store.as_ref().map_or((false, None), |store| {
                     (
                         !store.path.as_os_str().is_empty(),

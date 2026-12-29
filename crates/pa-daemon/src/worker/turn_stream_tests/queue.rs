@@ -356,6 +356,118 @@ fn delivered_rows(events: &[Value]) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
+async fn ready_inbox_withdraws_only_shown_ids_after_a_confirmed_write() {
+    use crate::worker::inbox_queue_tests::bash_done_notice;
+    use pa_core::session_engine::inbox::SessionInbox;
+
+    for writable in [true, false] {
+        let (owner, dir) = crate::agent_engine::tests::faux_engine_with_settings(
+            &json!({"responses": ["unused"]}),
+            1,
+        );
+        let inbox = Arc::new(SessionInbox::in_memory());
+        let mut runner = burst_runner(Arc::new(GateProbeEngine::default()));
+        runner.inbox_engine = Some(Arc::downgrade(&owner));
+        let path = dir.path().join("session.jsonl");
+        let mut store =
+            crate::session_store::SessionFile::create("/fixture", /*parent_session*/ None, 0);
+        store.set_path(path.clone());
+        store.rewrite().unwrap();
+        let row = {
+            let mut core = runner.core.lock().unwrap();
+            core.store = Some(store);
+            core.busy = true;
+            let admit = |core: &mut SessionCore, notice| {
+                admit_inbox_notice_locked_with_route(
+                    core,
+                    &inbox,
+                    &runner.inbox_arrivals,
+                    notice,
+                    Duration::ZERO,
+                    /*allow_inline*/ true,
+                    Lane::Steering,
+                    || false,
+                    /*engine*/ None,
+                )
+                .unwrap();
+            };
+            admit(&mut core, bash_done_notice(10, "shown"));
+            core.inbox_shown_unaccepted = inbox.waiting_ids();
+            let row = core.steering[0].custom_message.clone().unwrap();
+            admit(&mut core, bash_done_notice(11, "raced"));
+            row
+        };
+        let waiting = inbox.waiting_messages();
+        let engine = Arc::new(GateProbeEngine {
+            frames: vec![
+                EngineEvent::UserMessage(json!({"role": "user", "content": "go"})),
+                EngineEvent::ReadyInbox(row.clone()),
+                EngineEvent::DoneAborted,
+            ],
+            ..GateProbeEngine::default()
+        });
+        // Inspect the receipt checkpoint before turn_end can replace it.
+        let journal = dir.path().join("recovery.jsonl");
+        *runner.recovery.lock().unwrap() = Some(WorkerRecoveryJournal::open(&journal).unwrap());
+        let checkpoint = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&checkpoint);
+        *engine.on_turn_done_hook.lock().unwrap() = Some(Arc::new(move || {
+            *captured.lock().unwrap() =
+                WorkerRecoveryJournal::read_queue_snapshot(&journal, "burst-session").unwrap();
+        }));
+        let core = Arc::clone(&runner.core);
+        let live = Arc::clone(&inbox);
+        let directory = dir.path().to_path_buf();
+        *engine.before_delivery.lock().unwrap() = Some(Box::new(move || {
+            // First build publishes the inbox after the runner starts. An abort
+            // races the custom row after it has entered the live context.
+            owner.set_inbox(Arc::clone(&live));
+            let mut core = core.lock().unwrap();
+            if core.store.as_ref().unwrap().message_count() > 0 {
+                core.abort_requested = true;
+                core.suppress_aborted_row = true;
+                if !writable {
+                    core.store.as_mut().unwrap().set_path(directory.clone());
+                }
+            }
+        }));
+        runner
+            .run_turn(
+                engine,
+                Lane::Steering,
+                vec![queued_prompt("go", TurnPolicy::Direct)],
+            )
+            .await;
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|entry| entry["type"] == "custom_message")
+            .collect();
+        assert_eq!(rows.len(), usize::from(writable));
+        if writable {
+            for field in ["customType", "content", "display", "details"] {
+                assert_eq!(rows[0][field], row[field]);
+            }
+        }
+        let expected = &waiting[usize::from(writable)..];
+        assert_eq!(inbox.waiting_messages(), expected);
+        assert_eq!(runner.inbox_arrivals.lock().unwrap().as_slice(), expected);
+        let core = runner.core.lock().unwrap();
+        assert_eq!(core.input_reopen_required, !writable);
+        assert_eq!(core.recovery_review_required, !writable);
+        let queued = core.steering[0].custom_message.as_ref().unwrap();
+        assert_eq!(queued["details"]["count"], expected.len());
+        if writable {
+            assert_eq!(
+                checkpoint.lock().unwrap().take(),
+                Some((vec![core.steering[0].recovery_record()], Vec::new(), false))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_new_cell_and_final_answer_retire_only_preexisting_successes_in_the_batch() {
     assert_cell_queue_after_result(
         json!({"status": "ok"}),

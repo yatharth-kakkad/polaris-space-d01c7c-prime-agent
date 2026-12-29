@@ -148,6 +148,8 @@ impl AgentSessionEngine {
             bash_consumed_sink: std::sync::Mutex::new(None),
             inbox: std::sync::Mutex::new(None),
             inbox_read_hook: std::sync::Mutex::new(None),
+            ready_input: std::sync::OnceLock::new(),
+            ready_tokens: Arc::default(),
             inbox_router: std::sync::Arc::new(
                 pa_core::session_engine::inbox::InboxRouter::default(),
             ),
@@ -1561,11 +1563,13 @@ impl AgentSessionEngine {
                 let target = Arc::clone(&self.provider_target);
                 let yielded = Arc::clone(&self.threshold_yielded);
                 let enabled = Arc::clone(&self.threshold_checks_enabled);
+                let ready_tokens = Arc::clone(&self.ready_tokens);
                 Arc::new(move |context| {
                     let session = session.clone();
                     let target = Arc::clone(&target);
                     let yielded = Arc::clone(&yielded);
                     let enabled = Arc::clone(&enabled);
+                    let ready_tokens = Arc::clone(&ready_tokens);
                     Box::pin(async move {
                         if context.tool_results.is_empty() || !enabled.load(Ordering::SeqCst) {
                             return Ok(false);
@@ -1596,21 +1600,24 @@ impl AgentSessionEngine {
                             .filter_map(|message| serde_json::to_value(message).ok())
                             .filter_map(|value| serde_json::from_value(value).ok())
                             .collect::<Vec<_>>();
-                        let due = pa_core::session_engine::compaction::threshold_compaction_due(
-                            &messages,
-                            model.context_window,
-                            pa_core::session_engine::compaction::request_output_budget(
-                                &model,
-                                pa_core::session_engine::provider_adapter::model_thinking_level(
-                                    thinking,
+                        let decision =
+                            pa_core::session_engine::compaction::threshold_compaction_status(
+                                &messages,
+                                model.context_window,
+                                pa_core::session_engine::compaction::request_output_budget(
+                                    &model,
+                                    pa_core::session_engine::provider_adapter::model_thinking_level(
+                                        thinking,
+                                    ),
                                 ),
-                            ),
-                            &engine.session.compaction_settings(),
-                        );
-                        if due {
+                                &engine.session.compaction_settings(),
+                            );
+                        if decision.due {
                             yielded.store(true, Ordering::SeqCst);
+                        } else if messages.len() == context.context.messages.len() {
+                            ready_tokens.store(decision.remaining, Ordering::Release);
                         }
-                        Ok(due)
+                        Ok(decision.due)
                     })
                 })
             }),

@@ -21,7 +21,7 @@ use std::time::Duration;
 
 /// Rule 3: a row covering at most this many items carries their content
 /// under the summary line; a larger one is the summary line only.
-const INLINE_ITEM_LIMIT: usize = 2;
+pub(super) const INLINE_ITEM_LIMIT: usize = 2;
 /// Rule 3: the output tail an inline item carries, in lines and bytes.
 const INLINE_TAIL_MAX_LINES: usize = 5;
 const INLINE_TAIL_MAX_BYTES: usize = 400;
@@ -48,7 +48,7 @@ pub(crate) fn wake_delay(
 }
 
 /// A bash completion that exited 0.
-fn is_success(class: &str, meta: &serde_json::Map<String, Value>) -> bool {
+pub(super) fn is_success(class: &str, meta: &serde_json::Map<String, Value>) -> bool {
     class == INBOX_CLASS_BASH_DONE && meta.get("exitCode").and_then(Value::as_i64) == Some(0)
 }
 

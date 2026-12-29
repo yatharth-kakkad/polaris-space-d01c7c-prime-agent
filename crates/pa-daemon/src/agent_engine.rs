@@ -161,6 +161,10 @@ pub struct AgentSessionEngine {
     /// The worker's post-drain inbox seam (see `set_inbox_read_hook`).
     pub(crate) inbox_read_hook:
         std::sync::Mutex<Option<pa_core::session_engine::inbox::InboxReadHook>>,
+    /// The worker's optional inbox offer at an already owed post-tool request.
+    pub(crate) ready_input: std::sync::OnceLock<pa_agent::agent_loop::ReadyInputFn>,
+    /// Remaining headroom at this turn's post-tool compaction check.
+    ready_tokens: Arc<std::sync::atomic::AtomicU64>,
     /// Wakes `run_turn_once` when `abort_in_flight_turn` fires so aborts
     /// arriving during `<pickup, AgentStart>` or silent provider waits are
     /// never dropped even before `Agent::inner.run` is installed.

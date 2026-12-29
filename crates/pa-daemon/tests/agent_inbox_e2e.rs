@@ -30,6 +30,7 @@ mod daemon_socket;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -64,7 +65,7 @@ fn spawn_mock(next: &'static AtomicUsize) -> (PathBuf, RequestBodies) {
 /// tests never cross-wire their pins).
 fn spawn_mock_with(
     next: &'static AtomicUsize,
-    script: fn(usize) -> Vec<String>,
+    script: fn(usize, &Value) -> Vec<String>,
     bodies: RequestBodies,
 ) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
@@ -108,14 +109,14 @@ fn python_cell(code: &str) -> Value {
 /// capture is per-mock state — the binary's tests run in parallel over
 /// their own mocks, so a shared capture would cross-wire one test's
 /// pin against another test's provider request.
-type RequestBodies = Arc<Mutex<Vec<(usize, Value)>>>;
+type RequestBodies = Arc<Mutex<Vec<(usize, usize, Value)>>>;
 
 /// The captured provider request body for `request` (its scripted index).
 fn captured_request_body(bodies: &RequestBodies, request: usize) -> Value {
     let bodies = bodies.lock().expect("request bodies lock");
-    let (_, body) = bodies
+    let (_, _, body) = bodies
         .iter()
-        .find(|(index, _)| *index == request)
+        .find(|(index, _, _)| *index == request)
         .expect("the wake request reached the mock");
     body.clone()
 }
@@ -167,7 +168,7 @@ fn gate_open(name: &str) -> bool {
 fn serve(
     mut stream: TcpStream,
     next: &AtomicUsize,
-    script: fn(usize) -> Vec<String>,
+    script: fn(usize, &Value) -> Vec<String>,
     bodies: &RequestBodies,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -190,13 +191,12 @@ fn serve(
         reader.read_exact(&mut body)?;
     }
     let request = next.fetch_add(1, Ordering::SeqCst);
-    if let Ok(captured) = serde_json::from_slice::<Value>(&body) {
-        bodies
-            .lock()
-            .expect("request bodies lock")
-            .push((request, captured));
-    }
-    let data = script(request);
+    let captured = serde_json::from_slice(&body)?;
+    let data = script(request, &captured);
+    bodies
+        .lock()
+        .expect("request bodies lock")
+        .push((request, body.len(), captured));
     let mut payload = String::new();
     for data in data {
         // `@sleep:<ms>`: hold the model call open first. A busy window with
@@ -237,7 +237,7 @@ fn serve(
 /// kill-switch turn and ITS full-row wake. Three failed commands make a
 /// row that only counts them, so the read (not the delivery) consumes
 /// them.
-fn inbox_script(request: usize) -> Vec<String> {
+fn inbox_script(request: usize, _body: &Value) -> Vec<String> {
     match request {
         0 => [
             chunk(
@@ -365,7 +365,7 @@ fn inbox_script(request: usize) -> Vec<String> {
 /// the drain seam must withdraw the queued row, so the model answers
 /// the read's tool result (request 2) with no stale notice wake in
 /// between. Any fourth request is an unexpected wake.
-fn drain_run_script(request: usize) -> Vec<String> {
+fn drain_run_script(request: usize, _body: &Value) -> Vec<String> {
     match request {
         0 => [
             chunk(
@@ -433,7 +433,7 @@ fn drain_run_script(request: usize) -> Vec<String> {
 /// delivered agent message plus one detached completion), the woken turn
 /// reads the shell output by class and drains the rest, then the kill-switch
 /// delivery steers its full row.
-fn agent_message_script(request: usize) -> Vec<String> {
+fn agent_message_script(request: usize, _body: &Value) -> Vec<String> {
     match request {
         0 => [
             chunk(
@@ -682,16 +682,11 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path, kernel_venv: &Path) -> Daemon {
     }
 }
 
-#[test]
-fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let root = tempfile::TempDir::new().expect("temp dir");
-    let dir = root.path().to_path_buf();
+fn start_inbox_session(dir: &Path, url: &Path) -> (Daemon, Client, String) {
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let socket = dir.join("daemon.sock");
     let kernel_venv = dir.join("kernel-venv");
-    let (url, bodies) = spawn_mock(&NEXT);
     std::fs::write(
         agent_dir.join("models.json"),
         json!({
@@ -739,6 +734,212 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
         .or_else(|| created["data"]["activeSessionId"].as_str())
         .expect("active session id")
         .to_string();
+    (supervisor, client, active_id)
+}
+
+/// Only the FIFO writers know the summands. Answer from the provider's
+/// actual input, whether it arrived together or via a separate wake.
+fn ready_bash_script(request: usize, body: &Value) -> Vec<String> {
+    let call = |id: &str, code: &str| {
+        // Report a nonzero input budget like a provider with usage enabled.
+        // The counters are synthetic and never used to measure cost.
+        let mut end: Value = serde_json::from_str(&chunk(&json!({}), Some("tool_calls"))).unwrap();
+        end["usage"] =
+            json!({"prompt_tokens": 12_000, "completion_tokens": 64, "total_tokens": 12_064});
+        vec![
+            chunk(
+                &json!({"role": "assistant", "content": "", "tool_calls": [{
+                    "index": 0, "id": id, "type": "function", "function": python_cell(code)
+                }]}),
+                None,
+            ),
+            end.to_string(),
+        ]
+    };
+    match request {
+        0 => call(
+            "call-launch",
+            "import os\nfrom rlm import bash\nos.mkfifo('left')\nos.mkfifo('right')\na = bash('cat left')\nb = bash('cat right')\nprint('started')",
+        ),
+        1 => {
+            let mut chunks = call(
+                "call-count",
+                "from rlm import inbox\nprint('foreground:', (await inbox.count()).count)",
+            );
+            chunks.insert(0, "@hold:ready-pair".to_string());
+            chunks
+        }
+        _ => {
+            let counted = body["messages"].as_array().unwrap().iter().any(|row| {
+                row["role"] == "tool"
+                    && row["tool_call_id"] == "call-count"
+                    && row["content"].as_str().is_some_and(|s| s.contains("foreground: 2"))
+            });
+            let values: Vec<_> = last_user_text(body)
+                .lines()
+                .filter_map(|line| line.strip_prefix("summand=")?.parse::<u32>().ok())
+                .collect();
+            let answer = match values.as_slice() {
+                [a, b] if counted => format!("sum: {}", a + b),
+                _ => "missing results".to_string(),
+            };
+            vec![
+                chunk(&json!({"role": "assistant", "content": answer}), None),
+                chunk(&json!({}), Some("stop")),
+            ]
+        }
+    }
+}
+
+#[test]
+fn ready_bash_successes_share_the_post_tool_request() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = tempfile::TempDir::new().expect("temp dir");
+    let bodies = RequestBodies::default();
+    let url = spawn_mock_with(&NEXT, ready_bash_script, Arc::clone(&bodies));
+    let (supervisor, mut client, id) = start_inbox_session(root.path(), &url);
+    let started = client.request(
+        "start",
+        &json!({"type": "prompt", "activeSessionId": id, "message": "Count and sum the two outputs"}),
+    );
+    assert_eq!(started["success"], true, "{started}");
+
+    // Both jobs finish while the second request is held, with no running
+    // cell. Release each only after its reader is present, and the count
+    // cell only once the daemon sees the complete coalesced steering row.
+    wait_until(Duration::from_secs(120), || {
+        (NEXT.load(Ordering::SeqCst) == 2).then_some(())
+    });
+    let get_queue = json!({"type": "get_queue", "activeSessionId": id});
+    for (name, value, preview) in [
+        ("left", 17, "Inbox: 1 new message (bash-done)"),
+        ("right", 25, "Inbox: 2 new bash-done messages"),
+    ] {
+        let mut writer = wait_until(
+            Duration::from_secs(120),
+            || match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(root.path().join(name))
+            {
+                Ok(file) => Some(file),
+                Err(err) if err.raw_os_error() == Some(nix::libc::ENXIO) => None,
+                Err(err) => panic!("opening {name}: {err}"),
+            },
+        );
+        writeln!(writer, "summand={value}").expect("release the detached job");
+        drop(writer);
+        wait_until(Duration::from_secs(120), || {
+            let queue = client.request("parked", &get_queue);
+            assert_eq!(queue["success"], true, "{queue}");
+            (queue["data"]["steering"] == json!([preview])
+                && queue["data"]["followUp"] == json!([]))
+            .then_some(())
+        });
+    }
+    let released = Instant::now();
+    open_gate("ready-pair");
+    let idle = client.request(
+        "idle",
+        &json!({"type": "wait_for_idle", "activeSessionId": id}),
+    );
+    assert_eq!(idle["success"], true, "{idle}");
+    let drain = released.elapsed();
+    let queue = client.request("settled", &get_queue);
+    let transcript = client.messages(&id);
+    client.request("kill", &json!({"type": "kill", "activeSessionId": id}));
+    drop(supervisor);
+
+    let journal = inbox_journal_path(&root.path().join("agent/sessions")).expect("inbox journal");
+    let records: Vec<Value> = std::fs::read_to_string(journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["kind"] != "counter")
+        .collect();
+    let [first, second, removed] = records.as_slice() else {
+        panic!("expected two arrivals and one removal: {records:?}");
+    };
+    for msg in [first, second] {
+        assert_eq!(msg["kind"], "message");
+        assert_eq!(msg["class"], "bash-done");
+        assert_eq!(msg["meta"]["exitCode"], 0);
+    }
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(
+        removed,
+        &json!({"kind": "removed", "ids": [first["id"], second["id"]]})
+    );
+    assert_eq!(queue["data"]["steering"], json!([]));
+    assert_eq!(queue["data"]["followUp"], json!([]));
+
+    let rows = transcript["messages"].as_array().unwrap();
+    let answer = row_text(rows.last().unwrap());
+    let trace: Vec<_> = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(index, bytes, body)| {
+            let roles: Vec<_> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["role"].clone())
+                .collect();
+            (*index, *bytes, roles)
+        })
+        .collect();
+    eprintln!("ready pair (request index, body bytes, roles): {trace:?}; final: {answer}; gate to idle: {drain:?}");
+    assert_eq!(answer, "sum: 42");
+    assert_eq!(NEXT.load(Ordering::SeqCst), 3, "no separate wake");
+    assert_eq!(trace.iter().map(|row| row.0).collect::<Vec<_>>(), [0, 1, 2]);
+
+    let [.., result, notice, reply] = rows.as_slice() else {
+        panic!("missing post-tool transcript: {rows:?}");
+    };
+    assert_eq!(result["role"], "toolResult");
+    assert_eq!(result["toolCallId"], "call-count");
+    assert_eq!(result["isError"], false);
+    assert_eq!(notice["role"], "custom");
+    assert_eq!(notice["customType"], "inbox_notice");
+    assert_eq!(notice["details"]["class"], "arrival");
+    assert_eq!(notice["details"]["count"], 2);
+    assert_eq!(reply["role"], "assistant");
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["customType"] == "inbox_notice")
+            .count(),
+        1
+    );
+
+    let body = captured_request_body(&bodies, 2);
+    let messages = body["messages"].as_array().unwrap();
+    let [.., call, tool, input] = messages.as_slice() else {
+        panic!("missing post-tool request suffix");
+    };
+    assert_eq!(call["role"], "assistant");
+    assert_eq!(call["tool_calls"][0]["id"], "call-count");
+    assert_eq!(tool["role"], "tool");
+    assert_eq!(tool["tool_call_id"], result["toolCallId"]);
+    assert_eq!(tool["content"], row_text(result));
+    assert_eq!(input["role"], "user");
+    let text = last_user_text(&body);
+    assert_eq!(text, row_text(notice));
+    let shown: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("summand="))
+        .collect();
+    assert_eq!(shown, ["summand=17", "summand=25"]);
+}
+
+#[test]
+fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = tempfile::TempDir::new().expect("temp dir");
+    let (url, bodies) = spawn_mock(&NEXT);
+    let (supervisor, mut client, active_id) = start_inbox_session(root.path(), &url);
+    let agent_dir = root.path().join("agent");
+    let sessions = agent_dir.join("sessions");
 
     // THE INBOX TURN: three detached commands start; all finish inside the
     // same busy turn, so their notices land in the inbox while the session
@@ -760,7 +961,7 @@ fn machine_notices_inbox_coalesce_and_the_kill_switch_restores_steering() {
             (turn, client)
         })
     };
-    let mut barrier_client = Client::connect(&socket);
+    let mut barrier_client = Client::connect(&supervisor.socket);
     let _parked = wait_until(Duration::from_secs(120), || {
         let queue = barrier_client.request(
             "q1",
@@ -1442,7 +1643,7 @@ fn agent_messages_route_into_the_inbox_and_targeted_reads_pull_them_back() {
 /// back), the settle watcher routes its terminal notice into the
 /// parent's inbox, and the woken parent finds it already consumed (the
 /// wake row showed it inline).
-fn child_lifecycle_script(request: usize) -> Vec<String> {
+fn child_lifecycle_script(request: usize, _body: &Value) -> Vec<String> {
     match request {
         0 => [
             chunk(

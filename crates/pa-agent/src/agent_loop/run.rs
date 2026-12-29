@@ -14,7 +14,7 @@ use super::abort::{
 };
 use super::response::stream_assistant_response;
 use super::tools::execute_tool_calls;
-use super::{AgentEventSink, AgentLoopConfig};
+use super::{AgentEventSink, AgentLoopConfig, ReadyInputFn};
 
 // Direct port of the TS turn loop.
 #[allow(clippy::too_many_lines)]
@@ -25,6 +25,7 @@ pub(crate) async fn run_loop(
     signal: Option<&AbortSignal>,
     emit: &AgentEventSink,
     stream_fn: Option<&StreamFn>,
+    ready_input: Option<&ReadyInputFn>,
 ) -> anyhow::Result<()> {
     let mut first_turn = true;
     let mut last_turn: Option<ShouldStopAfterTurnContext> = None;
@@ -52,6 +53,15 @@ pub(crate) async fn run_loop(
                 first_turn = false;
             } else {
                 emit(AgentEvent::TurnStart).await?;
+                // The tool batch already requires this request. Steering owns
+                // its own boundary, and a TurnStart listener may have aborted.
+                if has_more_tool_calls
+                    && pending_messages.is_empty()
+                    && !signal.is_some_and(AbortSignal::is_aborted)
+                {
+                    pending_messages
+                        .extend(ready_input.and_then(|hook| hook(&config.model, config.reasoning)));
+                }
             }
 
             if !pending_messages.is_empty() {

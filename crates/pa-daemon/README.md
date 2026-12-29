@@ -31,6 +31,10 @@ When `get_queue` reports `recoveryReviewRequired`, inspect the transcript and bo
 
 A failed pickup checkpoint stops dispatch. The agent waits for confirmation of each user write, including continuations, before the corresponding provider request. An uncertain write requires reopening the saved session on a fresh worker before resume. Cancellation can stop live work even if its checkpoint fails and the command reports an error. A successful withdrawal excludes the cancelled pick from recovery without erasing history. Admission proves neither completion nor exactly-once model or tool execution. Do not automatically resend after a lost acknowledgement.
 
+### Delivering ready work
+
+When a tool batch already needs another model request, the worker can include the one queued inline arrival with the tool results. It must cover the entire live inbox and contain only fully shown successful shell completions. This applies to saved sessions in normal all-steering mode. A pause, review, competing input, routing change, missing usage, insufficient context room or unavailable store leaves the normal queue in charge. There is no new timer. The existing notification still carries its bounded tail; the handle retains the result. The worker waits for the custom row to be recorded before removing just the presented IDs. A job finishing later keeps its normal wake. This mechanism neither fuses Python cells nor predicts future tool calls.
+
 ## Non-goals
 No agent behavior inside workers beyond hosting a pa-core engine; no UI.
 
