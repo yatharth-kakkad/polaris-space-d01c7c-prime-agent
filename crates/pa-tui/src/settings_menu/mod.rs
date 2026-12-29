@@ -149,7 +149,7 @@ pub fn settings_menu_rows(current: &SettingsCurrentValues) -> Vec<SettingsMenuRo
         SettingsMenuRow {
             id: "autocompact-threshold",
             label: "Auto-compact threshold (%)",
-            description: "Context percentage (1–100); retained history and model output budgets bound the trigger",
+            description: "Requested % (1–100), capped at 775k tokens before retention and output limits",
             current: percent.to_string(),
             values: Some(thresholds.into_iter().map(|value| value.to_string()).collect()),
             submenu: None,

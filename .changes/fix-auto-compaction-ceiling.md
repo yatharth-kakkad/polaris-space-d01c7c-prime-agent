@@ -1,0 +1,1 @@
+- Automatic compaction now starts at 775,000 tokens on large contexts unless the configured retention floor requires more room. Smaller model limits and earlier thresholds still apply.
