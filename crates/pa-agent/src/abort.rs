@@ -80,6 +80,14 @@ impl AbortSignal {
         }
     }
 
+    /// Return `true` on abort or `false` when the last owner drops without
+    /// aborting. Unlike [`Self::aborted`], this consumes the listener's handle
+    /// so background listeners do not keep each other alive.
+    pub async fn wait_for_abort_or_close(mut self) -> bool {
+        drop(self.inner);
+        self.rx.wait_for(|aborted| *aborted).await.is_ok()
+    }
+
     fn watch_pair(tx: watch::Sender<bool>, rx: watch::Receiver<bool>) -> Self {
         Self {
             inner: Arc::new(SignalInner { tx }),
