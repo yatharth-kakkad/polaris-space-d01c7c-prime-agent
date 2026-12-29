@@ -1,0 +1,1 @@
+- Fixed Codex responses hanging after completion when the server kept the SSE connection open.
