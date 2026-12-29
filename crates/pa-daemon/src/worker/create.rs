@@ -573,6 +573,13 @@ impl Worker {
         let clamped_tier =
             crate::setting_switches::effective_service_tier(configured_tier, self.engine.as_ref());
         self.engine.configure_service_tier(clamped_tier);
+        // An explicit main model never overrides the session's subagent choice.
+        // Only an absent record inherits settings; a recorded clear stays clear.
+        self.engine
+            .set_subagent_model(match store.persisted_subagent_model() {
+                Some(saved) => saved.into_option(),
+                None => settings.get_subagent_default_model(),
+            });
         // The abort supervision's terminal record: the rebuilt transcript discloses
         // the abort with the same `compaction_outcome` row the auto-abort arms persist
         // (a manual run persists nothing); the dedup matches the row's fields alone.

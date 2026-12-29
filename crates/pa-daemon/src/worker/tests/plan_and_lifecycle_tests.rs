@@ -97,6 +97,44 @@ async fn daemon_prompt_only_offers_questions_to_interactive_clients() {
 }
 
 #[tokio::test]
+async fn subagent_model_survives_restart_and_follows_the_session_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = worker_with_script(dir.path(), "before", json!({}));
+    std::fs::create_dir_all(&first.config.agent_dir).unwrap();
+    std::fs::write(
+        first.config.agent_dir.join("settings.json"),
+        r#"{"subagentDefaultModel":"inherit"}"#,
+    )
+    .unwrap();
+    let create = json!({
+        "cwd": dir.path(), "sessionPath": dir.path().join("chat.jsonl"), "model": "main",
+    });
+    assert!(first.dispatch("create", &create).await.success);
+    let set = first
+        .dispatch("set_subagent_model", &json!({ "model": "auto" }))
+        .await;
+    assert!(set.success, "set failed: {set:?}");
+    assert!(first.dispatch("kill", &json!({})).await.success);
+    drop(first);
+
+    let reopened = worker_with_script(dir.path(), "after", json!({}));
+    assert!(reopened.dispatch("create", &create).await.success);
+    for command in ["get_state", "get_connection_state"] {
+        let state = reopened.dispatch(command, &json!({})).await;
+        assert_eq!(state.data.unwrap()["subagentModel"], "auto", "{command}");
+    }
+
+    let clear = reopened
+        .dispatch("set_subagent_model", &json!({ "model": null }))
+        .await;
+    assert!(clear.success, "clear failed: {clear:?}");
+    assert!(reopened.dispatch("new_session", &json!({})).await.success);
+    assert_eq!(reopened.engine.subagent_model().as_deref(), Some("inherit"));
+    assert!(reopened.dispatch("switch_session", &create).await.success);
+    assert_eq!(reopened.engine.subagent_model(), None);
+}
+
+#[tokio::test]
 async fn plan_persists_in_jsonl_reloads_and_broadcasts_plan_changed() {
     let dir = tempfile::tempdir().unwrap();
     let worker = created_persisted_worker(dir.path(), "plan-sess-1", None).await;

@@ -459,6 +459,21 @@ impl Worker {
     /// TS dispatch handlers that call `rebindCronJobsToState` after the
     /// runtime call.
     pub(crate) async fn refresh_replaced_session_state(&self) {
+        // The engine survives a swap. Never carry the old session's override
+        // into a file without one; use the destination's settings instead.
+        let (saved_model, cwd) = {
+            let core = self.core.lock().unwrap();
+            let saved = core
+                .store
+                .as_ref()
+                .and_then(SessionFile::persisted_subagent_model);
+            (saved, core.cwd.clone())
+        };
+        self.engine.set_subagent_model(match saved_model {
+            Some(saved) => saved.into_option(),
+            None => pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir)
+                .get_subagent_default_model(),
+        });
         // The teardown closed the retired session; its successor starts live.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.clear_session_closed();
