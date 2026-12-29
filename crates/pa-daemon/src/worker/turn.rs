@@ -1,5 +1,6 @@
 //! One agent turn: the runner that admits queued input, drives the
 //! engine, and settles the result.
+use super::session_core::SuppressedInboxReminder;
 use super::{
     checkpoint_queue_recovery, compact_action_label, consume_shown_inbox_items_locked,
     create_daemon_event_meta, deliver_inbox_arrival_row_for_route_locked,
@@ -10,6 +11,7 @@ use super::{
     INBOX_ARRIVAL_QUEUE_KEY,
 };
 
+use pa_core::session_engine::auto_retry::RetryStartReason;
 use std::sync::{Arc, Mutex};
 
 pub(super) struct TurnRunner {
@@ -618,6 +620,11 @@ impl TurnRunner {
             // success too: one row replaces TS's per-attempt error rows
             // (operator ruling 2026-09-23).
             let mut last_retry_error: Option<String> = None;
+            // Don't let a timer restart retries for unchanged unread mail.
+            // Mail arriving during backoff is new work even at the same count.
+            let mut retry_ids = None;
+            let mut last_retry_at_limit = false;
+            let mut exhausted_ids = None::<std::collections::BTreeSet<String>>;
             // A failed run's `agent_end` frame, held for the frame after it.
             let mut held_run_end: Option<Value> = None;
             // Whether the run's latest `turn_end` ran tools.
@@ -720,6 +727,8 @@ impl TurnRunner {
                 }
                 match &event {
                     EngineEvent::AgentStart => {
+                        // A new run (e.g. overflow recovery) supersedes a failed episode.
+                        exhausted_ids = None;
                         run_open_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     EngineEvent::AgentEnd { .. } => {
@@ -950,6 +959,7 @@ impl TurnRunner {
                                     super::DeliveryEnd::Handoff
                                 });
                                 core.last_turn_error = None;
+                                core.suppressed_inbox_reminder = None;
                                 // A tool-boundary handoff (including end_turn) is
                                 // not a final answer. Never drain a whole class.
                                 if let Some(inbox) = inbox
@@ -978,6 +988,23 @@ impl TurnRunner {
                             }
                             Err(error) => {
                                 core.last_turn_error = Some(error.clone());
+                                let unchanged = inbox.as_ref().zip(exhausted_ids.take()).filter(
+                                    |(store, ids)| {
+                                        !core.turn_cancelled
+                                            && !core.abort_requested
+                                            && !ids.is_empty()
+                                            && engine.inbox_is_live(store)
+                                            && store.waiting_ids() == *ids
+                                    },
+                                );
+                                if let Some((store, ids)) = unchanged {
+                                    core.suppressed_inbox_reminder =
+                                        Some(SuppressedInboxReminder {
+                                            store: Arc::downgrade(store),
+                                            ids,
+                                        });
+                                    super::queue::clear_inbox_reminders_locked(&mut core);
+                                }
                             }
                         }
                         pa_core::session_engine::compaction_trace::trace(
@@ -1213,6 +1240,13 @@ impl TurnRunner {
                         error_message,
                         reason,
                     } => {
+                        if let Some(store) = &inbox {
+                            retry_ids.get_or_insert_with(|| store.waiting_ids());
+                        }
+                        // End's attempt can include a backup that never ran.
+                        last_retry_at_limit = attempt > 0
+                            && attempt >= max_attempts
+                            && reason == RetryStartReason::Quick;
                         last_retry_error = Some(error_message.clone());
                         let mut event = json!({
                             "type": "auto_retry_start",
@@ -1222,10 +1256,8 @@ impl TurnRunner {
                             "errorMessage": error_message,
                         });
                         match reason {
-                            pa_core::session_engine::auto_retry::RetryStartReason::Quick => {}
-                            pa_core::session_engine::auto_retry::RetryStartReason::Backup {
-                                backup_model,
-                            } => {
+                            RetryStartReason::Quick => {}
+                            RetryStartReason::Backup { backup_model } => {
                                 event["reason"] = json!("backup");
                                 event["backupModel"] = json!(backup_model);
                             }
@@ -1239,6 +1271,9 @@ impl TurnRunner {
                         final_error,
                         restored_model,
                     } => {
+                        exhausted_ids = retry_ids
+                            .take()
+                            .filter(|_| last_retry_at_limit && !success && !aborted);
                         let mut event = json!({
                             "type": "auto_retry_end",
                             "success": success,

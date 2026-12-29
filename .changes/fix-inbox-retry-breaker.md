@@ -1,0 +1,1 @@
+- Unchanged unread mail no longer restarts an exhausted retry sequence on every inbox reminder. Fresh deliveries and manual prompts still run.
