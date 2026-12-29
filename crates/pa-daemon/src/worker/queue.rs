@@ -1080,14 +1080,7 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
         }
     }
     if count == 0 {
-        let before = core_guard.steering.len() + core_guard.follow_up.len();
-        core_guard
-            .steering
-            .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
-        core_guard
-            .follow_up
-            .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
-        changed |= core_guard.steering.len() + core_guard.follow_up.len() != before;
+        changed |= clear_inbox_reminders_locked(core_guard);
     } else {
         let reminder = inbox
             .with_persistence_error_clause(pa_core::session_engine::inbox::reminder_notice(count));
@@ -1268,9 +1261,18 @@ pub(super) fn withdraw_inbox_ids_locked(
     }
 }
 
+pub(super) fn clear_inbox_reminders_locked(core: &mut SessionCore) -> bool {
+    let before = core.steering.len() + core.follow_up.len();
+    let keep = |item: &QueuedItem| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY);
+    core.steering.retain(keep);
+    core.follow_up.retain(keep);
+    core.steering.len() + core.follow_up.len() != before
+}
+
 /// Admit one periodic unread reminder: while the inbox stays non-empty,
 /// a steering row repeats the waiting count (the reminderIntervalMs
-/// cycle in `agent_inbox.rs`); an empty inbox admits nothing. The count,
+/// cycle in `agent_inbox.rs`). Don't wake for the same unread IDs after a
+/// failed final retry; new arrivals and explicit prompts bypass this gate. The count,
 /// the render, and the push share ONE `SessionCore` critical section — the
 /// drain sweep's lock order (core first, then the store), like the
 /// arrival admission — so a reminder racing a draining `rlm.inbox.read`
@@ -1301,6 +1303,12 @@ pub(crate) fn admit_inbox_reminder(
         if !engine.is_live_inbox(inbox) {
             return false;
         }
+    }
+    if let Some(blocked) = &core_guard.suppressed_inbox_reminder {
+        if blocked.store.ptr_eq(&Arc::downgrade(inbox)) && blocked.ids == inbox.waiting_ids() {
+            return false;
+        }
+        core_guard.suppressed_inbox_reminder = None;
     }
     // The count re-samples under the core lock: a concurrent drain and
     // its wake-row refresh may have emptied the store since the cycle
@@ -1341,12 +1349,7 @@ pub(crate) fn admit_inbox_reminder(
         (TurnPolicy::Injected, false)
     };
     {
-        core_guard
-            .steering
-            .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
-        core_guard
-            .follow_up
-            .retain(|item| item.queue_key.as_deref() != Some(INBOX_REMINDER_QUEUE_KEY));
+        clear_inbox_reminders_locked(&mut core_guard);
         core_guard.steering.push_back(QueuedItem {
             priority: QueuePriority::Background,
             preview: Some("Inbox reminder".to_string()),
@@ -1363,10 +1366,11 @@ pub(crate) fn admit_inbox_reminder(
         });
     }
     drop(core_guard);
+    // A failed turn can withdraw this tick before we checkpoint it.
     checkpoint_queue_recovery(
         recovery,
         core,
-        QueueCheckpoint::Admitted {
+        QueueCheckpoint::Settle {
             operation: "steer_queued",
         },
     );
