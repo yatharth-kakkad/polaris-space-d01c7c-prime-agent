@@ -88,8 +88,21 @@ impl Worker {
     /// capture; the queue lanes persist BEFORE replying, so the reported queue
     /// and the durable respawn state agree (`busy` is the continuation signal).
     pub(crate) fn handle_update_snapshot(&self) -> DaemonResponse {
-        let (core_data, lanes, suspended) = {
+        // An update observer cannot overwrite a newer pickup with its older
+        // lane image. Take the journal lock before the core, as checkpoints do.
+        let mut recovery = self.recovery.lock().unwrap();
+        let (core_data, lanes, suspended, review) = {
             let core = self.core.lock().unwrap();
+            // An initializing worker's empty lanes are not its saved queue.
+            // Check readiness under the same lock that captures the image.
+            if !core.created || core.shutdown_requested {
+                return response_failure(
+                    None,
+                    "update_snapshot",
+                    "Cannot snapshot a session that is initializing or shutting down",
+                    None,
+                );
+            }
             let store = core.store.as_ref();
             let data = json!({
                 "activeSessionId": core.active_session_id,
@@ -114,15 +127,24 @@ impl Worker {
                 "busy": core.busy,
                 "compacting": core.compacting,
             });
-            (data, queue_lanes(&core), core.queued_input_suspended)
+            (
+                data,
+                queue_lanes(&core),
+                core.queued_input_suspended,
+                core.recovery_review_required,
+            )
         };
-        // Journal the lanes after releasing the core lock (record paths take
-        // the locks in the opposite order).
-        self.persist_queue_snapshot(
-            core_data["activeSessionId"].as_str().unwrap_or_default(),
-            suspended,
-            &lanes,
-        );
+        if let Some(journal) = recovery.as_mut() {
+            let id = &self.config.active_session_id;
+            if let Err(error) = journal.record_queue_review(
+                id,
+                lanes,
+                suspended,
+                review || journal.queue_review_required(id),
+            ) {
+                return response_failure(None, "update_snapshot", &error.to_string(), None);
+            }
+        }
         response_success(None, "update_snapshot", Some(core_data))
     }
 
@@ -248,35 +270,29 @@ impl Worker {
         // busy: they wait for an explicit resume.
         {
             let mut guard = self.recovery.lock().unwrap();
-            let (active_session_id, session_id, session_file, lanes, busy, suspended, review) = {
-                let core = self.core.lock().unwrap();
+            let core = self.core.lock().unwrap();
+            // A stop can race or follow a failed create. Only a live
+            // session can supersede the previous worker's checkpoint.
+            if let Some(journal) = guard.as_mut().filter(|_| core.created) {
+                let active_session_id = core.active_session_id.clone();
+                let store = core.store.as_ref();
+                let session_id = store
+                    .map(|store| store.session_id().to_string())
+                    .unwrap_or_default();
+                let session_file = store.map(|store| store.path.to_string_lossy().to_string());
                 let lanes = queue_lanes(&core);
-                let busy = !core.queued_input_suspended
-                    && (!lanes.steering.is_empty() || !lanes.follow_up.is_empty());
-                (
-                    core.active_session_id.clone(),
-                    core.store
-                        .as_ref()
-                        .map(|store| store.session_id().to_string())
-                        .unwrap_or_default(),
-                    core.store
-                        .as_ref()
-                        .map(|store| store.path.to_string_lossy().to_string()),
-                    lanes,
-                    busy,
-                    core.queued_input_suspended,
-                    core.recovery_review_required,
-                )
-            };
-            if let Some(journal) = guard.as_mut() {
+                let suspended = core.queued_input_suspended;
+                let review = core.recovery_review_required;
+                drop(core);
+                let busy =
+                    !suspended && (!lanes.steering.is_empty() || !lanes.follow_up.is_empty());
                 let _ = journal.record_queue_checkpoint_review(
                     &active_session_id,
                     &session_id,
                     session_file.as_deref(),
                     busy,
                     "shutdown",
-                    &lanes.steering,
-                    &lanes.follow_up,
+                    lanes,
                     suspended,
                     review,
                 );
@@ -606,6 +622,14 @@ impl Worker {
             let mut recovery = self.recovery.lock().unwrap();
             let mut core = self.core.lock().unwrap();
             let review = core.recovery_review_required;
+            if core.input_reopen_required {
+                return response_failure(
+                    None,
+                    "resume_queue",
+                    "The last input write is uncertain. Reopen the saved session on a fresh worker before resuming.",
+                    None,
+                );
+            }
             if !self.recovery_review_matches(&core, payload) {
                 return response_failure(
                     None,
@@ -640,8 +664,7 @@ impl Worker {
                     session_file.as_deref(),
                     has_queued_work,
                     "queue_resumed",
-                    &lanes.steering,
-                    &lanes.follow_up,
+                    lanes,
                     /*suspended*/ false,
                     /*recovery_review_required*/ false,
                 ) {
@@ -659,7 +682,10 @@ impl Worker {
             let was_suspended = core.queued_input_suspended;
             core.queued_input_suspended = false;
             core.abort_suspended_queue = false;
-            core.recovery_review_required = false;
+            if review {
+                core.recovery_review_required = false;
+                core.recovery_review_epoch += 1;
+            }
             if !core.busy {
                 core.abort_requested = false;
             }

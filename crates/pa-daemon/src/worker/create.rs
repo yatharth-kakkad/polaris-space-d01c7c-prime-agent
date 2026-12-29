@@ -2,8 +2,8 @@
 //! construction of the live session.
 use super::{
     json, paths, response_failure, response_success, restore_queue_snapshot, session_file_name,
-    Arc, EngineModelSelection, Result, RlmSessionIdentity, SessionEngine, SessionFile, VecDeque,
-    Worker,
+    Arc, EngineModelSelection, Lane, QueueLanes, Result, RlmSessionIdentity, SessionEngine,
+    SessionFile, VecDeque, Worker,
 };
 
 use serde::Deserialize as _;
@@ -11,6 +11,10 @@ use serde_json::Value;
 
 use crate::agent_engine::CreateSessionResources;
 use crate::protocol::DaemonResponse;
+use crate::session_store::SessionEntry;
+
+const RECOVERY_SESSION_REQUIRED: &str =
+    "Reopen the original saved session to review its recovered queue.";
 
 impl Worker {
     pub(super) async fn handle_create(&self, payload: &Value) -> DaemonResponse {
@@ -19,6 +23,9 @@ impl Worker {
         let _create_gate = self.create_gate.lock().await;
         let existing_summary = {
             let (core, inputs) = self.summary_inputs();
+            if core.shutdown_requested {
+                return response_failure(None, "create", "Session is shutting down", None);
+            }
             core.created.then(|| self.summary_locked(&core, inputs))
         };
         if let Some(summary) = existing_summary {
@@ -34,43 +41,56 @@ impl Worker {
                 Some(serde_json::to_value(&summary).unwrap_or(Value::Null)),
             );
         }
-        // Restore the persisted queue snapshot (crash/respawn recovery) from
-        // the worker recovery journal.
-        let (steering, follow_up, restored_suspended, recovery_review_required) = {
-            let mut guard = self.recovery.lock().unwrap();
-            match guard.as_mut() {
+        // Stage recovery without changing the journal. A failed create must
+        // leave the original picked IDs and both lanes available for retry.
+        let (
+            mut steering,
+            mut follow_up,
+            restored_suspended,
+            recovery_review_required,
+            mut picked,
+            recovery_session_id,
+        ) = {
+            let guard = self.recovery.lock().unwrap();
+            match guard.as_ref() {
                 Some(journal) => {
                     let id = &self.config.active_session_id;
-                    // A fresh process cannot distinguish an admitted-but-unstarted row
-                    // from an interrupted turn. Preserve both lanes and pause ALL work.
+                    // A picked input may have reached the model. Pause ALL work,
+                    // including legacy rows with no durable admission identity.
                     // A confirmed idle/shutdown verdict does not newly trigger review;
                     // an existing review survives even that later clean shutdown.
-                    let (saved_steering, saved_follow_up, saved_suspended) =
-                        journal.latest_queue_snapshot(id).unwrap_or_default();
+                    let (steering, follow_up, suspended) = restore_queue_snapshot(journal, id);
+                    let queued = !steering.is_empty() || !follow_up.is_empty();
                     let previous = journal
                         .get_latest()
                         .into_iter()
                         .find(|record| record.active_session_id == *id);
-                    let review = journal.queue_review_required(id)
-                        || previous.map_or(
-                            !saved_steering.is_empty() || !saved_follow_up.is_empty(),
-                            |record| record.busy || record.operation == "worker_gave_up",
-                        );
-                    if review && !journal.queue_review_required(id) {
-                        if let Err(error) = journal.record_queue_review(
-                            id,
-                            &saved_steering,
-                            &saved_follow_up,
-                            saved_suspended,
-                            /*recovery_review_required*/ true,
-                        ) {
-                            return response_failure(None, "create", &error.to_string(), None);
-                        }
-                    }
-                    let (steering, follow_up, suspended) = restore_queue_snapshot(journal, id);
-                    (steering, follow_up, suspended, review)
+                    let picked = journal.picked_input(id).cloned();
+                    let held = journal.queue_review_required(id);
+                    let review = picked.is_some()
+                        || held
+                        || previous.as_ref().map_or(queued, |record| {
+                            record.busy || record.operation == "worker_gave_up"
+                        });
+                    // Once the picked prefix is retired, a saved session's
+                    // verdict still identifies the owner of its remaining tail.
+                    let saved = previous
+                        .filter(|record| {
+                            (queued || held)
+                                && !record.session_id.is_empty()
+                                && record
+                                    .session_file
+                                    .as_ref()
+                                    .is_some_and(|file| !file.is_empty())
+                        })
+                        .map(|record| record.session_id);
+                    let owner = picked
+                        .as_ref()
+                        .map(|input| input.session_id.clone())
+                        .or(saved);
+                    (steering, follow_up, suspended, review, picked, owner)
                 }
-                None => (VecDeque::new(), VecDeque::new(), false, false),
+                None => (VecDeque::new(), VecDeque::new(), false, false, None, None),
             }
         };
         {
@@ -317,24 +337,77 @@ impl Worker {
                 trace_consent.clone(),
             )
         };
+        let reopen = !no_session && session_path.as_deref().is_some_and(std::path::Path::exists);
+        if recovery_session_id.is_some() && !reopen {
+            return response_failure(None, "create", RECOVERY_SESSION_REQUIRED, None);
+        }
         let mut store = match (&session_path, no_session) {
-            (Some(path), false) if path.exists() => {
+            (Some(path), false) if reopen => {
                 let loaded = {
                     let path = path.clone();
                     let agent_dir = self.config.agent_dir.clone();
+                    let picked = picked.clone();
                     tokio::task::spawn_blocking(move || {
                         let lease = crate::lease::acquire_runtime_session_lease(&path, &agent_dir)?;
                         pa_core::session::manager::repair_jsonl_damage(&path);
                         let mut store = SessionFile::open_windowed(&path)?;
+                        anyhow::ensure!(
+                            recovery_session_id.is_none_or(|id| id == store.session_id()),
+                            RECOVERY_SESSION_REQUIRED
+                        );
                         store.lease = Some(Arc::new(lease));
-                        Ok(store)
+                        let mut accepted = std::collections::HashSet::new();
+                        if let Some(input) = picked {
+                            let user = |entry: &SessionEntry| {
+                                entry.type_ == "message"
+                                    && entry.fields["message"]["role"] == "user"
+                            };
+                            for id in &input.entry_ids {
+                                if store.entry(id).is_some_and(user) {
+                                    accepted.insert(id.clone());
+                                }
+                            }
+                            // A compaction during the interrupted run can put the
+                            // accepted row outside the retained window. Stream only
+                            // on that miss; never hydrate the entire history here.
+                            if store.window.is_some() && accepted.len() < input.entry_ids.len() {
+                                use std::io::BufRead as _;
+                                let file = std::fs::File::open(&path)?;
+                                for line in std::io::BufReader::new(file).lines() {
+                                    let line = line?;
+                                    if !input.entry_ids.iter().any(|id| line.contains(id)) {
+                                        continue;
+                                    }
+                                    let Ok(entry) = serde_json::from_str::<SessionEntry>(&line)
+                                    else {
+                                        continue;
+                                    };
+                                    if user(&entry) && input.entry_ids.contains(&entry.id) {
+                                        accepted.insert(entry.id);
+                                    }
+                                }
+                            }
+                        }
+                        Ok((store, accepted))
                     })
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|result| result)
                 };
                 match loaded {
-                    Ok(mut opened) => {
+                    Ok((mut opened, accepted)) => {
+                        if let Some(input) = picked.as_mut().filter(|_| !accepted.is_empty()) {
+                            let lane = match input.lane {
+                                Lane::Steering => &mut steering,
+                                Lane::FollowUp => &mut follow_up,
+                            };
+                            let mut ids = input.entry_ids.iter();
+                            lane.retain(|_| ids.next().is_none_or(|id| !accepted.contains(id)));
+                            input.entry_ids.retain(|id| !accepted.contains(id));
+                            if input.entry_ids.is_empty() {
+                                picked = None;
+                            }
+                        }
                         opened.trace_upload = traces(&opened.path);
                         opened_existing_session = true;
                         if opened.skipped_lines > 0 {
@@ -621,6 +694,9 @@ impl Worker {
         // and a std MutexGuard must never ride an await point.
         let (summary, rlm_depth, persisted_plan) = {
             let (mut core, inputs) = self.summary_inputs();
+            if core.shutdown_requested {
+                return response_failure(None, "create", "Session is shutting down", None);
+            }
             core.cwd = cwd;
             core.steering = steering;
             core.follow_up = follow_up;
@@ -650,7 +726,9 @@ impl Worker {
                     }
                 }
             }
-            core.created = true;
+            // A reviewed queue is not live until setup and its recovery
+            // checkpoint have both succeeded. Normal startup stays unchanged.
+            core.created = !recovery_review_required;
             core.abort_requested = false;
             core.abort_suspended_queue = false;
             core.turn_cancelled = false;
@@ -766,9 +844,36 @@ impl Worker {
         if let Err(error) = self.bind_scheduled_jobs().await {
             return response_failure(None, "create", &error.to_string(), None);
         }
-        // Recovery journal writes must not happen while holding the core
-        // lock: record_recovery locks the core to read the store.
-        let _ = self.record_recovery(true, "create");
+        if recovery_review_required {
+            // Publish the reconciled lanes and their owner together, only
+            // after the last fallible setup step. Exclude snapshot and stop
+            // until this transition is durable, as for explicit resume.
+            let mut guard = self.recovery.lock().unwrap();
+            let Some(journal) = guard.as_mut() else {
+                return response_failure(None, "create", "Recovery journal unavailable", None);
+            };
+            let mut core = self.core.lock().unwrap();
+            if core.shutdown_requested {
+                return response_failure(None, "create", "Session is shutting down", None);
+            }
+            let mut lanes = QueueLanes::from_live(&core.steering, &core.follow_up);
+            lanes.picked = picked;
+            if let Err(error) = journal.record_queue_checkpoint_review(
+                &core.active_session_id,
+                &summary.session_id,
+                summary.session_file.as_deref(),
+                /*busy*/ true,
+                "create",
+                lanes,
+                restored_suspended,
+                /*recovery_review_required*/ true,
+            ) {
+                return response_failure(None, "create", &error.to_string(), None);
+            }
+            core.created = true;
+        } else {
+            let _ = self.record_recovery(true, "create");
+        }
         let session_id = summary.session_id.clone();
         if let Some(registration) = &self.registration {
             registration.notify_session_created(session_id);

@@ -227,7 +227,7 @@ impl SessionFile {
     ///
     /// Returns an error when the store only holds a window without a file,
     /// or the append, flush, sync, or the bootstrap rewrite fails.
-    pub(super) fn persist_built_entry(&mut self, mut entry: SessionEntry) -> Result<String> {
+    pub(crate) fn persist_built_entry(&mut self, mut entry: SessionEntry) -> Result<String> {
         entry.parent_id.clone_from(&self.leaf_id);
         anyhow::ensure!(
             self.window.is_none() || self.path.exists(),

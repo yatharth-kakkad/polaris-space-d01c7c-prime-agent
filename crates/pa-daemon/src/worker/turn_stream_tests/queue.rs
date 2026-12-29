@@ -1646,3 +1646,130 @@ async fn recovery_review_parks_even_after_an_ordinary_suspension_is_cleared() {
         "explicitly resumed work did not settle"
     );
 }
+
+#[tokio::test]
+async fn fail_user_write_on_autonomous_continuation() {
+    assert_failed_user_write(
+        vec![
+            EngineEvent::UserMessage(json!({"role": "user", "content": "go"})),
+            EngineEvent::TurnEnd {
+                message: json!({"role": "assistant", "stopReason": "stop"}),
+                tool_results: vec![],
+            },
+            EngineEvent::TurnStart,
+        ],
+        /*suppress_abort*/ false,
+        &[true, false],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn fail_user_write_during_suppressed_abort() {
+    assert_failed_user_write(vec![], /*suppress_abort*/ true, &[false]).await;
+}
+
+async fn assert_failed_user_write(
+    mut frames: Vec<EngineEvent>,
+    suppress_abort: bool,
+    expected_acks: &[bool],
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = Worker::new(
+        WorkerConfig {
+            socket_path: dir.path().join("worker.sock"),
+            supervisor_socket_path: PathBuf::new(),
+            token: "token".to_string(),
+            worker_instance_id: "initial".to_string(),
+            active_session_id: "burst-session".to_string(),
+            agent_dir: dir.path().join("agent"),
+            recovery_journal_path: dir.path().join("recovery.jsonl"),
+            telemetry_disabled: Some(true),
+            script: Some(json!({"responses": []})),
+        },
+        /*registration*/ None,
+    );
+    *worker.recovery.lock().unwrap() =
+        Some(WorkerRecoveryJournal::open(&worker.config.recovery_journal_path).unwrap());
+    let (done, settled) = oneshot::channel();
+    let mut item = queued_prompt("go", TurnPolicy::Queued);
+    item.done = Some(TurnWaiter::Settled(done));
+    let mut store =
+        crate::session_store::SessionFile::create("/fixture", /*parent_session*/ None, 0);
+    store.set_path(dir.path().join("session.jsonl"));
+    store.rewrite().unwrap();
+    {
+        let mut core = worker.core.lock().unwrap();
+        core.created = true;
+        core.store = Some(store);
+        core.pending_input = Some(crate::worker::queue::PendingInput {
+            lane: Lane::Steering,
+            rows: [("reserved".to_string(), item.recovery_record())].into(),
+        });
+    }
+    let fail_at = frames.len();
+    let failed_row =
+        json!({"role": "user", "content": if suppress_abort { "go" } else { "continue" }});
+    frames.push(EngineEvent::UserMessage(failed_row.clone()));
+    frames.push(EngineEvent::Done(Ok(())));
+    let engine = Arc::new(GateProbeEngine {
+        frames,
+        ..GateProbeEngine::default()
+    });
+    let core = Arc::clone(&worker.core);
+    let target = dir.path().to_path_buf();
+    let delivered = std::sync::atomic::AtomicUsize::new(0);
+    *engine.before_delivery.lock().unwrap() = Some(Box::new(move || {
+        if delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == fail_at {
+            let mut core = core.lock().unwrap();
+            core.abort_requested = suppress_abort;
+            core.turn_cancelled = suppress_abort;
+            core.suppress_aborted_row = suppress_abort;
+            // An actual directory cannot accept the row; the journal remains writable.
+            core.store.as_mut().unwrap().set_path(target.clone());
+        }
+    }));
+    let runner = TurnRunner {
+        core: Arc::clone(&worker.core),
+        recovery: Arc::clone(&worker.recovery),
+        ..burst_runner(engine.clone())
+    };
+    let mut events = runner.events.subscribe();
+    runner
+        .run_turn(engine.clone(), Lane::Steering, vec![item])
+        .await;
+
+    assert_eq!(engine.user_acks.lock().unwrap().as_slice(), expected_acks);
+    let result = settled
+        .await
+        .expect("the write failure must settle the waiter");
+    let TurnSettle::Failed(error) = result else {
+        panic!("expected a failed write, got {result:?}");
+    };
+    let events = runner_events(&mut events);
+    assert!(!events.iter().any(|event| event["message"] == failed_row));
+    assert_eq!(
+        events
+            .iter()
+            .rev()
+            .find(|event| event["type"] == "turn_end"),
+        Some(&json!({"type": "turn_end", "error": error}))
+    );
+    let reviewed = {
+        let core = worker.core.lock().unwrap();
+        assert_eq!(core.last_turn_error.as_ref(), Some(&error));
+        assert!(core.recovery_review_required && core.queued_input_suspended);
+        json!({"recoveryReviewToken": worker.recovery_review_token(&core)})
+    };
+    let (steering, follow_up, _) = WorkerRecoveryJournal::read_queue_snapshot(
+        &worker.config.recovery_journal_path,
+        &worker.config.active_session_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        steering.is_empty() && follow_up.is_empty(),
+        "no input to replay"
+    );
+    assert!(!worker.handle_resume_queue(&reviewed).success);
+}

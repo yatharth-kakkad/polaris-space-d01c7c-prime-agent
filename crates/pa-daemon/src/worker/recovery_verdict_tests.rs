@@ -4,6 +4,10 @@ use super::*;
 fn worker_with_journal() -> Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-worker-verdict-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
+    scripted_worker_with_journal(&dir, json!({ "responses": ["ack"] }))
+}
+
+fn scripted_worker_with_journal(dir: &std::path::Path, script: Value) -> Arc<Worker> {
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -13,7 +17,7 @@ fn worker_with_journal() -> Arc<Worker> {
         agent_dir: dir.join("agent"),
         recovery_journal_path: dir.join("recovery.jsonl"),
         telemetry_disabled: None,
-        script: Some(json!({ "responses": ["ack"] })),
+        script: Some(script),
     };
     let worker = Arc::new(Worker::new(config, None));
     // The journal is opened in `serve()`; tests open it directly so the
@@ -366,6 +370,404 @@ async fn recovery_resume_payload(worker: &Worker) -> Value {
     assert_eq!(queue["recoveryReviewRequired"], true);
     assert!(queue["recoveryReviewToken"].is_string());
     json!({ "recoveryReviewToken": queue["recoveryReviewToken"] })
+}
+
+#[tokio::test]
+async fn recovery_checkpoint_keeps_picked_input_until_the_user_row_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    // The scripted engine (unlike the faux provider) holds BEFORE emitting its user row.
+    let worker = scripted_worker_with_journal(
+        dir.path(),
+        json!({ "responses": [{ "text": "held", "delayMs": 60_000 }] }),
+    );
+    let create = json!({ "sessionPath": dir.path().join("session.jsonl"), "cwd": dir.path(), "name": "held" });
+    assert!(dispatch(&worker, "create", &create).await.success);
+    assert!(
+        dispatch(&worker, "prompt", &json!({ "message": "picked" }))
+            .await
+            .success
+    );
+    // Both a concurrent admission and a read-only update snapshot can refresh the journal.
+    assert!(
+        dispatch(&worker, "follow_up", &json!({ "message": "later" }))
+            .await
+            .success
+    );
+    let snapshot = dispatch(&worker, "update_snapshot", &json!({})).await;
+    assert_eq!(snapshot.data.unwrap()["busy"], true);
+    let (steering, follow_up, _) = WorkerRecoveryJournal::read_queue_snapshot(
+        &worker.config.recovery_journal_path,
+        &worker.config.active_session_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+    let texts = |lane: Vec<crate::journal::WorkerQueueItemRecord>| {
+        lane.into_iter()
+            .map(|item| item.message)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(steering), ["picked"]);
+    assert_eq!(texts(follow_up), ["later"]);
+}
+
+#[tokio::test]
+async fn recovery_guard_cancelled_pick_is_gone_before_turn_settle() {
+    for command in [
+        "abort_and_clear_queue",
+        "abort",
+        "abort_and_send_queued",
+        "cancel_prompt_admission",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = scripted_worker_with_journal(
+            dir.path(),
+            json!({ "responses": [{ "text": "held", "delayMs": 60_000 }] }),
+        );
+        let create = json!({ "sessionPath": dir.path().join("session.jsonl"), "cwd": dir.path(), "name": "held" });
+        assert!(dispatch(&worker, "create", &create).await.success);
+        let prompt = json!({ "message": "picked", "admissionId": "owned" });
+        assert!(dispatch(&worker, "prompt", &prompt).await.success);
+        assert!(
+            dispatch(&worker, "follow_up", &json!({ "message": "later" }))
+                .await
+                .success
+        );
+        let snapshot = || {
+            WorkerRecoveryJournal::read_queue_snapshot(
+                &worker.config.recovery_journal_path,
+                &worker.config.active_session_id,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(snapshot().0[0].message, "picked");
+        let cancel = json!({ "admissionId": "owned", "cancelOwned": true });
+        assert!(dispatch(&worker, command, &cancel).await.success);
+        // On this current-thread runtime the turn cannot settle until we yield.
+        assert!(worker.core.lock().unwrap().busy);
+        let (steering, follow_up, _) = snapshot();
+        assert!(
+            steering.is_empty(),
+            "{command} left {steering:?} replayable"
+        );
+        assert_eq!(
+            follow_up.len(),
+            usize::from(command != "abort_and_clear_queue")
+        );
+        // A later snapshot during the drain cannot put the reservation back.
+        assert!(
+            dispatch(&worker, "update_snapshot", &json!({}))
+                .await
+                .success
+        );
+        assert!(
+            snapshot().0.is_empty(),
+            "{command} resurrected a cancelled pick"
+        );
+        assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+    }
+}
+
+#[tokio::test]
+async fn recovery_guard_abort_reports_an_unpersisted_withdrawal() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = scripted_worker_with_journal(dir.path(), json!({ "responses": [] }));
+    let create = json!({ "noSession": true, "cwd": dir.path() });
+    assert!(dispatch(&worker, "create", &create).await.success);
+    let _pause = worker.hold_queued_work_pause("cancel");
+    assert!(
+        dispatch(&worker, "prompt", &json!({ "message": "pending" }))
+            .await
+            .success
+    );
+    let path = &worker.config.recovery_journal_path;
+    std::fs::rename(path, dir.path().join("saved")).unwrap();
+    std::fs::create_dir(path).unwrap();
+    assert!(!dispatch(&worker, "abort", &json!({})).await.success);
+}
+
+async fn reviewed_direct_worker(dir: &std::path::Path) -> Arc<Worker> {
+    let worker = scripted_worker_with_journal(dir, json!({ "responses": [] }));
+    let direct = serde_json::from_value(json!({
+        "message": "direct", "policy": "direct", "queue_visible": false,
+    }))
+    .unwrap();
+    worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_snapshot("target-session", &[direct], &[], /*suspended*/ false)
+        .unwrap();
+    let create = json!({ "sessionPath": dir.join("session.jsonl"), "cwd": dir, "name": "held" });
+    assert!(dispatch(&worker, "create", &create).await.success);
+    worker
+}
+
+#[tokio::test]
+async fn recovery_guard_plain_abort_preserves_the_parked_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = reviewed_direct_worker(dir.path()).await;
+    let before = recovery_resume_payload(&worker).await;
+    assert!(dispatch(&worker, "abort", &json!({})).await.success);
+    assert_eq!(recovery_resume_payload(&worker).await, before);
+}
+
+#[tokio::test]
+async fn recovery_guard_failed_review_edit_keeps_the_original_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = reviewed_direct_worker(dir.path()).await;
+    let before = recovery_resume_payload(&worker).await;
+    let path = &worker.config.recovery_journal_path;
+    std::fs::rename(path, dir.path().join("saved")).unwrap();
+    std::fs::create_dir(path).unwrap();
+    for mutation in [
+        json!({ "type": "delete" }),
+        json!({ "type": "replace", "lane": "followUp", "text": "new" }),
+    ] {
+        let mut edit = before.clone();
+        edit["lane"] = json!("steering");
+        edit["index"] = json!(0);
+        edit["expectedText"] = json!("direct");
+        edit["mutation"] = mutation;
+        assert!(
+            !dispatch(&worker, "mutate_queued_message", &edit)
+                .await
+                .success
+        );
+        assert_eq!(recovery_resume_payload(&worker).await, before);
+    }
+}
+
+#[tokio::test]
+async fn recovery_guard_committed_resume_survives_failed_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = reviewed_direct_worker(dir.path()).await;
+    assert!(dispatch(&worker, "clear_queue", &json!({})).await.success);
+    let reviewed = recovery_resume_payload(&worker).await;
+    // Only the all-idle rewrite fails. The release append is already durable.
+    let path = &worker.config.recovery_journal_path;
+    std::fs::create_dir(path.with_extension(format!("jsonl.tmp-{}", std::process::id()))).unwrap();
+    let response = dispatch(&worker, "resume_queue", &reviewed).await;
+    assert!(response.success, "resume failed: {response:?}");
+    assert!(!worker.core.lock().unwrap().recovery_review_required);
+    *worker.recovery.lock().unwrap() = None;
+    let reopened = WorkerRecoveryJournal::open(path).unwrap();
+    assert!(!reopened.queue_review_required("target-session"));
+}
+
+#[tokio::test]
+async fn recovery_review_rejects_reused_token_after_failed_pickup() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = reviewed_direct_worker(dir.path()).await;
+    let pause = worker.hold_queued_work_pause("pickup");
+    let (done, settled) = tokio::sync::oneshot::channel();
+    worker.core.lock().unwrap().steering[0].done = Some(super::queue::TurnWaiter::Settled(done));
+    let reviewed = recovery_resume_payload(&worker).await;
+    assert!(dispatch(&worker, "resume_queue", &reviewed).await.success);
+
+    // The release committed, but pickup cannot reserve the entry. The exact
+    // same row returns to review on the same worker.
+    let path = &worker.config.recovery_journal_path;
+    let saved = dir.path().join("saved");
+    std::fs::rename(path, &saved).unwrap();
+    std::fs::create_dir(path).unwrap();
+    drop(pause);
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), settled)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, super::queue::TurnSettle::Failed(_)));
+    std::fs::remove_dir(path).unwrap();
+    std::fs::rename(saved, path).unwrap();
+
+    let _pause = worker.hold_queued_work_pause("review");
+    let fresh = recovery_resume_payload(&worker).await;
+    assert!(!dispatch(&worker, "resume_queue", &reviewed).await.success);
+    assert!(dispatch(&worker, "resume_queue", &fresh).await.success);
+    assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+}
+
+async fn failed_user_append_worker(dir: &std::path::Path) -> Arc<Worker> {
+    let worker = scripted_worker_with_journal(dir, json!({ "responses": ["unreachable"] }));
+    let path = dir.join("session.jsonl");
+    let create = json!({ "sessionPath": path, "cwd": dir, "name": "held" });
+    assert!(dispatch(&worker, "create", &create).await.success);
+    // Fail the real append path without making the recovery journal unavailable.
+    let saved = dir.join("original.jsonl");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let result = dispatch(
+        &worker,
+        "prompt_and_wait",
+        &json!({ "message": "uncertain" }),
+    )
+    .await;
+    assert!(
+        !result.success,
+        "a failed user append must not report success"
+    );
+    worker
+}
+
+#[tokio::test]
+async fn recovery_review_cannot_retry_a_failed_user_append_without_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = failed_user_append_worker(dir.path()).await;
+    let reviewed = recovery_resume_payload(&worker).await;
+    assert!(!dispatch(&worker, "resume_queue", &reviewed).await.success);
+    assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+    let (steering, _, _) = WorkerRecoveryJournal::read_queue_snapshot(
+        &worker.config.recovery_journal_path,
+        &worker.config.active_session_id,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(steering.len(), 1);
+    assert_eq!(steering[0].message, "uncertain");
+}
+
+#[tokio::test]
+async fn recovery_guard_idle_failed_append_cannot_survive_acknowledged_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let worker = failed_user_append_worker(dir.path()).await;
+    assert!(
+        dispatch(&worker, "abort_and_clear_queue", &json!({}))
+            .await
+            .success
+    );
+    let reviewed = recovery_resume_payload(&worker).await;
+    assert!(!dispatch(&worker, "resume_queue", &reviewed).await.success);
+    assert!(
+        dispatch(&worker, "update_snapshot", &json!({}))
+            .await
+            .success
+    );
+    assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+    // Transfer exclusive journal ownership just as worker exit would.
+    *worker.recovery.lock().unwrap() = None;
+
+    // Restore the original header without a user row. The cancelled prompt
+    // must not be offered for replay by the replacement worker.
+    let path = dir.path().join("session.jsonl");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(dir.path().join("original.jsonl"), &path).unwrap();
+    let replacement = scripted_worker_with_journal(dir.path(), json!({ "responses": [] }));
+    let create = json!({ "sessionPath": path, "cwd": dir.path() });
+    assert!(dispatch(&replacement, "create", &create).await.success);
+    let queue = dispatch(&replacement, "get_queue", &json!({}))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(queue["steering"], json!([]));
+    assert!(dispatch(&replacement, "shutdown", &json!({})).await.success);
+}
+
+#[tokio::test]
+async fn recovery_review_resumes_only_unaccepted_inputs_even_with_identical_text() {
+    let live = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let worker = scripted_worker_with_journal(
+        live.path(),
+        json!({ "engine": "faux", "responses": [{ "text": "held", "delayMs": 60_000 }] }),
+    );
+    let create = |dir: &std::path::Path| {
+        json!({
+            "sessionPath": dir.join("session.jsonl"),
+            "cwd": dir,
+            "name": "recovery",
+        })
+    };
+    assert!(
+        dispatch(&worker, "create", &create(live.path()))
+            .await
+            .success
+    );
+    let mut events = worker.events.subscribe();
+    let pause = worker.hold_queued_work_pause("recovery");
+    for (command, text) in [
+        ("prompt", "repeat"),
+        ("steer", "repeat"),
+        ("follow_up", "last"),
+    ] {
+        assert!(
+            dispatch(&worker, command, &json!({ "message": text }))
+                .await
+                .success
+        );
+    }
+    drop(pause);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let frame = events.recv().await.unwrap();
+            if frame.outbound_type == "session_event" {
+                let event = &serde_json::from_slice::<Value>(&frame.payload).unwrap()["event"];
+                if event["type"] == "message_end" && event["message"]["role"] == "user" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the first user row is durable while the answer is held");
+
+    // Capture the crash boundary before any further queue mutation or clean shutdown.
+    // Reopen those exact bytes on a fresh worker, not the original's later idle journal.
+    for name in ["session.jsonl", "recovery.jsonl"] {
+        std::fs::copy(live.path().join(name), saved.path().join(name)).unwrap();
+    }
+    assert!(dispatch(&worker, "shutdown", &json!({})).await.success);
+    let replacement = scripted_worker_with_journal(saved.path(), json!({ "responses": ["ack"] }));
+    assert!(
+        dispatch(&replacement, "create", &create(saved.path()))
+            .await
+            .success
+    );
+    let reviewed = recovery_resume_payload(&replacement).await;
+    let queue = dispatch(&replacement, "get_queue", &json!({}))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(queue["steering"], json!(["repeat"]));
+    assert_eq!(queue["followUp"], json!(["last"]));
+    assert_eq!(
+        replacement
+            .core
+            .lock()
+            .unwrap()
+            .steering
+            .front()
+            .map(|item| item.policy),
+        Some(TurnPolicy::Queued),
+        "the surviving row is the queued steer, not the identical direct prompt"
+    );
+    assert!(
+        dispatch(&replacement, "resume_queue", &reviewed)
+            .await
+            .success
+    );
+    let idle = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        dispatch(&replacement, "wait_for_idle", &json!({})),
+    )
+    .await
+    .expect("the reviewed tail settles");
+    assert!(idle.success);
+    let messages = dispatch(&replacement, "get_messages", &json!({}))
+        .await
+        .data
+        .unwrap();
+    let users: Vec<_> = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(crate::types::message_text)
+        .collect();
+    assert_eq!(users, ["repeat", "repeat", "last"]);
+    assert!(dispatch(&replacement, "shutdown", &json!({})).await.success);
 }
 
 #[tokio::test]

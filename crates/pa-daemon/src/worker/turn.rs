@@ -14,6 +14,13 @@ use super::{
 use pa_core::session_engine::auto_retry::RetryStartReason;
 use std::sync::{Arc, Mutex};
 
+enum InputFailure {
+    /// No session append was attempted. The input can be reviewed in this worker.
+    Pickup,
+    /// An append may have reached disk despite an error (e.g. a failed sync).
+    Unconfirmed,
+}
+
 pub(super) struct TurnRunner {
     pub(crate) core: Arc<Mutex<SessionCore>>,
     pub(super) input_pauses: crate::session_input_pause::InputPauseTable,
@@ -109,10 +116,8 @@ impl TurnRunner {
                 }
             };
             if let Some((lane, items)) = item {
-                // No pickup checkpoint: admission recorded its busy evidence; the
-                // settle's `turn_end` verdict parks the session later. The item leaves
-                // the queue projection BEFORE its turn starts (a stale row would
-                // reject a browse edit).
+                // The live queue loses the picked rows immediately. Recovery retains
+                // them separately until their user entries reach the session file.
                 let visible_index = items.iter().position(|item| item.queue_visible);
                 let anchor = visible_index.map(|index| &items[index]);
                 {
@@ -253,6 +258,24 @@ impl TurnRunner {
             .iter()
             .filter_map(|item| item.admission_id.clone())
             .collect();
+        if core
+            .store
+            .as_ref()
+            .is_some_and(|store| !store.path.as_os_str().is_empty())
+            && items.first().is_some_and(|item| {
+                item.custom_message.is_none()
+                    && crate::session_commands::parse_prompt_session_command(&item.message)
+                        .is_none()
+            })
+        {
+            core.pending_input = Some(super::queue::PendingInput {
+                lane,
+                rows: items
+                    .iter()
+                    .map(|item| (uuid::Uuid::new_v4().to_string(), item.recovery_record()))
+                    .collect(),
+            });
+        }
         core.busy = true;
         core.abort_requested = false;
         core.abort_suspended_queue = false;
@@ -487,12 +510,14 @@ impl TurnRunner {
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
 
-        let prompt_index = {
+        let (prompt_index, checkpoint_pickup) = {
             let core = self.core.lock().unwrap();
-            core.store
+            let index = core
+                .store
                 .as_ref()
                 .map_or(0, crate::session_store::SessionFile::message_count)
-                / 2
+                / 2;
+            (index, core.pending_input.is_some())
         };
         let request = PromptRequest {
             batch: batched
@@ -604,6 +629,7 @@ impl TurnRunner {
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
+        let recovery = Arc::clone(&self.recovery);
         let turn = tokio::task::spawn_blocking(move || {
             // The engine's own terminal `turn_end` frame keeps the
             // trailing `Done` fallback silent.
@@ -634,7 +660,14 @@ impl TurnRunner {
             let mut pending_cells = std::collections::HashMap::new();
             let mut superseded_cells = std::collections::BTreeSet::new();
             let mut answered = false;
+            let mut input_failure = None::<String>;
             let mut emit = |mut event: EngineEvent| -> bool {
+                if let Some(error) = &input_failure {
+                    if !matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
+                        return false;
+                    }
+                    event = EngineEvent::Done(Err(error.clone()));
+                }
                 // A cancelled turn stops consuming its own events, except the frames
                 // TS still broadcasts for an interrupted turn: aborted row/tool settle
                 // frames and the trailing `Done` (a dropped Done hung `prompt_and_wait`
@@ -715,8 +748,10 @@ impl TurnRunner {
                 // Durable model cleanup is independent of visual abort-row
                 // suppression and emits no client-facing frame. An admitted user
                 // row passes too: the core put it in the live context, so the
-                // transcript must keep it.
+                // transcript must keep it or report the failed write, even when
+                // the aborting command suppresses the normal terminal frames.
                 if core.abort_requested
+                    && input_failure.is_none()
                     && !matches!(
                         &event,
                         EngineEvent::ModelChange(_) | EngineEvent::UserMessage(_)
@@ -825,9 +860,38 @@ impl TurnRunner {
                             return false;
                         }
                     }
-                    // A `message` entry per row (TS's appendMessage path).
-                    EngineEvent::UserMessage(message)
-                    | EngineEvent::AssistantMessage(message)
+                    // The ACK gates provider dispatch for every user row, including
+                    // continuations after the picked batch exhausted its reservations.
+                    EngineEvent::UserMessage(message) => {
+                        let reserved_id = core
+                            .pending_input
+                            .as_ref()
+                            .and_then(|input| input.rows.front())
+                            .map(|(id, _)| id.clone());
+                        if let Some(store) = core.store.as_mut() {
+                            let fields = json!({ "message": message });
+                            let write = if let Some(id) = reserved_id {
+                                store.persist_built_entry(crate::session_store::SessionEntry {
+                                    id,
+                                    type_: "message".to_string(),
+                                    parent_id: None,
+                                    timestamp: crate::util::now_iso(),
+                                    fields,
+                                })
+                            } else {
+                                store.persist_entry("message", fields)
+                            };
+                            if let Err(error) = write {
+                                input_failure = Some(format!(
+                                    "Cannot confirm the user input write; reopen the session before reviewing the queue: {error:#}"
+                                ));
+                                core.abort_requested = true;
+                                core.input_reopen_required = true;
+                                return false;
+                            }
+                        }
+                    }
+                    EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
                             let _ = store.persist_entry("message", json!({ "message": message }));
@@ -923,6 +987,12 @@ impl TurnRunner {
                 {
                     accepted_rows += 1;
                     accepted_prefix_seen.store(accepted_rows, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(input) = &mut core.pending_input {
+                        input.rows.pop_front();
+                        if input.rows.is_empty() {
+                            core.pending_input = None;
+                        }
+                    }
                     if let Some(inbox) = inbox
                         .as_ref()
                         .filter(|_| arrival_row == Some(accepted_rows - 1))
@@ -1218,7 +1288,9 @@ impl TurnRunner {
                     EngineEvent::Done(Ok(())) if !engine_turn_ended => {
                         vec![json!({ "type": "turn_end" })]
                     }
-                    EngineEvent::Done(Err(error)) if !engine_turn_ended => {
+                    EngineEvent::Done(Err(error))
+                        if input_failure.is_some() || !engine_turn_ended =>
+                    {
                         herdr_settle_error_seen
                             .lock()
                             .unwrap()
@@ -1394,6 +1466,22 @@ impl TurnRunner {
                         || core.lock().unwrap().retry_abort_requested
                 }
             };
+            // Reserve the actual session entry IDs before admission. Recovery
+            // retires a row only when it finds the corresponding complete entry.
+            if checkpoint_pickup {
+                if let Err(error) = super::queue::try_checkpoint_queue_recovery(
+                    &recovery,
+                    &core,
+                    QueueCheckpoint::Admitted {
+                        operation: "input_picked",
+                    },
+                ) {
+                    emit(EngineEvent::Done(Err(format!(
+                        "Cannot persist input pickup; review the queue: {error:#}"
+                    ))));
+                    return (held_run_end, Some(InputFailure::Pickup));
+                }
+            }
             let parked = {
                 let mut core = core.lock().unwrap();
                 std::mem::take(&mut core.pending_next_turn)
@@ -1424,9 +1512,15 @@ impl TurnRunner {
                 engine.set_prompt_context_boundary(prompt_context_leaf);
             }
             engine.run_prompt(prompt_index, request, &aborted_probe, &mut emit);
-            held_run_end
+            (
+                held_run_end,
+                input_failure.map(|_| InputFailure::Unconfirmed),
+            )
         });
-        let held_run_end = turn.await.ok().flatten();
+        let (held_run_end, input_failure) = turn.await.unwrap_or_else(|error| {
+            eprintln!("pa-daemon: turn task failed: {error}");
+            (None, checkpoint_pickup.then_some(InputFailure::Unconfirmed))
+        });
         let accepted_rows = accepted_prefix.load(std::sync::atomic::Ordering::SeqCst);
         // The emit path is joined: a stale parked partial must not
         // surface after the settle events.
@@ -1438,10 +1532,23 @@ impl TurnRunner {
 
         let more_queued = {
             let mut core = self.core.lock().unwrap();
-            // A shutdown never loses admitted input: the batch items whose
-            // transcript row never persisted exist nowhere else, so they
-            // return to the front of their lane, in order.
-            if core.shutdown_requested && !core.turn_cancelled {
+            // Also fence a failed join: the writer may have stopped mid-append.
+            core.input_reopen_required |= matches!(input_failure, Some(InputFailure::Unconfirmed));
+            // A failed sync may follow a complete append. Keep uncancelled
+            // reservations through shutdown for reconciliation on fresh open.
+            if core.turn_cancelled || !core.input_reopen_required {
+                core.pending_input = None;
+            }
+            if input_failure.is_some() {
+                core.recovery_review_required = true;
+                core.queued_input_suspended = true;
+            }
+            // The unaccepted tail exists nowhere else. A failed persistence
+            // boundary must park it for review, not spin or silently drop it.
+            if (core.shutdown_requested || input_failure.is_some())
+                && core.pending_input.is_none()
+                && !core.turn_cancelled
+            {
                 let lane_items = match lane {
                     Lane::Steering => &mut core.steering,
                     Lane::FollowUp => &mut core.follow_up,

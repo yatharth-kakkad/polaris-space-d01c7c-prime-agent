@@ -6,8 +6,7 @@
 use serde_json::Value;
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
-use crate::worker::Lane;
-use crate::worker::{parse_prompt_images, Worker};
+use crate::worker::{parse_prompt_images, Lane, QueuedItem, SessionCore, Worker};
 
 /// The wire lane names: `"steering"` and `"followUp"`.
 fn wire_lane(value: Option<&Value>) -> Option<Lane> {
@@ -21,11 +20,8 @@ fn wire_lane(value: Option<&Value>) -> Option<Lane> {
 impl Worker {
     /// `mutate_queued_message { lane, index, expectedText, mutation }`:
     /// apply one delete/move/replace against the queue preview.
-    /// Rejections are statuses, not errors; only a malformed request fails the command.
+    /// Rejections are statuses; malformed requests and failed review commits are errors.
     pub(crate) fn handle_mutate_queued_message(&self, payload: &Value) -> DaemonResponse {
-        // The delete error the rejected waiter sees; a prompt_and_wait
-        // caller surfaces it as the command failure.
-        const DELETED: &str = crate::worker::QUEUED_PROMPT_DELETED;
         if let Err(response) = self.require_created("mutate_queued_message") {
             return response;
         }
@@ -70,7 +66,11 @@ impl Worker {
             );
         }
         let index = index as usize;
-        let (status, queue_changed): (&'static str, bool) = {
+        // Reviewed edits and resume use the same recovery -> core lock order.
+        // No other client may observe an edit that the journal did not accept.
+        let reviewed = payload.get("recoveryReviewToken").is_some();
+        let status = {
+            let mut recovery = reviewed.then(|| self.recovery.lock().unwrap());
             let mut core = self.core.lock().unwrap();
             if !self.recovery_review_matches(&core, payload) {
                 return response_failure(
@@ -80,80 +80,71 @@ impl Worker {
                     None,
                 );
             }
-            let status = match lane {
-                Lane::Steering => mutate_lane(
-                    &mut core.steering,
-                    index,
-                    expected,
-                    mutation,
-                    mutation_type,
-                    DELETED,
-                ),
-                Lane::FollowUp => mutate_lane(
-                    &mut core.follow_up,
-                    index,
-                    expected,
-                    mutation,
-                    mutation_type,
-                    DELETED,
-                ),
+            let commit_review = |core: &SessionCore| {
+                if !core.recovery_review_required {
+                    return Ok(());
+                }
+                let Some(journal) = recovery.as_deref_mut().and_then(Option::as_mut) else {
+                    anyhow::bail!("Recovery journal unavailable");
+                };
+                let lanes = crate::worker::queue_lanes(core);
+                let store = core.store.as_ref();
+                let session_file = store.map(|store| store.path.to_string_lossy().to_string());
+                journal.record_queue_checkpoint_review(
+                    &core.active_session_id,
+                    store.map_or("", crate::session_store::SessionFile::session_id),
+                    session_file.as_deref(),
+                    core.busy || !lanes.steering.is_empty() || !lanes.follow_up.is_empty(),
+                    "queue_mutated",
+                    lanes,
+                    core.queued_input_suspended,
+                    /*recovery_review_required*/ true,
+                )
+            };
+            let status = match mutate_lane(
+                &mut core,
+                lane,
+                index,
+                expected,
+                mutation,
+                mutation_type,
+                commit_review,
+            ) {
+                Ok(status) => status,
+                Err(error) => {
+                    eprintln!("pa-daemon: recovery queue edit failed: {error:#}");
+                    return response_failure(
+                        None,
+                        "mutate_queued_message",
+                        "Could not persist recovery queue edit",
+                        None,
+                    );
+                }
             };
             if status == "applied" {
-                // A replace onto another lane is an arrival there: the item
-                // keeps its priority and enqueues by it. The non-overlapping
-                // direction pairs only - `target != lane` holds for every reached arm.
-                if mutation_type == "replace" {
-                    if let Some(target) =
-                        wire_lane(mutation.get("lane")).filter(|target| *target != lane)
-                    {
-                        let item = match (lane, target) {
-                            (Lane::Steering, Lane::FollowUp) => core.steering.remove(index),
-                            (Lane::FollowUp, Lane::Steering) => core.follow_up.remove(index),
-                            _ => None,
-                        };
-                        if let Some(item) = item {
-                            let target_lane = match target {
-                                Lane::Steering => &mut core.steering,
-                                Lane::FollowUp => &mut core.follow_up,
-                            };
-                            crate::worker::enqueue_priority(target_lane, item);
-                        }
-                    }
-                }
                 crate::worker::clear_withdrawn_progress_note(&core, self.engine.as_ref());
-                (status, true)
-            } else {
-                (status, false)
             }
+            status
         };
-        // Every applied mutation resumes the suspension (TS's delete and
-        // replace arms call resumeQueuedWork).
         if status == "applied" {
-            self.resume_queued_input();
+            // Only an ordinary edit resumes the suspension. A reviewed queue
+            // stays parked until a separate, token-authorized resume.
+            if !reviewed {
+                self.resume_queued_input();
+                self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
+                    operation: "queue_mutated",
+                });
+            }
+            let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
+            if !reviewed && mutation_type != "move" {
+                self.work_notify.notify_one();
+            }
         }
-        let response = response_success(
+        response_success(
             None,
             "mutate_queued_message",
             Some(serde_json::json!({ "status": status })),
-        );
-        if !queue_changed {
-            return response;
-        }
-        // Same post-mutation flow as the admission paths: persist the lanes,
-        // push the projection, and wake the turn runner.
-        let core = self.core.lock().unwrap();
-        let snapshot = Self::snapshot_locked(&core);
-        drop(core);
-        // The edit refreshed the lanes: the verdict follows them (a delete
-        // of the last queued item settles the session back to idle).
-        self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
-            operation: "queue_mutated",
-        });
-        let _ = self.emit_action_update(&snapshot);
-        if mutation_type != "move" {
-            self.work_notify.notify_one();
-        }
-        response
+        )
     }
 
     /// Bind an explicit recovery review to this worker and all execution-affecting
@@ -185,6 +176,7 @@ impl Worker {
             "domain": "prime-agent.worker-recovery-review.v1",
             "workerInstanceId": self.config.worker_instance_id,
             "generation": core.generation,
+            "reviewEpoch": core.recovery_review_epoch,
             "activeSessionId": core.active_session_id,
             "sessionId": core.store.as_ref().map(crate::session_store::SessionFile::session_id),
             "steering": lane(&core.steering),
@@ -214,31 +206,40 @@ impl Worker {
     }
 }
 
-/// Apply one mutation to a lane; the caller owns the cross-lane move a
-/// replace-with-lane-change implies.
+fn lane_mut(core: &mut SessionCore, lane: Lane) -> &mut std::collections::VecDeque<QueuedItem> {
+    match lane {
+        Lane::Steering => &mut core.steering,
+        Lane::FollowUp => &mut core.follow_up,
+    }
+}
+
+/// Apply one edit under the queue lock. Revert just that edit if persistence
+/// fails, without cloning the lane or losing any pending response senders.
 fn mutate_lane(
-    lane: &mut std::collections::VecDeque<crate::worker::QueuedItem>,
+    core: &mut SessionCore,
+    lane: Lane,
     index: usize,
     expected: &str,
     mutation: &Value,
     mutation_type: &str,
-    deleted_message: &str,
-) -> &'static str {
-    let Some(item) = lane.get_mut(index) else {
-        return "rejected";
+    commit_review: impl FnOnce(&SessionCore) -> anyhow::Result<()>,
+) -> anyhow::Result<&'static str> {
+    let rows = lane_mut(core, lane);
+    let Some(item) = rows.get_mut(index) else {
+        return Ok("rejected");
     };
-    // The visible preview is the row the client saw in
-    // `get_queue`/`session_action_update`: the labeled preview when
-    // present, else the message text.
     if item.preview.as_deref().unwrap_or(item.message.as_str()) != expected {
-        return "rejected";
+        return Ok("rejected");
     }
     match mutation_type {
         "delete" => {
-            if let Some(mut item) = lane.remove(index) {
-                if let Some(done) = item.done.take() {
-                    done.withdraw(deleted_message);
-                }
+            let item = rows.remove(index).expect("matched queue row");
+            if let Err(error) = commit_review(core) {
+                lane_mut(core, lane).insert(index, item);
+                return Err(error);
+            }
+            if let Some(done) = item.done {
+                done.withdraw(crate::worker::QUEUED_PROMPT_DELETED);
             }
         }
         "move" => {
@@ -247,37 +248,63 @@ fn mutate_lane(
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let target = index as i64 + direction;
-            if target < 0 || target as usize >= lane.len() || direction == 0 {
-                return "rejected";
+            if target < 0 || target as usize >= rows.len() || direction == 0 {
+                return Ok("rejected");
             }
-            lane.swap(index, target as usize);
+            rows.swap(index, target as usize);
+            if let Err(error) = commit_review(core) {
+                lane_mut(core, lane).swap(index, target as usize);
+                return Err(error);
+            }
         }
         "replace" => {
-            // A replace is rejected when the turn's primary delivery record
-            // is not a plain user message: editing only `message` would
-            // leave the turn delivering the old injected row.
+            // Editing only the text must not leave an injected delivery behind.
             if item.custom_message.is_some() || item.agent_message.is_some() {
-                return "rejected";
+                return Ok("rejected");
             }
             let Some(text) = mutation.get("text").and_then(Value::as_str) else {
-                return "rejected";
+                return Ok("rejected");
             };
-            item.message = text.to_string();
-            // The edited row loses its labeled preview: the client's
-            // own text becomes the preview.
-            item.preview = None;
-            // The user's edit removes the row from coalescing: a later
-            // arrival or reminder tick may replace the rows it queued,
-            // never an instruction the user wrote.
-            item.queue_key = None;
-            // `images` present clears or replaces the attachments; absent keeps them.
-            if mutation.get("images").is_some() {
-                item.images = parse_prompt_images(mutation);
+            // A user's edit loses the labeled preview and coalescing key. An
+            // absent images field keeps existing attachments.
+            let message = std::mem::replace(&mut item.message, text.to_string());
+            let preview = item.preview.take();
+            let queue_key = item.queue_key.take();
+            let images = mutation
+                .get("images")
+                .map(|_| std::mem::replace(&mut item.images, parse_prompt_images(mutation)));
+            // A replace onto the other lane is a priority-ordered arrival there.
+            let moved = wire_lane(mutation.get("lane"))
+                .filter(|target| *target != lane)
+                .map(|target| {
+                    let item = lane_mut(core, lane)
+                        .remove(index)
+                        .expect("matched queue row");
+                    let destination = lane_mut(core, target);
+                    let offset = crate::worker::priority_index(destination, item.priority);
+                    destination.insert(offset, item);
+                    (target, offset)
+                });
+            if let Err(error) = commit_review(core) {
+                if let Some((target, offset)) = moved {
+                    let item = lane_mut(core, target)
+                        .remove(offset)
+                        .expect("moved queue row");
+                    lane_mut(core, lane).insert(index, item);
+                }
+                let item = &mut lane_mut(core, lane)[index];
+                item.message = message;
+                item.preview = preview;
+                item.queue_key = queue_key;
+                if let Some(images) = images {
+                    item.images = images;
+                }
+                return Err(error);
             }
         }
-        _ => return "rejected",
+        _ => return Ok("rejected"),
     }
-    "applied"
+    Ok("applied")
 }
 
 #[cfg(test)]

@@ -131,8 +131,7 @@ impl Worker {
             "get_session_stats" => self.handle_get_session_stats(),
             "get_model_catalog" => self.handle_get_model_catalog(),
             "get_queue" => self.handle_get_queue(),
-            "clear_queue" => self.handle_clear_queue(),
-            "abort_and_clear_queue" => self.handle_abort_and_clear_queue(),
+            "clear_queue" | "abort_and_clear_queue" => self.handle_clear_queue(command_type),
             "get_last_assistant_text" => self.handle_get_last_assistant_text(),
             "get_connection_state" => self.handle_get_connection_state(),
             "get_mcp_connections" => self.handle_get_mcp_connections().await,
@@ -370,7 +369,9 @@ impl Worker {
         self.arm_forced_all_steering();
         // The cancel sweep keeps only the queue-visible rows, so the emptiness
         // read below measures exactly the work the abort leaves behind.
-        self.request_abort();
+        if !self.request_abort() {
+            return false;
+        }
         // The resumed pump — not this funnel — owns the delivery at
         // the settled turn's boundary.
         let queued_work = {
@@ -387,22 +388,22 @@ impl Worker {
     /// The abort funnel behind both abort commands: suspend queued-input
     /// admission, cancel the queue-invisible turn actions, abort the in-flight
     /// compaction, and cancel the running turn.
-    fn request_abort(&self) {
+    fn request_abort(&self) -> bool {
         {
             let mut core = self.core.lock().unwrap();
+            // A restored direct prompt is invisible too, but it is parked for
+            // explicit review, not an in-flight hand-off to withdraw.
+            if core.recovery_review_required {
+                return false;
+            }
             core.abort_requested = true;
             core.turn_cancelled = true;
             // The queue parks and a plain prompt is rejected until a
             // resume site fires.
             core.queued_input_suspended = true;
             core.abort_suspended_queue = true;
-        }
-        // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
-        // session never became a queue row, so the abort must resolve its waiting
-        // response, not park it behind the suspension forever. Queue-visible lanes
-        // survive parked — the suspension defers the pump, it never drops the queue.
-        {
-            let mut core = self.core.lock().unwrap();
+            // An invisible direct prompt must resolve its waiter rather than
+            // park forever. Visible lanes survive the suspension.
             let cancel = |lane: &mut VecDeque<QueuedItem>| {
                 let mut kept = VecDeque::new();
                 while let Some(item) = lane.pop_front() {
@@ -437,6 +438,32 @@ impl Worker {
         self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
+        true
+    }
+
+    /// Signal the live cancellation first, but never acknowledge a withdrawal
+    /// until recovery can no longer replay it.
+    pub(crate) fn finish_cancellation(
+        &self,
+        command: &str,
+        operation: &'static str,
+        data: Option<Value>,
+    ) -> DaemonResponse {
+        // An abort before create must not overwrite an uninstalled snapshot.
+        if !self.core.lock().unwrap().created {
+            return response_success(None, command, data);
+        }
+        match super::queue::try_checkpoint_queue_recovery(
+            &self.recovery,
+            &self.core,
+            QueueCheckpoint::Settle { operation },
+        ) {
+            Ok(()) => response_success(None, command, data),
+            Err(error) => {
+                eprintln!("pa-daemon: {command} queue checkpoint failed: {error:#}");
+                response_failure(None, command, "Could not persist queue cancellation", None)
+            }
+        }
     }
 
     fn handle_abort(&self, payload: &Value) -> DaemonResponse {
@@ -447,8 +474,11 @@ impl Worker {
         // abort, and the scoped arm never falls back to the full funnel.
         match payload.get("scope").and_then(Value::as_str) {
             None => {
-                self.request_abort();
-                response_success(None, "abort", None)
+                if self.request_abort() {
+                    self.finish_cancellation("abort", "queue_dropped", /*data*/ None)
+                } else {
+                    response_success(None, "abort", None)
+                }
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
@@ -494,7 +524,7 @@ impl Worker {
         // The response acknowledges the abort itself, never the
         // async deliveries the resumed pump runs at the settle.
         self.abort_and_send_queued();
-        response_success(None, "abort_and_send_queued", None)
+        self.finish_cancellation("abort_and_send_queued", "queue_dropped", /*data*/ None)
     }
 
     fn handle_get_state(&self, payload: &Value) -> DaemonResponse {
@@ -1002,11 +1032,23 @@ impl Worker {
         response_success(None, "get_queue", Some(data))
     }
 
-    fn handle_clear_queue(&self) -> DaemonResponse {
-        if let Err(response) = self.require_created("clear_queue") {
+    fn handle_clear_queue(&self, command: &str) -> DaemonResponse {
+        if let Err(response) = self.require_created(command) {
             return response;
         }
         let mut core = self.core.lock().unwrap();
+        let abort = command == "abort_and_clear_queue";
+        if abort {
+            core.abort_requested = true;
+            core.turn_cancelled = true;
+            core.queued_input_suspended = true;
+            core.abort_suspended_queue = true;
+            // A live turn still needs its reserved IDs for late user events.
+            // Once idle, withdraw even an uncertain pick, not the reopen fence.
+            if !core.busy {
+                core.pending_input = None;
+            }
+        }
         // The dropped agent-message rows bounce to their senders: a queued
         // row's sender otherwise never learns its message will not deliver.
         let mut dropped_agent_rows = Vec::new();
@@ -1037,22 +1079,25 @@ impl Worker {
         let steering: Vec<String> = drain_lane(&mut core.steering, &mut dropped_agent_rows);
         let follow_up: Vec<String> = drain_lane(&mut core.follow_up, &mut dropped_agent_rows);
         clear_withdrawn_progress_note(&core, self.engine.as_ref());
-        let snapshot = Self::snapshot_locked(&core);
         drop(core);
+        if abort {
+            self.engine.abort_in_flight_turn();
+            self.idle_notify.notify_waiters();
+        }
         // The verdict refresh rides the same checkpoint as the snapshot: a stale
         // busy=true from the cleared items' admission must not revive an empty session.
-        self.checkpoint_queue(QueueCheckpoint::Settle {
-            operation: "queue_cleared",
-        });
-        let _ = self.emit_action_update(&snapshot);
-        for row in &dropped_agent_rows {
-            self.bounce_cleared_agent_message(row);
-        }
-        response_success(
-            None,
-            "clear_queue",
+        let response = self.finish_cancellation(
+            command,
+            "queue_cleared",
             Some(json!({ "steering": steering, "followUp": follow_up })),
-        )
+        );
+        let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
+        if response.success {
+            for row in &dropped_agent_rows {
+                self.bounce_cleared_agent_message(row);
+            }
+        }
+        response
     }
 
     /// One dropped agent-message row's sender notice: the row's own
@@ -1101,24 +1146,6 @@ impl Worker {
                 eprintln!("pa-daemon: cleared agent-message bounce to {sender} failed: {error:#}");
             }
         });
-    }
-
-    fn handle_abort_and_clear_queue(&self) -> DaemonResponse {
-        let cleared = self.handle_clear_queue();
-        if !cleared.success {
-            return cleared;
-        }
-        let mut core = self.core.lock().unwrap();
-        core.abort_requested = true;
-        core.turn_cancelled = true;
-        // The same TS `requestAbort()` suspension as the bare `abort`.
-        core.queued_input_suspended = true;
-        core.abort_suspended_queue = true;
-        drop(core);
-        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
-        self.engine.abort_in_flight_turn();
-        self.idle_notify.notify_waiters();
-        response_success(None, "abort_and_clear_queue", cleared.data)
     }
 
     /// The A2A cancel sends it so a stopped task's loop does not resume on

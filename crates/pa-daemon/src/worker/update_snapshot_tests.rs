@@ -1,9 +1,7 @@
 //! Worker tests.
 use super::*;
 
-async fn snapshot_after_create() -> (Arc<Worker>, DaemonResponse) {
-    let dir = std::env::temp_dir().join(format!("pa-worker-us-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn snapshot_worker(dir: &std::path::Path) -> Arc<Worker> {
     let config = WorkerConfig {
         socket_path: dir.join("worker.sock"),
         supervisor_socket_path: PathBuf::new(),
@@ -20,6 +18,13 @@ async fn snapshot_after_create() -> (Arc<Worker>, DaemonResponse) {
     // snapshot flush has the same durable sink as production.
     *worker.recovery.lock().unwrap() =
         Some(WorkerRecoveryJournal::open(&worker.config.recovery_journal_path).unwrap());
+    worker
+}
+
+async fn snapshot_after_create() -> (Arc<Worker>, DaemonResponse) {
+    let dir = std::env::temp_dir().join(format!("pa-worker-us-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let worker = snapshot_worker(&dir);
     let created = worker
         .dispatch(
             "create",
@@ -29,6 +34,122 @@ async fn snapshot_after_create() -> (Arc<Worker>, DaemonResponse) {
     assert!(created.success, "create must succeed: {created:?}");
     let response = worker.dispatch("update_snapshot", &json!({})).await;
     (worker, response)
+}
+
+/// Crash after the picked entry reached disk, before the journal retired it.
+fn worker_with_saved_pick(dir: &std::path::Path) -> (Arc<Worker>, PathBuf) {
+    let worker = snapshot_worker(dir);
+    let path = dir.join("sessions").join("original.jsonl");
+    let mut store = SessionFile::create(dir.to_str().unwrap(), /*parent_session*/ None, 0);
+    store.set_path(path.clone());
+    let entry_id = store
+        .persist_built_entry(crate::session_store::SessionEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            type_: "message".to_string(),
+            parent_id: None,
+            timestamp: crate::util::now_iso(),
+            fields: json!({"message": {"role": "user", "content": "picked", "timestamp": 1}}),
+        })
+        .unwrap();
+    worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_checkpoint_review(
+            &worker.config.active_session_id,
+            store.session_id(),
+            path.to_str(),
+            /*busy*/ true,
+            "prompt_accepted",
+            QueueLanes {
+                steering: vec![queued_user_item("picked").recovery_record()],
+                follow_up: vec![queued_user_item("tail").recovery_record()],
+                picked: Some(crate::journal::PickedInput {
+                    session_id: store.session_id().to_string(),
+                    lane: Lane::Steering,
+                    entry_ids: vec![entry_id],
+                }),
+            },
+            /*suspended*/ false,
+            /*recovery_review_required*/ false,
+        )
+        .unwrap();
+    (worker, path)
+}
+
+#[tokio::test]
+async fn recovery_create_follows_the_session_header_not_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, original) = worker_with_saved_pick(dir.path());
+    let moved = original.with_file_name("moved.jsonl");
+    std::fs::rename(&original, &moved).unwrap();
+    let mut other = SessionFile::create(
+        dir.path().to_str().unwrap(),
+        /*parent_session*/ None,
+        0,
+    );
+    other.set_path(original.clone());
+    other.rewrite().unwrap();
+    let missing = original.with_file_name("missing.jsonl");
+    let journal = &worker.config.recovery_journal_path;
+    let saved = std::fs::read(journal).unwrap();
+    for payload in [
+        json!({"cwd": dir.path(), "sessionPath": original}),
+        json!({"cwd": dir.path(), "sessionPath": missing}),
+        json!({"cwd": dir.path(), "noSession": true}),
+        json!({"cwd": dir.path()}),
+    ] {
+        let refused = Box::pin(worker.dispatch("create", &payload)).await;
+        assert!(!refused.success, "unexpected restore: {refused:?}");
+        assert_eq!(std::fs::read(journal).unwrap(), saved);
+    }
+    assert!(!missing.exists());
+    let create = json!({"cwd": dir.path(), "sessionPath": moved});
+    assert!(Box::pin(worker.dispatch("create", &create)).await.success);
+    let queue = Box::pin(worker.dispatch("get_queue", &json!({})))
+        .await
+        .data
+        .unwrap();
+    assert_eq!(queue["recoveryReviewRequired"], true);
+    assert_eq!(queue["steering"], json!([]));
+    assert_eq!(queue["followUp"], json!(["tail"]));
+    assert!(worker.handle_shutdown(&json!({})).await.success);
+
+    // The reviewed tail still belongs to the same session after the pick is retired.
+    *worker.recovery.lock().unwrap() = None;
+    let restarted = snapshot_worker(dir.path());
+    let wrong = json!({"cwd": dir.path(), "sessionPath": original});
+    assert!(!Box::pin(restarted.dispatch("create", &wrong)).await.success);
+}
+
+#[tokio::test]
+async fn recovery_create_failure_does_not_retire_a_pick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, path) = worker_with_saved_pick(dir.path());
+    // Scheduling binds after the session file and the accepted user entry were read.
+    std::fs::write(dir.path().join("session-artifacts"), "not a directory").unwrap();
+    let journal = &worker.config.recovery_journal_path;
+    let saved = std::fs::read(journal).unwrap();
+    let create = json!({"cwd": dir.path(), "sessionPath": path});
+    assert!(!Box::pin(worker.dispatch("create", &create)).await.success);
+    assert_eq!(std::fs::read(journal).unwrap(), saved);
+    assert!(!worker.handle_update_snapshot().success);
+    assert!(worker.handle_shutdown(&json!({})).await.success);
+    assert_eq!(std::fs::read(journal).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn recovery_before_create_cannot_checkpoint_an_empty_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, _) = worker_with_saved_pick(dir.path());
+    let journal = &worker.config.recovery_journal_path;
+    let saved = std::fs::read(journal).unwrap();
+    assert!(!worker.handle_update_snapshot().success);
+    assert!(worker.handle_shutdown(&json!({})).await.success);
+    assert!(!worker.handle_update_snapshot().success);
+    assert_eq!(std::fs::read(journal).unwrap(), saved);
 }
 
 #[tokio::test]
@@ -750,11 +871,15 @@ async fn an_idle_inbox_notice_rides_only_the_inbox_rider() {
 async fn restored_lane_rows_keep_the_child_status_provenance() {
     let (worker, _) = snapshot_after_create().await;
     let content = "[child-exited: no-reply child:lane]\n\nLast assistant text: done".to_string();
-    worker.persist_queue_snapshot(
-        "target-session",
-        false,
-        &QueueLanes {
-            steering: vec![crate::journal::WorkerQueueItemRecord {
+    worker
+        .recovery
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .record_queue_snapshot(
+            "target-session",
+            &[crate::journal::WorkerQueueItemRecord {
                 priority: Some(QueuePriority::Background),
                 message: content,
                 preview: None,
@@ -765,9 +890,10 @@ async fn restored_lane_rows_keep_the_child_status_provenance() {
                 forced_batch: false,
                 images: Vec::new(),
             }],
-            follow_up: Vec::new(),
-        },
-    );
+            &[],
+            /*suspended*/ false,
+        )
+        .unwrap();
     let (steering, follow_up, _) = {
         let recovery = worker.recovery.lock().unwrap();
         let journal = recovery.as_ref().unwrap();
