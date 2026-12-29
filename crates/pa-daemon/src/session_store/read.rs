@@ -125,7 +125,8 @@ impl SessionFile {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file cannot be read, is empty, or its header is invalid.
+    /// Returns an error when the file cannot be read, is empty, has an invalid header,
+    /// or still ends in an invalid UTF-8 record.
     pub fn open(path: &Path) -> Result<Self> {
         // Streamed line-by-line load: one line is resident at a time, so a grown session
         // never holds the raw file bytes alongside the parsed entries.
@@ -176,9 +177,19 @@ impl SessionFile {
             {
                 break;
             }
-            let Ok(line) = std::str::from_utf8(&line) else {
-                file.skipped_lines += 1;
-                continue;
+            let line = match std::str::from_utf8(&line) {
+                Ok(text) => text,
+                Err(error) => {
+                    // Only skip interior damage. A reader without the lease can
+                    // race an append; only the lease holder may repair the tail.
+                    if !line.ends_with(b"\n")
+                        || reader.fill_buf().with_context(read_context)?.is_empty()
+                    {
+                        return Err(error).with_context(read_context);
+                    }
+                    file.skipped_lines += 1;
+                    continue;
+                }
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
