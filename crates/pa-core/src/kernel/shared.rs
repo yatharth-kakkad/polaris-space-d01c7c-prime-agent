@@ -411,6 +411,9 @@ pub struct HostRequestPayload {
 
 pub type HostHandlerFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub type HostHandlerFn = Arc<dyn Fn(HostRequestPayload) -> HostHandlerFuture + Send + Sync>;
+pub(crate) type VerifyExitCallback = Arc<dyn Fn(&Value) + Send + Sync>;
+// Capture the reporting branch when work starts, not on eventual delivery.
+type LateCheckFactory = Arc<dyn Fn() -> Option<HostHandlerFn> + Send + Sync>;
 
 /// Handles one typed request from Python code running in the kernel.
 /// The returned value is delivered verbatim to the Python caller.
@@ -440,12 +443,19 @@ where
 #[derive(Clone, Default)]
 pub struct HostRequestHandlers {
     handlers: Arc<HashMap<String, HostHandlerFn>>,
+    // Private observations, never registered as callable request types.
+    pub(crate) on_verify_exit: Option<VerifyExitCallback>,
+    pub(crate) bind_late_checks: Option<LateCheckFactory>,
 }
 
 impl HostRequestHandlers {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn late_checks(&self) -> Option<HostHandlerFn> {
+        self.bind_late_checks.as_ref()?()
     }
 
     pub fn register(&mut self, request_type: impl Into<String>, handler: HostHandlerFn) {
@@ -531,6 +541,44 @@ pub struct KernelManagerOptions {
 pub struct KernelShutdownOptions {
     pub snapshot: bool,
     pub drain_host_requests: bool,
+}
+
+fn check_probe(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|probe| probe.len() == 64 && probe.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Project a late terminal failure without forwarding command text or output.
+pub(super) fn failed_runner(probe: &Value, exit: &Value) -> Option<Value> {
+    let probe = check_probe(probe)?;
+    let code = exit.as_i64().filter(|code| *code != 0)?;
+    Some(serde_json::json!({"runner": true, "probe": probe, "exitCode": code}))
+}
+
+#[tracing::instrument(skip_all)]
+pub(super) async fn report_late_checks(
+    handler: HostHandlerFn,
+    failures: Vec<Value>,
+    check: Option<&Value>,
+) {
+    let assertion = check
+        .filter(|c| c["passed"] == false && c["explicit"] != true)
+        .and_then(|c| check_probe(&c["probe"]))
+        .map(|probe| serde_json::json!({"probe": probe, "passed": false}));
+    if failures.is_empty() && assertion.is_none() {
+        return;
+    }
+    let data = if failures.is_empty() {
+        serde_json::json!({"check": assertion})
+    } else if let Some(assertion) = assertion {
+        serde_json::json!({"commands": failures, "assertionCheck": assertion})
+    } else {
+        serde_json::json!({"commands": failures})
+    };
+    if let Err(error) = handler(HostRequestPayload { data }).await {
+        tracing::warn!(%error, "could not record late verification failure");
+    }
 }
 
 /// Parse a [`DIFF_DISPLAY_MIME`] payload, tolerating malformed input.

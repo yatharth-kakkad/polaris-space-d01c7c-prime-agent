@@ -10,9 +10,31 @@ use super::{
     INBOX_MESSAGE_DISPLAY_MIME, MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS,
     TRANSCRIPT_READ_DISPLAY_MIME,
 };
+use crate::kernel::protocol::KernelEvent;
+use crate::kernel::shared::{failed_runner, report_late_checks};
 
 impl Inner {
-    pub(crate) fn handle_event(self: &Arc<Self>, event: Event) {
+    pub(crate) fn handle_event(self: &Arc<Self>, frame: KernelEvent) {
+        let event = match frame {
+            KernelEvent::Standard(event) => event,
+            KernelEvent::VerifyExit { id, data } => {
+                // Bind this exit before the next protocol frame (verify_complete).
+                // A detached user cell can still own a live, named probe.
+                let Some(callback) = &self.options.host_handlers.on_verify_exit else {
+                    return;
+                };
+                let execution = lock(&self.guarded).active_execution(&id);
+                if execution.is_some_and(|cell| {
+                    cell.namespace_code
+                        && !cell.opts.internal
+                        && !cell.opts.runtime_bootstrap
+                        && !lock(&cell.buffers).settled
+                }) {
+                    callback(&data);
+                }
+                return;
+            }
+        };
         match event {
             Event::Display { id, ref data } => {
                 if let Some(activity) = data.get(BASH_ACTIVITY_DISPLAY_MIME) {
@@ -20,7 +42,11 @@ impl Inner {
                         return;
                     };
                     let activity_id = obj.get("id").and_then(Value::as_str).unwrap_or_default();
-                    let pid = obj.get("pid").and_then(Value::as_i64).unwrap_or_default();
+                    let pid = obj
+                        .get("pid")
+                        .and_then(Value::as_i64)
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .unwrap_or_default();
                     let active = obj.get("active").and_then(Value::as_bool);
                     let awaited_snapshot = obj.get("awaitedSnapshot");
                     if activity_id.len() == 32
@@ -31,32 +57,66 @@ impl Inner {
                     {
                         let mut settled = false;
                         let mut released_awaited = false;
+                        let mut late_failure = None;
                         {
                             let mut g = lock(&self.guarded);
                             if active == Some(true) {
+                                let handler = id
+                                    .as_deref()
+                                    .and_then(|id| g.active_execution(id))
+                                    .map_or_else(
+                                        || self.options.host_handlers.late_checks(),
+                                        |cell| cell.late_checks.clone(),
+                                    );
                                 g.background_bash_handles
                                     .entry(activity_id.to_string())
-                                    .and_modify(|activity| {
+                                    .and_modify(|(activity, _)| {
                                         if awaited_snapshot == Some(&Value::Bool(true)) {
                                             activity.awaited_snapshot = true;
                                         }
                                     })
-                                    .or_insert(KernelBashActivity {
-                                        pid: pid as i32,
-                                        awaited_snapshot: awaited_snapshot
-                                            == Some(&Value::Bool(true)),
-                                    });
+                                    .or_insert((
+                                        KernelBashActivity {
+                                            pid,
+                                            awaited_snapshot: awaited_snapshot
+                                                == Some(&Value::Bool(true)),
+                                        },
+                                        handler,
+                                    ));
                             } else if g
                                 .background_bash_handles
                                 .get(activity_id)
-                                .is_some_and(|activity| activity.pid == pid as i32)
+                                .is_some_and(|(activity, _)| activity.pid == pid)
                             {
-                                if let Some(removed) = g.background_bash_handles.remove(activity_id)
-                                {
-                                    released_awaited = removed.awaited_snapshot;
-                                }
+                                let (removed, handler) = g
+                                    .background_bash_handles
+                                    .remove(activity_id)
+                                    .expect("matched under lock");
+                                released_awaited = removed.awaited_snapshot;
                                 settled = g.background_bash_handles.is_empty();
+                                if let (Some(handler), Some(command)) = (
+                                    handler,
+                                    failed_runner(&activity["failedProbe"], &activity["exitCode"]),
+                                ) {
+                                    // Transfer residency while the handle map is still locked.
+                                    late_failure = Some((
+                                        handler,
+                                        command,
+                                        self.pending_detached_completions.acquire(),
+                                    ));
+                                }
                             }
+                        }
+                        if let Some((handler, command, hold)) = late_failure {
+                            let inner = Arc::downgrade(self);
+                            tokio::spawn(async move {
+                                report_late_checks(handler, vec![command], /*check*/ None).await;
+                                drop(hold); // Also wakes awaited-snapshot waiters.
+                                if let Some(inner) = inner.upgrade().filter(|_| settled) {
+                                    inner.notify_background_work_settled();
+                                }
+                            });
+                            return;
                         }
                         if released_awaited {
                             self.pending_detached_completions.notify_release();
@@ -352,10 +412,12 @@ mod tests {
     fn deliver_activity(manager: &ReplKernelManager, activity: serde_json::Value) {
         let mut data = serde_json::Map::new();
         data.insert(BASH_ACTIVITY_DISPLAY_MIME.to_string(), activity);
-        manager.inner.handle_event(Event::Display {
-            id: None,
-            data: Value::Object(data),
-        });
+        manager
+            .inner
+            .handle_event(KernelEvent::Standard(Event::Display {
+                id: None,
+                data: Value::Object(data),
+            }));
     }
 
     /// One settlement counter wired as the manager's
@@ -395,10 +457,12 @@ mod tests {
             assert!(manager.has_background_work());
             assert_eq!(fired.load(Ordering::SeqCst), 0);
         }
-        manager.inner.handle_event(Event::Display {
-            id: None,
-            data: json!({ "application/vnd.prime-agent.diff+json": { "path": "p" } }),
-        });
+        manager
+            .inner
+            .handle_event(KernelEvent::Standard(Event::Display {
+                id: None,
+                data: json!({ "application/vnd.prime-agent.diff+json": { "path": "p" } }),
+            }));
         assert!(manager.has_background_work());
         // The matching release settles the track exactly once.
         deliver_activity(
@@ -416,12 +480,11 @@ mod tests {
         assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn inbox_message_displays_collect_into_the_owning_cell() {
-        let manager = ReplKernelManager::new(KernelManagerOptions::default());
+    fn register_execution(manager: &ReplKernelManager) -> Arc<ActiveExecution> {
         let (result_tx, _result_rx) = tokio::sync::oneshot::channel();
         let execution = Arc::new(ActiveExecution {
             request_id: "cell-1".to_string(),
+            late_checks: manager.inner.options.host_handlers.late_checks(),
             started: std::time::Instant::now(),
             max_chars: 1_000,
             opts: ExecuteOptions::default(),
@@ -435,6 +498,82 @@ mod tests {
             settled_tx: tokio::sync::watch::channel(false).0,
         });
         lock(&manager.inner.guarded).active_executions = vec![Arc::clone(&execution)];
+        execution
+    }
+
+    #[test]
+    fn verify_exits_are_private_and_ordered_with_the_live_cell() {
+        let mut options = KernelManagerOptions::default();
+        let exits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&exits);
+        options.host_handlers.on_verify_exit =
+            Some(Arc::new(move |exit| lock(&sink).push(exit.clone())));
+        let manager = ReplKernelManager::new(options);
+        let execution = register_execution(&manager);
+        let exit = json!({
+            "runId": "run-1", "activityId": "a".repeat(32), "commandDigest": "b".repeat(64), "exitCode": 0
+        });
+        let deliver = |id: &str| {
+            let line = json!({"event": "verify_exit", "id": id, "data": exit});
+            manager.inner.handle_event(
+                crate::kernel::protocol::parse_kernel_event(&line.to_string()).unwrap(),
+            );
+        };
+        manager
+            .inner
+            .handle_event(KernelEvent::Standard(Event::Display {
+                id: Some(execution.request_id.clone()),
+                data: json!({"application/vnd.prime-agent.verify-exit+json": exit}),
+            }));
+        deliver("another-cell");
+        execution.detached.store(true, Ordering::SeqCst);
+        deliver(&execution.request_id);
+        lock(&execution.buffers).settled = true;
+        deliver(&execution.request_id);
+        assert_eq!(*lock(&exits), [exit]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_bash_release_requires_the_tracked_handle_and_reports_only_its_exit() {
+        let mut options = KernelManagerOptions::default();
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let handler = crate::kernel::shared::host_handler(move |payload| {
+            let send = send.clone();
+            async move {
+                send.send(payload.data).unwrap();
+                Ok(Value::Null)
+            }
+        });
+        options.host_handlers.bind_late_checks = Some(Arc::new(move || Some(Arc::clone(&handler))));
+        let manager = ReplKernelManager::new(options);
+        let id = "c".repeat(32);
+        let probe = "a".repeat(64);
+        let release = |pid: u64| {
+            deliver_activity(
+                &manager,
+                json!({
+                    "id": id, "active": false, "pid": pid, "failedProbe": probe, "exitCode": 1,
+                    "command": "unrelated text"
+                }),
+            );
+        };
+        release(42);
+        deliver_activity(&manager, json!({ "id": id, "active": true, "pid": 42 }));
+        release((1 << 32) + 42);
+        assert!(manager.has_background_work());
+        release(42);
+        release(42);
+        assert!(!manager.has_background_work());
+        drop(manager);
+        let expected = json!({"commands": [{"runner": true, "probe": probe, "exitCode": 1}]});
+        assert_eq!(received.recv().await, Some(expected));
+        assert_eq!(received.recv().await, None);
+    }
+
+    #[test]
+    fn inbox_message_displays_collect_into_the_owning_cell() {
+        let manager = ReplKernelManager::new(KernelManagerOptions::default());
+        let execution = register_execution(&manager);
         let messages = [
             json!({ "id": "inbox-1", "class": "bash-done", "arrivedAtMs": 1, "text": "a", "meta": {} }),
             json!({ "id": "inbox-2", "class": "heartbeat", "arrivedAtMs": 2, "text": "b", "meta": {} }),
@@ -442,10 +581,12 @@ mod tests {
         for message in &messages {
             let mut data = serde_json::Map::new();
             data.insert(INBOX_MESSAGE_DISPLAY_MIME.to_string(), message.clone());
-            manager.inner.handle_event(Event::Display {
-                id: Some("cell-1".to_string()),
-                data: Value::Object(data),
-            });
+            manager
+                .inner
+                .handle_event(KernelEvent::Standard(Event::Display {
+                    id: Some("cell-1".to_string()),
+                    data: Value::Object(data),
+                }));
         }
         assert_eq!(lock(&execution.buffers).inbox_messages, messages);
     }
@@ -566,10 +707,12 @@ mod tests {
         let deliver = |payload: Value| {
             let mut data = serde_json::Map::new();
             data.insert(FILE_ACTIVITY_DISPLAY_MIME.to_string(), payload);
-            manager.inner.handle_event(Event::Display {
-                id: None,
-                data: Value::Object(data),
-            });
+            manager
+                .inner
+                .handle_event(KernelEvent::Standard(Event::Display {
+                    id: None,
+                    data: Value::Object(data),
+                }));
         };
 
         deliver(json!({ "paths": [], "cwds": [] }));

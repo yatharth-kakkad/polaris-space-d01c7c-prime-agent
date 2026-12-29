@@ -996,3 +996,94 @@ fn append_cached_bounds_an_unterminated_tail() {
         "the header and the appended row parse on their own lines; the torn row alone stays skipped:\n{text}"
     );
 }
+
+#[cfg(unix)]
+fn verification_rows(rows: &[serde_json::Value]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for row in rows {
+        writeln!(text, "{row}").unwrap();
+    }
+    text
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_read_follows_active_branch_and_respects_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let active = json!({"state": {"schema": 1, "obligations": [
+        {"id": "active", "statement": "active check", "status": "failed"}
+    ]}, "revision": 1, "updatedAt": 1});
+    let sibling = json!({"state": {"schema": 1, "obligations": [
+        {"id": "sibling", "statement": "other check", "status": "passed"}
+    ]}, "revision": 2, "updatedAt": 2});
+    let mut rows = vec![
+        json!({"type": "session", "id": "s", "version": 3, "cwd": "/tmp", "timestamp": "now"}),
+        json!({"type": "custom", "id": "root", "parentId": null, "customType": "other"}),
+        json!({"type": "custom", "id": "active", "parentId": "root", "customType": "session_verification_state", "data": active}),
+        json!({"type": "custom", "id": "sibling", "parentId": "root", "customType": "session_verification_state", "data": sibling}),
+        json!({"type": "custom", "id": "leaf", "parentId": "active", "customType": "other", "data": {"large": "x".repeat(CHUNK_BYTES * 3)}}),
+    ];
+    let write_rows = |rows: &[serde_json::Value]| {
+        let contents = verification_rows(rows);
+        std::fs::write(&path, &contents).unwrap();
+        contents
+    };
+    let original = write_rows(&rows);
+    let expected = crate::verification::parse_persisted_verification_state(&rows[2]["data"])
+        .unwrap()
+        .state;
+    assert_eq!(read_verification_state(&path).unwrap(), expected);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert!(!path.with_extension("window-cache.json").exists());
+
+    let sibling_state = rows[3]["data"].clone();
+    rows.extend([
+        json!({"type": "custom", "id": "clear", "parentId": "leaf", "customType": "session_verification_state", "data": {"state": null, "revision": 3}}),
+        json!({"type": "custom", "id": "other", "parentId": "leaf", "customType": "session_verification_state", "data": sibling_state}),
+        json!({"type": "custom", "id": "new-leaf", "parentId": "clear", "customType": "other"}),
+    ]);
+    let original = write_rows(&rows);
+    assert_eq!(read_verification_state(&path).unwrap(), None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    write_rows(&rows[..2]);
+    assert_eq!(read_verification_state(&path).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn verification_read_rejects_unavailable_or_ambiguous_ancestry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let header =
+        json!({"type": "session", "id": "s", "version": 3, "cwd": "/tmp", "timestamp": "now"});
+    let cases = [
+        vec![
+            json!({"type": "session", "id": "s", "version": 2, "cwd": "/tmp", "timestamp": "now"}),
+        ],
+        vec![
+            header.clone(),
+            json!({"type": "custom", "id": "bad-state", "parentId": null, "customType": "session_verification_state", "data": {}}),
+        ],
+        vec![
+            header.clone(),
+            json!({"type": "custom", "id": "leaf", "parentId": "missing", "customType": "other"}),
+        ],
+        vec![
+            header.clone(),
+            json!({"type": "custom", "id": "root", "parentId": null, "customType": "other"}),
+            json!({"type": "custom", "id": "reused", "parentId": "root", "customType": "other"}),
+            json!({"type": "custom", "id": "child", "parentId": "reused", "customType": "other"}),
+            json!({"type": "custom", "id": "reused", "parentId": "root", "customType": "other"}),
+            json!({"type": "custom", "id": "leaf", "parentId": "child", "customType": "other"}),
+        ],
+    ];
+    for rows in cases {
+        std::fs::write(&path, verification_rows(&rows)).unwrap();
+        assert!(read_verification_state(&path).is_err());
+    }
+    let leaf = json!({"type": "custom", "id": "leaf", "parentId": null, "customType": "other"});
+    std::fs::write(&path, format!("{header}\n{leaf}")).unwrap();
+    assert!(read_verification_state(&path).is_err());
+}

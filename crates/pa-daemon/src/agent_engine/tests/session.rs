@@ -147,25 +147,38 @@ fn verification_follows_the_selected_branch_on_build_and_replacement() {
     let (engine, dir) = faux_engine_with_settings(&json!({ "responses": [] }), u64::MAX);
     let mut session = SessionManager::persisted(dir.path(), dir.path());
     let mut seed = VerificationDriver::new(/*is_coordinator*/ true);
-    for (id, passed, paths) in [("pair", true, vec!["a", "b"]), ("single", false, vec!["c"])] {
+    for (id, paths) in [("pair", vec!["a", "b"]), ("single", vec!["c"])] {
         let hash = format!("cmd:{id}");
         seed.declare(
             &json!({"id":id, "statement":id, "watchFiles":paths, "probeHash":hash}),
             Some(&mut session),
         )
         .unwrap();
-        seed.record(
-            &json!({"id":id, "passed":passed, "probeHash":hash}),
-            Some(&mut session),
+    }
+    // Store a mixed historical branch without asking the live verifier to
+    // accept a positive report in place of a completed run.
+    let mut snapshot = seed
+        .record(
+            &json!({"id":"single", "passed":false, "probeHash":"cmd:single"}),
+            None,
         )
         .unwrap();
-    }
+    let expected = snapshot.state.as_mut().unwrap();
+    expected.obligations[0].status = pa_types::verification::ObligationStatus::Passed;
+    expected.counts =
+        pa_types::verification::VerificationCounts::from_obligations(&expected.obligations);
+    session
+        .append_custom_entry(
+            pa_types::verification::VERIFICATION_STATE_CUSTOM_TYPE,
+            Some(json!(&snapshot)),
+        )
+        .unwrap();
     session.flush_now().unwrap();
     let path = session.get_session_file().unwrap();
     let branch = crate::session_store::SessionFile::open(path)
         .unwrap()
         .branch_file_entries();
-    let expected = seed.current().unwrap();
+    let expected = snapshot.state.unwrap();
     let model = engine.resolve_model().unwrap();
     engine.set_session_file(path.to_path_buf());
     for parked in [None, Some(branch)] {

@@ -282,6 +282,77 @@ async fn spawned_child_prompt_stamps_its_depth() {
     assert!(!system_prompt.contains("depth: 0 (root)"));
 }
 
+#[tokio::test]
+async fn worker_child_verification_stays_read_only_across_branch_adoption() {
+    use crate::kernel::shared::{HostRequestHandlers, HostRequestPayload};
+    use crate::session::manager::NewSessionOptions;
+    use crate::verification::VerificationDriver;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    let mut durable = SessionManager::persisted(cwd, cwd);
+    let mut root = VerificationDriver::new(/*is_coordinator*/ true);
+    root.declare(
+        &json!({"id": "baseline", "statement": "run baseline"}),
+        Some(&mut durable),
+    )
+    .unwrap();
+    durable.flush_now().unwrap();
+    let child_file = durable.new_session(&NewSessionOptions {
+        parent_session: Some(durable.get_session_file().unwrap().display().to_string()),
+        rlm_depth: Some(1),
+        ..Default::default()
+    });
+    durable.flush_now().unwrap();
+
+    // The worker mirrors only the durable id. Its trusted depth comes from config.
+    let mut manager = SessionManager::in_memory_in_session_dir(cwd, cwd);
+    manager.new_session(&NewSessionOptions {
+        id: Some(durable.get_session_id().to_owned()),
+        rlm_depth: Some(0),
+        ..Default::default()
+    });
+    let model = Model::unknown();
+    let provider = Arc::new(ScriptedProvider::new(model.clone()));
+    let engine = create_session_for_client(
+        SessionEngineConfig {
+            cwd: cwd.to_path_buf(),
+            agent_dir: cwd.join("agent"),
+            model: Some(model),
+            stream_fn: Some(provider.stream_fn()),
+            session_manager: Some(manager),
+            conversation_log_path: child_file,
+            rlm_depth: Some(1),
+            ..Default::default()
+        },
+        PromptClient::Supervisor {
+            interactive_questions: false,
+        },
+    )
+    .await
+    .unwrap();
+    let mut handlers = HostRequestHandlers::default();
+    engine
+        .verification_runtime
+        .register_host_handlers(Arc::clone(&engine.session.session), &mut handlers);
+    let clear = handlers.get("verify_clear").unwrap();
+    let get = handlers.get("verify_get").unwrap();
+    let request = || HostRequestPayload { data: json!({}) };
+    assert!(clear(request()).await.is_err());
+    engine
+        .session
+        .rebuild_branch_context(Vec::new())
+        .await
+        .unwrap();
+    assert!(clear(request()).await.is_err());
+    let status = get(request()).await.unwrap();
+    assert_eq!(
+        status["obligations"],
+        json!(root.current().unwrap().obligations)
+    );
+}
+
 /// The login chain's prompt-gating end to end: a settings-declared OAuth
 /// server stays gated, an endpoint-bound credential unlocks it in the NEXT
 /// session, and one bound to another endpoint does not.

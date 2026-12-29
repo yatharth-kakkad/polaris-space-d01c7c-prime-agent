@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import functools
+import hashlib
 import json
 import math
 import os
@@ -22,14 +23,15 @@ import time
 import uuid
 import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
 
-from . import _winjob
+from . import _winjob, file_guard
 from .inbox_lifecycle import NoticeLifecycle
-from .verify import _in_probe
+from .verify import _in_probe, _track_shell
 
 _IS_POSIX = os.name == "posix"
 
@@ -522,6 +524,16 @@ def _current_cell_completion_context() -> tuple[asyncio.Event, asyncio.Task[Any]
     return None
 
 
+def _notice_task(loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    # Retain the cell routing, but do not attribute internal notification
+    # tasks (or their completion callbacks) to a user verification probe.
+    context = copy_context()
+    context.run(_in_probe.set, None)
+    task = loop.create_task(coro, context=context)
+    task.add_done_callback(_consume_notice_task, context=context)
+    return task
+
+
 def _consume_notice_task(task: asyncio.Task[None]) -> None:
     """Retrieve detached notifier failures so they never become loop warnings."""
     if not task.cancelled():
@@ -770,14 +782,22 @@ class _BoundedBuffer:
             return len(self._head) + self._tail_size
 
     def text(self) -> str:
+        return self.snapshot()[0]
+
+    def snapshot(self) -> tuple[str, bool]:
+        """Return the display text and whether it preserves every output byte."""
         with self._lock:
             head = bytes(self._head)
             tail = b"".join(self._tail)
             dropped = self._dropped
         if not dropped:
-            return (head + tail).decode("utf-8", errors="replace")
+            raw = head + tail
+            try:
+                return raw.decode("utf-8"), True
+            except UnicodeDecodeError:
+                return raw.decode("utf-8", errors="replace"), False
         marker = f"\n... [{dropped} bytes dropped] ...\n"
-        return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace")
+        return head.decode("utf-8", errors="replace") + marker + tail.decode("utf-8", errors="replace"), False
 
 
 class BashHandle:
@@ -789,6 +809,10 @@ class BashHandle:
     .output()/.tail()/.poll()/.kill() first marks the handle as a background
     handle; later awaits only wait and cancelling them leaves it running.
     """
+
+    _completion_intact = False
+    _pending_probe: str | None = None
+    _explicit_probe: tuple[str, str] | None = None
 
     def __init__(self, command: str, *, stall_timeout_s: float | None = None) -> None:
         self.command = command
@@ -834,6 +858,7 @@ class BashHandle:
         self._pump_transfer = False
         self._job: int | None = None
         self._completion_marker: bytes | None = None
+        self._launch_command = _with_prefix(command)
         status_write = -1
         if _IS_POSIX:
             # Full-duplex status channel: the child end rides in as stdin (fd 0)
@@ -858,27 +883,25 @@ class BashHandle:
                 _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
             )
             script = _status_script(
-                _with_prefix(command),
+                self._launch_command,
                 completion_token[:token_midpoint],
                 completion_token[token_midpoint:],
             )
         else:
             # Windows lacks a foreground-status channel, so its exit drain stays best-effort.
-            script = _with_prefix(command)
+            script = self._launch_command
             self._job = _winjob.create_job()
             if self._job is None:
                 # Nothing spawned yet, so nothing can leak: refuse to start.
                 raise RuntimeError("bash(): Windows job containment could not be established")
-        launch_cwd = os.getcwd()
-        from . import file_guard
-
-        file_guard.record_cwd(launch_cwd)
+        self._launch_cwd = os.getcwd()
+        file_guard.record_cwd(self._launch_cwd)
         try:
             self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
                 self._proc = subprocess.Popen(
                     [_shell(), "-c", script],
-                    cwd=launch_cwd,
+                    cwd=self._launch_cwd,
                     env=_child_env(),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -887,7 +910,7 @@ class BashHandle:
                 )
             else:
                 self._proc = _winjob.spawn_in_job(
-                    self._job, [_shell(), "-c", script], cwd=launch_cwd, env=_child_env()
+                    self._job, [_shell(), "-c", script], cwd=self._launch_cwd, env=_child_env()
                 )
         except BaseException:
             for fd in (self._status_read, self._wake_read, self._wake_write):
@@ -1137,9 +1160,7 @@ class BashHandle:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._watch_stall())
-        task.add_done_callback(_consume_notice_task)
-        self._stall_watcher_task = task
+        self._stall_watcher_task = _notice_task(loop, self._watch_stall())
 
     async def _watch_stall(self) -> None:
         timeout_s = self._stall_timeout_s
@@ -1289,16 +1310,19 @@ class BashHandle:
 
     def output(self) -> str:
         self._released = True
+        self._observe_result()
         self._note_result_consumed()
         return self._buffer.text()
 
     def tail(self, n: int = 50) -> str:
         self._released = True
+        self._observe_result()
         self._note_result_consumed()
         return "\n".join(self._buffer.text().splitlines()[-n:])
 
     def poll(self) -> BashResult | None:
         self._released = True
+        self._observe_result()
         self._note_result_consumed()
         return self._result if self._done.is_set() else None
 
@@ -1448,7 +1472,7 @@ class BashHandle:
                         self._buffer.write(pre)
                         got_user_bytes = True
                     self._completion_pending = b""
-                    self._completion_output = self._buffer.text()
+                    self._completion_output, self._completion_intact = self._buffer.snapshot()
                     self._completion_terminal.set()
                     if post:
                         self._buffer.write(post)
@@ -1730,6 +1754,50 @@ class BashHandle:
             except ValueError:
                 pass
 
+    def _observe_result(self, result: BashResult | None = None) -> None:
+        """Reads and snapshots can veto a check; only a terminal await can supply an exit."""
+        from . import repl
+
+        # The POSIX status channel reports only the foreground when jobs remain.
+        # Even after reap, that result cannot tell us how those jobs exited.
+        foreground_only = self._status is not None
+        if foreground_only:
+            result = None
+        if probe := _in_probe.get():
+            if result is None:
+                if foreground_only or (
+                    self._activity_id not in probe.pending and self._activity_id not in probe.observed
+                ):
+                    probe.failed = True
+                return
+            _track_shell(self._activity_id, result.exit_code)
+            if (
+                self._explicit_probe is not None
+                and self._explicit_probe[0] == probe.run_id
+                and (context := _current_cell_completion_context()) is not None
+                and context[0] is self._creating_cell_finished
+                and not context[0].is_set()
+            ):
+                repl._send({
+                    "event": "verify_exit",
+                    "id": repl.current_cell_id(),
+                    "data": {
+                        "runId": probe.run_id,
+                        "activityId": self._activity_id,
+                        "commandDigest": self._explicit_probe[1],
+                        "exitCode": result.exit_code,
+                    },
+                })
+                self._explicit_probe = None
+            return
+        delivered = repl.record_check(
+            self._activity_id,
+            exit_code=result.exit_code if result is not None else None,
+            output=result.output if result is not None and self._completion_intact else None,
+        )
+        if delivered and result is not None:
+            self._pending_probe = None
+
     def _note_result_consumed(self) -> None:
         """Record a read of the finished result from any cell or task while a
         cell is live: a read before completion does not count, and neither does
@@ -1774,13 +1842,12 @@ class BashHandle:
         repl.emit({"application/vnd.prime-agent.bash-activity+json": activity})
         notice = self._notify_background_completion(cell_finished, activity)
         try:
-            task = loop.create_task(notice)
+            _notice_task(loop, notice)
         except BaseException:
             self.kill(signal.SIGKILL if _IS_POSIX else signal.SIGTERM)
             notice.close()
             repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
             raise
-        task.add_done_callback(_consume_notice_task)
 
     async def _notify_background_completion(
         self, cell_finished: asyncio.Event, activity: dict[str, Any]
@@ -1828,7 +1895,14 @@ class BashHandle:
             if self._done.is_set():
                 self._creating_cell_finished = None
             # Reap and deliver (or report rejection) before releasing kernel residency.
-            repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
+            release = {**activity, "active": False}
+            # Reading a detached handle can suppress its notice, not its failure.
+            if (
+                self._pending_probe is not None and self._result is not None and self._result.exit_code != 0
+                and not self._stopped and cell_finished.is_set()
+            ):
+                release.update(failedProbe=self._pending_probe, exitCode=self._result.exit_code)
+            repl.emit({"application/vnd.prime-agent.bash-activity+json": release})
 
     def _arm_consumed_notice(self, command: str) -> None:
         # Armed only post-acceptance: the withdrawal can never overtake its notice.
@@ -2093,10 +2167,8 @@ class BashHandle:
                 self._awaited_by_creating_cell = True
             if completed:
                 self._note_result_consumed()
-                from . import repl
-
-                repl.record_check(self._activity_id, self.command, result.exit_code)
             self._end_await()
+        self._observe_result(result)
         if degraded:
             snapshot = self._degrade_snapshot()
             self._mark_awaited_snapshot()
@@ -2406,7 +2478,7 @@ class PersistentBashHandle(BashHandle):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        loop.create_task(self._notify_completion()).add_done_callback(_consume_notice_task)
+        _notice_task(loop, self._notify_completion())
 
     def _mark_awaited_snapshot(self) -> None:
         # A persistent shell keeps no bash-activity residency (its
@@ -2522,14 +2594,26 @@ def bash(
     effective_stall_arg: float | None = (
         0.0 if (stall_timeout_s is not None and resolved_stall_timeout is None) else resolved_stall_timeout
     )
+    from . import repl
+
+    generation = file_guard.write_generation()
+    file_guard.flush_activity(writes_only=True)
     if persistent:
         handle: BashHandle = _spawn_persistent(command, stall_timeout_s=effective_stall_arg)
     else:
         _install_shutdown_hook()
         handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
-    from . import repl
-
-    repl.record_check(handle._activity_id, command, None)
+    _track_shell(handle._activity_id, None)
+    if probe := _in_probe.get():
+        if probe.cwd and probe.cwd != handle._launch_cwd:
+            probe.failed = True
+        else:
+            digest = hashlib.sha256(handle._launch_command.encode("utf-8", "surrogatepass")).hexdigest()
+            handle._explicit_probe = (probe.run_id, digest)
+    else:
+        handle._pending_probe = repl.record_launch(
+            handle._activity_id, handle._launch_command, generation, launch_cwd=handle._launch_cwd
+        )
     repl.emit(
         {
             _BASH_COMMAND_MIME: {
@@ -2682,11 +2766,12 @@ def _persistent_file(home: str, shell_id: str, kind: str) -> str:
 
 def _remove_shell_files(home: str, shell_id: str) -> None:
     # The record goes last: until then, the next boot still finds and removes the rest.
-    for kind in ("rc", "out", "json"):
-        try:
-            os.remove(_persistent_file(home, shell_id, kind))
-        except OSError:
-            pass
+    with file_guard.suppress():
+        for kind in ("rc", "out", "json"):
+            try:
+                os.remove(_persistent_file(home, shell_id, kind))
+            except OSError:
+                pass
 
 
 def _session_records(home: str, session_id: str) -> list[dict[str, Any]]:
@@ -2759,14 +2844,14 @@ def _spawn_persistent(
     shell_id = secrets.token_hex(16)
     os.makedirs(home, mode=0o700, exist_ok=True)
     shell = _shell()
-    script = f'{{\n{_with_prefix(command)}\n}}\n__prime_status=$?\nwait\nexit "$__prime_status"\n'
+    launch_command = _with_prefix(command)
+    script = f'{{\n{launch_command}\n}}\n__prime_status=$?\nwait\nexit "$__prime_status"\n'
     out_path = _persistent_file(home, shell_id, "out")
     rc_path = _persistent_file(home, shell_id, "rc")
     launch_cwd = os.getcwd()
-    out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with file_guard.suppress():
+        out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(out_fd)
-    from . import file_guard
-
     file_guard.record_cwd(launch_cwd)
     try:
         proc = subprocess.Popen(
@@ -2791,7 +2876,8 @@ def _spawn_persistent(
         )
     except BaseException:
         try:
-            os.remove(out_path)
+            with file_guard.suppress():
+                os.remove(out_path)
         except OSError:
             pass
         raise
@@ -2809,10 +2895,11 @@ def _spawn_persistent(
             "startedAt": started_at, "sessionId": session_id,
         }
         path = _persistent_file(home, shell_id, "json")
-        fd, temp = tempfile.mkstemp(dir=home, suffix=".tmp")
-        with open(fd, "w") as f:
-            json.dump(record, f)
-        os.replace(temp, path)
+        with file_guard.suppress():
+            fd, temp = tempfile.mkstemp(dir=home, suffix=".tmp")
+            with open(fd, "w") as f:
+                json.dump(record, f)
+            os.replace(temp, path)
         gate.write(b"\n")
         released = True
     finally:
@@ -2823,7 +2910,7 @@ def _spawn_persistent(
             except subprocess.SubprocessError:
                 pass
             _remove_shell_files(home, shell_id)
-    return PersistentBashHandle(
+    handle = PersistentBashHandle(
         command,
         shell_id,
         proc.pid,
@@ -2833,6 +2920,9 @@ def _spawn_persistent(
         proc,
         stall_timeout_s=stall_timeout_s,
     )
+    handle._launch_command = launch_command
+    handle._launch_cwd = launch_cwd
+    return handle
 
 
 def persistent_shells() -> list[BashHandle]:
@@ -2978,7 +3068,9 @@ def _record_journal(pid: int, active: bool) -> bool:
     # never that the spawn dies. The short-write guard still drops truncated
     # lines (the host discards them) but returns True: the command is alive.
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        # Enrollment and reaping are kernel bookkeeping, not workspace edits.
+        with file_guard.suppress():
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             view = memoryview(data)
             while view:

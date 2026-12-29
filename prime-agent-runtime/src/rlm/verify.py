@@ -2,8 +2,8 @@
 
 ``expect`` declares a durable obligation. ``run`` executes the registered
 probe, or accepts the same probe again after a kernel restart. The host stores
-the probe identity and watches, not executable Python. ``record`` cannot pass
-a locked check. ``status`` checks watched digests; ``waive`` records a reason.
+the probe identity and watches, not executable Python. ``record`` reports
+failures only. ``status`` reads host-checked watches; ``waive`` records a reason.
 
 ``challenge`` starts a bounded independent review only when explicitly called.
 A review is not a passing execution receipt.
@@ -11,6 +11,8 @@ A review is not a passing execution receipt.
 
 from __future__ import annotations
 
+import asyncio
+import gc
 import hashlib
 import inspect
 import json
@@ -18,12 +20,46 @@ import os
 import re
 import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
-from pathlib import Path
+from contextvars import Context, ContextVar
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path, PosixPath, WindowsPath
+from types import CodeType, FunctionType
 from typing import Any
 
-# Task-local: probes wait for actual command exits and cannot delegate a verdict.
-_in_probe = ContextVar("rlm_in_probe", default=False)
+
+@dataclass
+class _Probe:
+    run_id: str
+    pending: set[str] = field(default_factory=set)
+    observed: set[str] = field(default_factory=set)
+    failed: bool = False
+    launched: int = 0
+    activity_id: str | None = None
+    cwd: str | None = None
+
+
+# Child tasks inherit the same tracker. It stays truthy even before the first
+# command, so bash waits for exits and query/map cannot supply a verdict.
+_in_probe: ContextVar[_Probe | None] = ContextVar("rlm_in_probe", default=None)
+
+
+def _track_shell(activity_id: str, exit_code: int | None) -> None:
+    probe = _in_probe.get()
+    if probe is None:
+        return
+    if exit_code is None:
+        probe.pending.add(activity_id)
+        probe.launched += 1
+        probe.activity_id = activity_id
+    else:
+        if activity_id not in probe.pending and activity_id not in probe.observed:
+            probe.failed = True  # A pre-existing handle cannot certify this run.
+        probe.pending.discard(activity_id)
+        probe.observed.add(activity_id)
+        if exit_code != 0:
+            probe.failed = True
+
 
 CheckFn = Callable[[], bool | None | Awaitable[bool | None]]
 
@@ -37,13 +73,15 @@ def _cache_probe(key: str, probe_hash: str | None, check: str | CheckFn | None) 
         _LOCAL_PROBES.setdefault(key, {})[probe_hash] = check
 
 
-async def _contract(key: str) -> tuple[list[str], str | None]:
+async def _contract(key: str, scope: str | None) -> tuple[list[str], str | None]:
     """Read the active, non-waived obligation contract from the host."""
     from . import host_request
 
     state = await host_request("verify_get", {})
     for item in state.get("obligations", ()):
         if item.get("id") == key and item.get("status") != "waived":
+            if scope is not None and item.get("scope") != scope:
+                raise ValueError(f"Verification scope mismatch for {key!r}; use the declared scope.")
             return list(item.get("watchFiles", [])), item.get("probeHash")
     raise ValueError(f"No active verification obligation {key!r}.")
 
@@ -75,54 +113,68 @@ def _normalize_watch(watch: str | Sequence[str] | None) -> list[str]:
     return out
 
 
+def _probe_value(value: Any) -> Any:
+    """Canonical local hash input. Never inspect or serialize arbitrary object state."""
+    kind = type(value)
+    if value is None or kind in (bool, int, str):
+        return value
+    if value is Ellipsis:
+        return ("ellipsis",)
+    if kind is bytes:
+        return ("bytes", value.hex())
+    if kind in (float, complex):
+        return (kind.__name__, value.real.hex(), value.imag.hex())
+    if kind in (PosixPath, WindowsPath):
+        return (kind.__name__, str(value))
+    if kind in (tuple, list):
+        return (kind.__name__, [_probe_value(item) for item in value])
+    if kind is dict:
+        return ("dict", [(_probe_value(k), _probe_value(v)) for k, v in value.items()])
+    if kind is frozenset:
+        return ("frozenset", sorted(map(_probe_value, value), key=json.dumps))
+    if kind is CodeType:
+        # Source lines can contain several lambdas or disappear from the REPL
+        # cache. Bind executable code, including nested functions, not locations.
+        return ("code", _probe_value((
+            value.co_qualname, value.co_argcount, value.co_posonlyargcount,
+            value.co_kwonlyargcount, value.co_flags, value.co_code, value.co_consts,
+            value.co_names, value.co_varnames, value.co_freevars, value.co_cellvars,
+            value.co_exceptiontable,
+        )))
+    if kind is FunctionType:
+        return ("function", _probe_value((
+            value.__module__, value.__qualname__, value.__code__, value.__defaults__,
+            value.__kwdefaults__, tuple(cell.cell_contents for cell in value.__closure__ or ()),
+        )))
+    if kind is partial:
+        return ("partial", _probe_value((value.func, value.args, value.keywords)))
+    raise TypeError("Cannot lock opaque checks or captures. Use a Python function with plain data or paths.")
+
+
 def _hash_probe(check: str | CheckFn) -> str:
-    h = hashlib.sha256()
     if isinstance(check, str):
-        normalized = " ".join(check.strip().split())
-        h.update(b"cmd:")
-        h.update(normalized.encode("utf-8"))
-        return f"cmd:{h.hexdigest()[:16]}"
+        from .bash import _with_prefix
+
+        if not check.strip():
+            raise ValueError("A shell check cannot be empty.")
+        # Match the command actually launched. Old whitespace-folded locks
+        # cannot safely identify quoted spaces or command boundaries.
+        command = _with_prefix(_wrap_shell_command(check)).encode("utf-8", "surrogatepass")
+        return "cmd:" + hashlib.sha256(command).hexdigest()
     if callable(check):
-        h.update(b"py:")
         try:
-            src = inspect.getsource(check).strip()
-            h.update(src.encode("utf-8"))
-        except (OSError, TypeError):
-            code = getattr(check, "__code__", None)
-            if code is not None:
-                h.update(code.co_code)
-                h.update(repr(code.co_consts).encode("utf-8"))
-                h.update(repr(code.co_names).encode("utf-8"))
-            else:
-                h.update(repr(check).encode("utf-8"))
-        return f"py:{h.hexdigest()[:16]}"
+            payload = json.dumps(_probe_value(check), separators=(",", ":"))
+        except RecursionError as exc:
+            raise TypeError("Cannot lock a recursive verification check.") from exc
+        return "py:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
     raise TypeError("check must be a shell command string or a zero-argument callable.")
 
 
-def _digest_files(watch_files: Sequence[str]) -> str | None:
-    if not watch_files:
-        return None
-    h = hashlib.sha256()
-    for rel in sorted(watch_files):
-        p = Path(rel)
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        try:
-            with p.open("rb") as f:
-                digest = hashlib.file_digest(f, "sha256").digest()
-            h.update(b"F:")
-            h.update(digest)
-        except OSError:
-            h.update(b"M")
-        h.update(b"\n")
-    return f"files:{h.hexdigest()[:16]}"
-
-
 def _wrap_shell_command(cmd: str) -> str:
-    """Enable pipefail on POSIX shells so pipelines cannot mask a failed upstream command."""
+    """Fail a named POSIX probe on a failed step or pipeline, not just the final echo."""
     if os.name == "nt":
         return cmd
-    return f"set -o pipefail\n{cmd}"
+    return f"set -eo pipefail\n{cmd}"
 
 
 async def expect(
@@ -138,6 +190,9 @@ async def expect(
 
     Once declared, the obligation's statement and probe hash cannot be silently
     replaced. Use `waive(name, reason=...)` to retire an outdated expectation.
+    Python functions lock their code, defaults, partial arguments and closed-over
+    data at launch, not module globals. Use plain data or paths rather than opaque
+    objects. Changing captured data prevents a later run under the same lock.
     """
     from . import host_request
 
@@ -153,6 +208,7 @@ async def expect(
         "statement": statement.strip(),
         "scope": scope,
         "watchFiles": watch_files,
+        "cwd": os.getcwd(),
     }
     if probe_hash is not None:
         payload["probeHash"] = probe_hash
@@ -163,82 +219,105 @@ async def expect(
     return state
 
 
-async def _submit_receipt(
-    key: str, *, passed: bool, observation: str, had_traceback: bool,
-    scope: str | None, digest: str | None, probe_hash: str | None = None,
-) -> dict[str, Any]:
-    from . import host_request
-
-    payload: dict[str, Any] = {"id": key, "passed": passed, "hadTraceback": had_traceback}
-    if probe_hash is not None:
-        payload["probeHash"] = probe_hash
-    payload["observation"] = observation
-    if scope is not None:
-        payload["scope"] = scope
-    if digest is not None:
-        payload["artifactDigest"] = digest
-    return await host_request("verify_record", payload)
-
-
 async def run(
     name: str,
     check: str | CheckFn | None = None,
     *,
     scope: str | None = None,
 ) -> dict[str, Any]:
-    """Run a locked shell command or local callable returning bool or raising on failure.
+    """Run the registered command or callable against the active host contract.
 
     Generate model inputs separately. A callable may return None after assertions.
+    A callable must await its child tasks and finish every command successfully before it returns.
     """
     from . import bash as rlm_bash
+    from . import file_guard, host_request
 
     key = _obligation_name(name)
-    watch_files, locked = await _contract(key)
-    registered = _LOCAL_PROBES.get(key, {}).get(locked) if locked else None
-    active_check = registered if check is None else check
+    watch_files, locked = await _contract(key, scope)
+    if not locked:
+        raise ValueError(f"No probe locked for {key!r}; register one with expect(..., check=...).")
+    active_check = _LOCAL_PROBES.get(key, {}).get(locked) if check is None else check
     if active_check is None:
         raise ValueError(f"No check registered in this kernel for obligation '{key}'; pass check=...")
-    probe_hash = _hash_probe(active_check)
-    if locked and probe_hash != locked:
-        raise ValueError(f"Probe hash mismatch for {key!r}; run the registered check or declare a new obligation.")
+    if _hash_probe(active_check) != locked:
+        raise ValueError(f"Probe hash mismatch for {key!r}; run the exact registered check or declare a new obligation.")
 
-    before = _digest_files(watch_files)
-    had_traceback = False
-    token = _in_probe.set(True)
+    identity = {"id": key, "probeHash": locked}
+    if scope is not None:
+        identity["scope"] = scope
+    file_guard.flush_activity()
+    launch_cwd = os.getcwd()
+    start = await host_request("verify_begin", {**identity, "watchFiles": watch_files, "cwd": launch_cwd})
+    run_id = start.get("runId")
+    if not isinstance(run_id, str) or not run_id:
+        raise RuntimeError("Verification could not start without a host run ID.")
+
+    probe = _Probe(run_id, cwd=launch_cwd)
+    # Default to failure so cancellation propagates without leaving a successful receipt.
+    shell = isinstance(active_check, str)
+    outcome: dict[str, Any] = {"exitCode": None} if shell else {"returned": False}
+    observation = "Probe interrupted."
+    had_traceback = True
+    token = _in_probe.set(probe)
     try:
-        if isinstance(active_check, str):
+        if os.getcwd() != launch_cwd or _hash_probe(active_check) != locked:
+            raise RuntimeError("The check or working directory changed before launch.")
+        if shell:
             res = await rlm_bash(_wrap_shell_command(active_check))
+            if probe.launched != 1 or probe.pending:
+                raise RuntimeError("Expected one completed shell command for this probe.")
             tail = res.output.strip()[-200:]
-            passed = res.exit_code == 0
             observation = f"exit {res.exit_code}{(': ' + tail) if tail else ''}"
-        elif callable(active_check):
-            try:
-                result = active_check()
-                if inspect.isawaitable(result):
-                    result = await result
-                if result is not None and not isinstance(result, bool):
-                    raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
-                passed = result is not False
-                observation = "ok" if passed else "check returned False"
-            except Exception as exc:
-                passed = False
-                had_traceback = True
-                observation = traceback.format_exception_only(type(exc), exc)[-1].strip()[:220]
+            outcome["exitCode"] = res.exit_code
         else:
-            raise TypeError("check must be a shell command string or a zero-argument callable.")
+            result = active_check()
+            if inspect.isawaitable(result):
+                result = await result
+            if result is not None and not isinstance(result, bool):
+                raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
+            # A child can be suspended before its first bash() call. Check its
+            # inherited marker, not unrelated concurrent tasks on the REPL loop.
+            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+                if hasattr(task, "get_context"):
+                    contexts = (task.get_context(),)
+                else:
+                    # CPython 3.11 stores the context as a direct task referent.
+                    contexts = (c for c in gc.get_referents(task) if isinstance(c, Context))
+                if any(context.get(_in_probe) is probe for context in contexts):
+                    raise RuntimeError("Verification must await all child tasks before returning.")
+            outcome["returned"] = result is not False
+            observation = "ok" if outcome["returned"] else "check returned False"
+        if os.getcwd() != launch_cwd:
+            raise RuntimeError("The working directory changed during the check.")
+        had_traceback = False
+    except Exception as exc:
+        observation = traceback.format_exception_only(type(exc), exc)[-1].strip()[:220]
     finally:
         _in_probe.reset(token)
+        file_guard.flush_activity()
+        shell_failed = probe.failed or bool(probe.pending)
+        if shell:
+            outcome["activityId"] = probe.activity_id if probe.launched == 1 else None
+            shell_failed = shell_failed or outcome["exitCode"] != 0
+        else:
+            from . import repl
 
-    digest = _digest_files(watch_files)
-    if passed and before != digest:
-        passed = False
-        observation = "Watched files changed during the check; rerun on the final revision."
-    state = await _submit_receipt(
-        key, passed=passed, observation=observation, had_traceback=had_traceback,
-        scope=scope, digest=digest, probe_hash=probe_hash,
-    )
+            if shell_failed and outcome["returned"]:
+                observation = "A shell command failed or did not finish during the check."
+            if repl.is_active() and (cell_id := repl.current_cell_id()):
+                repl._send({
+                    "event": "verify_exit", "id": cell_id,
+                    "data": {**identity, **outcome, "runId": run_id,
+                             "hadTraceback": had_traceback, "shellFailed": shell_failed},
+                })
+        state = await host_request("verify_complete", {
+            **identity, **outcome, "runId": run_id, "observation": observation,
+            "hadTraceback": had_traceback, "shellFailed": shell_failed,
+        })
+
     # Cache only a probe the host accepted.
-    _cache_probe(key, probe_hash, active_check)
+    _cache_probe(key, locked, active_check)
     return state
 
 
@@ -250,15 +329,22 @@ async def record(
     scope: str | None = None,
     had_traceback: bool = False,
 ) -> dict[str, Any]:
-    """Record an external result. Passing a locked probe requires run(), not a manual verdict."""
+    """Report an external failure. Only run() can supply a positive result."""
+    from . import host_request
+
     if not isinstance(passed, bool):
         raise TypeError("passed must be True or False.")
+    if passed:
+        raise ValueError("Manual reports cannot pass a check; use await rlm.verify.run(name).")
     key = _obligation_name(name)
-    watch_files, _ = await _contract(key)
-    return await _submit_receipt(
-        key, passed=passed, observation=str(observation or ""), had_traceback=bool(had_traceback),
-        scope=scope, digest=_digest_files(watch_files),
-    )
+    await _contract(key, scope)
+    payload: dict[str, Any] = {
+        "id": key, "passed": False, "observation": str(observation or ""),
+        "hadTraceback": bool(had_traceback),
+    }
+    if scope is not None:
+        payload["scope"] = scope
+    return await host_request("verify_record", payload)
 
 
 async def waive(name: str, reason: str) -> dict[str, Any]:
@@ -287,23 +373,10 @@ async def invalidate(*paths: str) -> dict[str, Any]:
 
 
 async def status() -> dict[str, Any]:
-    """Inspect current verification obligations, checking watched file digests for staleness."""
+    """Read the host's verification state without resolving watches in a child's cwd."""
     from . import host_request
-    state = await host_request("verify_get", {})
-    obligations = state.get("obligations") if isinstance(state, dict) else None
-    if not isinstance(obligations, list):
-        return state
-    stale_paths: list[str] = []
-    for item in obligations:
-        if not isinstance(item, dict) or item.get("status") != "passed":
-            continue
-        watch_files = item.get("watchFiles")
-        digest = item.get("artifactDigest")
-        if watch_files and digest and _digest_files(watch_files) != digest:
-            stale_paths.extend(watch_files)
-    if stale_paths:
-        return await host_request("verify_invalidate", {"paths": _normalize_watch(stale_paths)})
-    return state
+
+    return await host_request("verify_get", {})
 
 
 async def clear() -> dict[str, Any]:

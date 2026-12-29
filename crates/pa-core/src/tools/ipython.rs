@@ -254,7 +254,34 @@ fn format_execute_text(result: &ExecuteResult, background_output: Option<&str>) 
         text.push_str(&background_cell_message(detached));
         return text;
     }
-    settled_cell_output_text(result, background_output)
+    let text = settled_cell_output_text(result, background_output);
+    // Assigning a BashResult normally prints nothing. Surface a real nonzero
+    // exit without changing a traceback, existing output, or Python's status.
+    if text.is_empty() && result.status == ExecuteStatus::Ok {
+        if let Some(commands) = result
+            .check
+            .as_ref()
+            .and_then(|c| c["shellOutcomes"].as_array())
+        {
+            let mut failures = commands
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cmd)| {
+                    cmd["exitCode"]
+                        .as_i64()
+                        .filter(|&code| code != 0)
+                        .map(|code| format!("#{}: {code}", index + 1))
+                })
+                .peekable();
+            if failures.peek().is_some() {
+                return format!(
+                    "[Nonzero shell exits: {}]",
+                    failures.collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+    }
+    text
 }
 
 /// The settled-output text of one cell: stdout, stderr, the result value,
@@ -637,8 +664,17 @@ pub async fn execute_ipython(
         details["backgroundOutput"] = json!(background);
     }
     settled_cell_details(&mut details, &r);
-    if let Some(check) = &r.check {
-        details["check"] = check.clone();
+    if let Some(mut check) = r.check {
+        if let Some(obj) = check.as_object_mut() {
+            for field in ["shellOutcomes", "commandsClipped", "assertionCheck"] {
+                if let Some(value) = obj.remove(field) {
+                    details[field] = value;
+                }
+            }
+            if !obj.is_empty() {
+                details["check"] = check;
+            }
+        }
     }
 
     // The flagged cell ends the turn: the batch rule terminates the run's
