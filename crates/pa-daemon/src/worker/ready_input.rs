@@ -19,7 +19,9 @@ pub(super) fn take_ready_input(
     allow_inline: bool,
     remaining_tokens: u64,
 ) -> Option<AgentMessage> {
-    if !allow_inline
+    // `noSession` also has a store, but its transcript is only in memory.
+    if core.store.as_ref()?.path.as_os_str().is_empty()
+        || !allow_inline
         || !core.inbox_batch_allow_inline
         || core.inbox_wake_due.is_none()
         || !core.inbox_shown_unaccepted.is_empty()
@@ -140,7 +142,10 @@ mod tests {
     }
 
     fn queued_success() -> (SessionCore, InboxArrivals, Arc<SessionInbox>) {
-        let mut core = SessionCore::test_core(/*store*/ None, String::new());
+        let mut store =
+            crate::session_store::SessionFile::create("/fixture", /*parent_session*/ None, 0);
+        store.set_path(std::env::temp_dir().join(store.session_id()));
+        let mut core = SessionCore::test_core(Some(store), String::new());
         core.busy = true;
         let arrivals = InboxArrivals::default();
         let inbox = Arc::new(SessionInbox::in_memory());
@@ -157,6 +162,19 @@ mod tests {
         let before = core.inbox_shown_unaccepted.clone();
         assert!(take_ready_input(core, arrivals, inbox, /*allow_inline*/ true, u64::MAX).is_none());
         assert_eq!(core.inbox_shown_unaccepted, before);
+    }
+
+    #[test]
+    fn ready_row_leaves_unsaved_sessions_on_the_normal_queue() {
+        let (mut core, arrivals, inbox) = queued_success();
+        let queued = core.steering[0].recovery_record();
+        let waiting = inbox.waiting_messages();
+        core.store.as_mut().unwrap().path.clear();
+        assert_deferred(&mut core, &arrivals, &inbox);
+        core.store = None;
+        assert_deferred(&mut core, &arrivals, &inbox);
+        assert_eq!(core.steering[0].recovery_record(), queued);
+        assert_eq!(inbox.waiting_messages(), waiting);
     }
 
     #[test]

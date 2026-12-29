@@ -601,7 +601,6 @@ impl Worker {
                     let allow_inline = crate::agent_inbox::allow_inline_delivery(&engine);
                     let mut core = ready_core.try_lock().ok()?;
                     if !core.busy
-                        || core.store.is_none()
                         || core.shutdown_requested
                         || core.supervisor_lost
                         || core.abort_requested
