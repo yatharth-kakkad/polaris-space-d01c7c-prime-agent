@@ -18,19 +18,21 @@ use tokio::sync::{oneshot, Notify};
 use crate::kernel::cancellation::{merge_signals, AbortSignal};
 use crate::kernel::live_kernels;
 use crate::kernel::orphan_journal;
-use crate::kernel::protocol::{parse_event, Event, Request, REPL_PROTOCOL_VERSION};
+use crate::kernel::protocol::{
+    parse_kernel_event as parse_event, Event, Request, REPL_PROTOCOL_VERSION,
+};
 use crate::kernel::shared::FACTORY_ACTIVITY_ACTIONS;
 use crate::kernel::shared::{
     parse_attachment_display, parse_diff_display, parse_file_activity_display,
     parse_sent_agent_message, ExecuteOptions, ExecuteResult, ExecuteStatus, FileActivityCallback,
-    HostRequestPayload, KernelAttachment, KernelBashCommands, KernelDiffDisplay, KernelError,
-    KernelFileActivity, KernelManagerOptions, KernelSentAgentMessage, KernelShutdownOptions,
-    LateSentAgentMessageCallback, StreamCallback, StreamName, AGENT_MESSAGE_DISPLAY_MIME,
-    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME,
-    DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS, DIFF_DISPLAY_MIME,
-    END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS, FACTIVITY_WATCH_TIMEOUT_MS_CAP,
-    FILE_ACTIVITY_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, INBOX_MESSAGE_DISPLAY_MIME,
-    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    HostHandlerFn, HostRequestPayload, KernelAttachment, KernelBashCommands, KernelDiffDisplay,
+    KernelError, KernelFileActivity, KernelManagerOptions, KernelSentAgentMessage,
+    KernelShutdownOptions, LateSentAgentMessageCallback, StreamCallback, StreamName,
+    AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME,
+    BASH_COMMAND_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
+    DIFF_DISPLAY_MIME, END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS,
+    FACTIVITY_WATCH_TIMEOUT_MS_CAP, FILE_ACTIVITY_DISPLAY_MIME, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS,
+    INBOX_MESSAGE_DISPLAY_MIME, KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
     KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
     KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS, KERNEL_STDERR_LOG_BUDGET_MARKER,
     MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS, MAX_KERNEL_STDERR_CHARS,
@@ -133,6 +135,7 @@ struct ExecBuffers {
 
 pub(crate) struct ActiveExecution {
     request_id: String,
+    late_checks: Option<HostHandlerFn>,
     started: Instant,
     max_chars: usize,
     opts: ExecuteOptions,
@@ -445,7 +448,7 @@ struct Guarded {
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
     kernel_stderr: String,
-    background_bash_handles: HashMap<String, KernelBashActivity>,
+    background_bash_handles: HashMap<String, (KernelBashActivity, Option<HostHandlerFn>)>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Late agent-message handlers keyed by request id, insertion-ordered with eviction.
     late_handlers: VecDeque<(String, LateSentAgentMessageCallback)>,
@@ -811,7 +814,7 @@ impl ReplKernelManager {
         lock(&self.inner.guarded)
             .background_bash_handles
             .values()
-            .filter(|activity| activity.awaited_snapshot)
+            .filter(|(activity, _)| activity.awaited_snapshot)
             .count()
     }
 
@@ -819,7 +822,7 @@ impl ReplKernelManager {
         let activity_ids: Vec<String> = lock(&self.inner.guarded)
             .background_bash_handles
             .iter()
-            .filter(|(_, activity)| activity.awaited_snapshot)
+            .filter(|(_, (activity, _))| activity.awaited_snapshot)
             .map(|(id, _)| id.clone())
             .collect();
         let mut killed = 0;

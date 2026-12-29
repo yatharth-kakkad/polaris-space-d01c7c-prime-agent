@@ -15,6 +15,13 @@ pub(crate) enum DeliveryEnd {
     Answer,
 }
 
+/// Unread mail that already exhausted a retry budget. IDs are local to a
+/// store; a replacement must not inherit the old store's suppression.
+pub(super) struct SuppressedInboxReminder {
+    pub(super) store: std::sync::Weak<pa_core::session_engine::inbox::SessionInbox>,
+    pub(super) ids: std::collections::BTreeSet<String>,
+}
+
 /// The live session: store, queue, sequencing; shared by the connection
 /// tasks, the runner, and the compaction manager via the core mutex.
 pub(crate) struct SessionCore {
@@ -142,6 +149,7 @@ pub(crate) struct SessionCore {
     /// transcript row withdraws them, so a turn that never accepts the row
     /// leaves them waiting.
     pub(crate) inbox_shown_unaccepted: std::collections::BTreeSet<String>,
+    pub(super) suppressed_inbox_reminder: Option<SuppressedInboxReminder>,
     /// The last run ended at a tool boundary with a steer queued: that steer
     /// cut it, so the row that cut it continues the turn at once.
     pub(crate) run_cut_at_tool_boundary: bool,
@@ -244,6 +252,7 @@ impl SessionCore {
             inbox_wake_due: None,
             inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
+            suppressed_inbox_reminder: None,
             run_cut_at_tool_boundary: false,
         }
     }

@@ -3,7 +3,8 @@
 Installs a lightweight ``sys.addaudithook`` observer on ``open`` events so that
 ``edit.run`` can refuse to modify an existing file that has never been read in
 the current REPL session or whose ``(st_mtime_ns, st_size)`` changed on disk
-since the last recorded read or edit.
+since the last recorded read or edit. Writes, removals and renames also
+invalidate verification evidence.
 """
 
 from __future__ import annotations
@@ -53,6 +54,8 @@ _CROSS_SESSION_IGNORED_SEGMENTS = (
 )
 
 _lock = threading.Lock()
+_flush_lock = threading.Lock()
+_write_generation = 0
 _hook_registered = False
 _enabled = False
 _read_snapshots: dict[str, tuple[int, int]] = {}
@@ -139,13 +142,20 @@ def _arm_activity_timer_locked() -> None:
     if _activity_timer is not None:
         return
     delay = _activity_debounce_s
-    timer = threading.Timer(delay, _flush_activity)
+    timer = threading.Timer(delay, flush_activity)
     timer.daemon = True
     _activity_timer = timer
     timer.start()
 
 
 def _record_write_path_locked(canonical: str) -> None:
+    global _write_generation
+    # apply_patch stages each update next to its target. Only the final name
+    # should consume a watch slot; other .tmp files are ordinary user files.
+    if canonical.endswith(".tmp") and os.path.basename(canonical).startswith(f".ap-{os.getpid()}-"):
+        return
+    # A second write to a coalesced path still invalidates an in-flight check.
+    _write_generation += 1
     if canonical in _pending_write_paths:
         return
     if len(_pending_write_paths) >= MAX_ACTIVITY_ITEMS:
@@ -177,9 +187,17 @@ def _record_cwd_locked(canonical: str) -> None:
     _arm_activity_timer_locked()
 
 
-def _flush_activity() -> None:
+def write_generation() -> int:
+    """Return a monotonic cutoff for checks spanning one or more activity batches."""
+    with _lock:
+        return _write_generation
+
+
+def _flush_activity(*, writes_only: bool) -> None:
     global _activity_timer
     with _lock:
+        if writes_only and not _pending_write_paths:
+            return
         timer = _activity_timer
         _activity_timer = None
         paths = list(_pending_write_paths.keys())
@@ -203,9 +221,12 @@ def _flush_activity() -> None:
             pass
 
 
-def flush_activity() -> None:
-    """Immediately flush any buffered file-write paths and bash cwds."""
-    _flush_activity()
+def flush_activity(*, writes_only: bool = False) -> None:
+    """Drain buffered activity, optionally skipping read/cwd-only batches."""
+    # A timer can already have taken the paths. Wait through its emit, not just
+    # its drain, without holding the audit hook's lock across protocol I/O.
+    with _flush_lock:
+        _flush_activity(writes_only=writes_only)
 
 
 def set_activity_emitter(
@@ -221,21 +242,27 @@ def set_activity_emitter(
             _activity_debounce_s = max(0.0, float(debounce_seconds))
 
 
+def _activity_path(path: Any, *, dir_fd: int | None = None) -> str | None:
+    try:
+        path_str = os.fsdecode(path)
+        if not path_str or _is_fast_ignored(path_str):
+            return None
+        # CPython reports -1 for an omitted dir_fd. A relative path under a
+        # real descriptor is not relative to the kernel's working directory.
+        if dir_fd not in (None, -1) and not os.path.isabs(path_str):
+            return None
+        canonical = _canonical_key(path_str)
+    except (OSError, TypeError, ValueError):
+        return None
+    return None if _is_ignored_canonical(canonical) else canonical
+
+
 def record_cwd(cwd: str | os.PathLike[str]) -> None:
     """Record a bash command working directory in the coalesced activity buffer."""
     if not _enabled or _suppress_depth.get() > 0:
         return
-    try:
-        path_str = os.fsdecode(cwd)
-    except (TypeError, ValueError):
-        return
-    if not path_str or _is_fast_ignored(path_str):
-        return
-    try:
-        canonical = _canonical_key(path_str)
-    except (OSError, ValueError):
-        return
-    if _is_ignored_canonical(canonical):
+    canonical = _activity_path(cwd)
+    if canonical is None:
         return
     with _lock:
         _record_cwd_locked(canonical)
@@ -325,7 +352,22 @@ def _stat_snapshot(canonical: str) -> tuple[int, int] | None:
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if event != "open" or not _enabled or _suppress_depth.get() > 0:
+    if event not in ("open", "os.remove", "os.rename") or not _enabled or _suppress_depth.get() > 0:
+        return
+    if event != "open":
+        # unlink emits os.remove; replace emits os.rename. Like open, these
+        # are pre-call events, so conservatively invalidate on attempts.
+        if event == "os.remove" and len(args) == 2:
+            paths = (_activity_path(args[0], dir_fd=args[1]),)
+        elif event == "os.rename" and len(args) == 4:
+            src, dst, src_fd, dst_fd = args
+            paths = (_activity_path(src, dir_fd=src_fd), _activity_path(dst, dir_fd=dst_fd))
+        else:
+            return
+        with _lock:
+            for changed in paths:
+                if changed is not None:
+                    _record_write_path_locked(changed)
         return
     if len(args) < 3:
         return
@@ -336,17 +378,8 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     is_write = _is_write_open(mode, flags)
     if not is_read and not is_write:
         return
-    try:
-        path_str = os.fsdecode(path)
-    except (TypeError, ValueError):
-        return
-    if not path_str or _is_fast_ignored(path_str):
-        return
-    try:
-        canonical = _canonical_key(path_str)
-    except (OSError, ValueError):
-        return
-    if _is_ignored_canonical(canonical):
+    canonical = _activity_path(path)
+    if canonical is None:
         return
     snapshot = _stat_snapshot(canonical) if is_read else None
     if snapshot is None and not is_write:

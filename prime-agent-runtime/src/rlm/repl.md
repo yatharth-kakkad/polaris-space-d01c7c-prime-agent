@@ -38,6 +38,12 @@ Requests other than `interrupt`, `host_reply`, and `bash_activity` run strictly 
 
 Before a cell's `done`, the runtime drains both channels: tagged Python-level writes ship synchronously from the writing thread, and the fd pipes are fenced with a marker byte sequence awaited in the pumps, so every byte the cell wrote synchronously — including direct fd writes — precedes its `done`. Ordering between a cell's Python-level writes and its raw fd writes is not guaranteed (two channels).
 
+## Execution evidence
+
+An execute `done` may also contain `commands` in launch order, at most 64 records of `{probe, runner, exitCode, fresh, outputDigest?}`. `probe` covers the launch directory and exact effective command. An absent terminal exit is null; `fresh` means no later observed write. `commandsClipped` vetoes success when the list is incomplete. A cell with both runner and assertion evidence can also carry `assertionCheck`. These fields are observations, not printed output. The host preserves real nonzero runner exits even if the cell failed or another process is unfinished. A late bash activity release can carry `failedProbe` and a nonzero `exitCode` for an outstanding activity; it never awards success.
+
+A named check uses `verify_begin` and `verify_complete` host requests plus a kernel event `{"event":"verify_exit","id":cell_id,"data":{...}}` produced by the running cell. The data binds the run ID to an observed activity ID, effective command digest and exit code, or to the locked callable and its completion flags. The host consumes the event in frame order before the completion request. A display or a host request claiming success cannot supply this event. `result_read` is a separate, read-only host request; reading a historical result does not create a check.
+
 ## Execution
 
 Cells compile with `PyCF_ALLOW_TOP_LEVEL_AWAIT` and run as tasks on the persistent event loop, so `await` works at top level and background tasks created by a cell keep running between cells. Each cell's source is registered in `linecache` under `<cell-N>`, so tracebacks show the offending source line. Tracebacks are plain `traceback` formatting with the runtime's own frames stripped, keeping cell and library frames; no colors, no decoration.

@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn default_percentage_preserves_the_current_threshold_and_strict_boundary() {
+fn default_threshold_respects_the_cap_and_strict_boundary() {
     let settings = CompactionSettings::default();
     for (window, output, expected) in [
-        (1_048_576, 32_000, 996_147),
+        (1_048_576, 32_000, 774_999),
         (131_072, 32_768, 81_920),
         (128_000, 0, 111_616),
         (0, 0, 0),
@@ -19,14 +19,14 @@ fn default_percentage_preserves_the_current_threshold_and_strict_boundary() {
 }
 
 #[test]
-fn custom_percentages_obey_both_ceilings_as_model_limits_change() {
+fn custom_percentages_obey_threshold_bounds_as_model_limits_change() {
     for (percent, expected_by_model) in [
         (1.0, [52_769, 52_769, 17_152]),
         (50.0, [524_288, 65_536, 17_152]),
         (62.5, [655_360, 81_920, 17_152]),
-        (80.0, [838_860, 81_920, 17_152]),
-        (95.0, [996_147, 81_920, 17_152]),
-        (100.0, [1_000_192, 81_920, 17_152]),
+        (80.0, [774_999, 81_920, 17_152]),
+        (95.0, [774_999, 81_920, 17_152]),
+        (100.0, [774_999, 81_920, 17_152]),
     ] {
         let settings = CompactionSettings {
             threshold_percent: percent,
@@ -58,7 +58,7 @@ fn invalid_runtime_percentages_fall_back_without_losing_headroom() {
             threshold_percent: percent,
             ..Default::default()
         };
-        assert_eq!(compaction_threshold(1_048_576, 32_000, &settings), 996_147);
+        assert_eq!(compaction_threshold(1_048_576, 32_000, &settings), 774_999);
         assert_eq!(compaction_threshold(131_072, 32_768, &settings), 81_920);
     }
     let settings = CompactionSettings {

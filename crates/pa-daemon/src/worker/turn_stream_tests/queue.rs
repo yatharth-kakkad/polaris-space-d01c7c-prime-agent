@@ -117,6 +117,95 @@ fn queued_prompt(message: &str, policy: TurnPolicy) -> QueuedItem {
     }
 }
 
+#[tokio::test]
+async fn exhausted_retries_suppress_only_reminders_for_unchanged_unread_mail() {
+    use crate::worker::inbox_queue_tests::bash_done_notice;
+    use pa_core::session_engine::inbox::{InboxReadFilter, SessionInbox};
+
+    let (owner, _dir) =
+        crate::agent_engine::tests::faux_engine_with_settings(&json!({"responses": ["unused"]}), 1);
+    let inbox = Arc::new(SessionInbox::in_memory());
+    owner.set_inbox(Arc::clone(&inbox));
+    let mut runner = burst_runner(Arc::new(GateProbeEngine::default()));
+    runner.inbox_engine = Some(Arc::downgrade(&owner));
+    let tick = |store: &Arc<SessionInbox>| {
+        admit_inbox_reminder(
+            &runner.recovery,
+            &runner.core,
+            &runner.work_notify,
+            store,
+            || false,
+            Some(&owner),
+        )
+    };
+    let deliver = |item, frames| {
+        let engine = GateProbeEngine {
+            frames,
+            ..GateProbeEngine::default()
+        };
+        runner.run_turn(Arc::new(engine), Lane::Steering, vec![item])
+    };
+    let start = |max_attempts| EngineEvent::AutoRetryStart {
+        attempt: 1,
+        max_attempts,
+        delay_ms: 1,
+        error_message: "unavailable".to_string(),
+        reason: pa_core::session_engine::auto_retry::RetryStartReason::Quick,
+    };
+    let failed = EngineEvent::AutoRetryEnd {
+        aborted: false,
+        success: false,
+        attempt: 1,
+        final_error: Some("unavailable".to_string()),
+        restored_model: None,
+    };
+    let error = EngineEvent::Done(Err("unavailable".to_string()));
+    let exhausted = || vec![start(1), failed.clone(), error.clone()];
+    let prompt = || queued_prompt("manual", TurnPolicy::Direct);
+    inbox.push(bash_done_notice(10, "first"), 1);
+
+    // A disclosure without a retry, an early failure or a cancellation isn't exhaustion.
+    for frames in [
+        vec![failed.clone(), error.clone()],
+        vec![start(2), failed.clone(), error.clone()],
+        vec![start(1), EngineEvent::DoneAborted],
+    ] {
+        deliver(prompt(), frames).await;
+        assert!(tick(&inbox));
+    }
+    let reminder = runner.core.lock().unwrap().steering.pop_front().unwrap();
+    let unread = inbox.waiting_ids();
+    // A tick can already be queued when the final retry fails. A restored
+    // reminder can also be on the follow-up lane. Only its row may disappear.
+    assert!(tick(&inbox));
+    {
+        let mut core = runner.core.lock().unwrap();
+        let queued = core.steering.pop_front().unwrap();
+        core.follow_up.push_back(queued);
+        core.steering.push_back(prompt());
+    }
+    deliver(reminder, exhausted()).await;
+    assert!(!tick(&inbox));
+    assert!(!tick(&inbox));
+    assert_eq!(inbox.waiting_ids(), unread);
+    let manual = {
+        let mut core = runner.core.lock().unwrap();
+        assert!(core.follow_up.is_empty());
+        assert_eq!(core.steering.len(), 1);
+        core.steering.pop_front().unwrap()
+    };
+    assert_eq!(manual.message, "manual");
+    deliver(manual, vec![EngineEvent::Done(Ok(()))]).await;
+    assert!(tick(&inbox));
+
+    deliver(prompt(), exhausted()).await;
+    assert!(runner.core.lock().unwrap().steering.is_empty());
+    assert!(!tick(&inbox));
+    inbox.read(&InboxReadFilter::default());
+    inbox.push(bash_done_notice(11, "replacement"), 1);
+    assert!(tick(&inbox), "equal count but different unread IDs");
+}
+
 /// Run the pump until both lanes drain (the runner keeps idling; the
 /// task is aborted by the test's end).
 async fn drain_pump(core: &Arc<Mutex<SessionCore>>, work_notify: &Arc<crate::worker::WorkNotify>) {

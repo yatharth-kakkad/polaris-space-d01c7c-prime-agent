@@ -16,6 +16,8 @@ from rlm import file_guard
 
 class FileActivityUnitTest(unittest.TestCase):
     def setUp(self) -> None:
+        # Do not count tempfile's initial directory probe as a test edit.
+        tempfile.gettempdir()
         file_guard.install()
         file_guard.reset()
         self.events: list[dict] = []
@@ -65,6 +67,56 @@ class FileActivityUnitTest(unittest.TestCase):
             self.assertEqual(self.events[0]["paths"], expected)
             self.assertEqual(self.events[0]["cwds"], [])
 
+    def test_rename_and_unlink_on_opposite_sides_of_a_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp).resolve() / "source.py"
+            target = source.with_name("target.py")
+            with file_guard.suppress():
+                source.touch()
+            before = file_guard.write_generation()
+            source.rename(target)
+            launch = file_guard.write_generation()
+            file_guard.flush_activity(writes_only=True)
+            self.assertGreater(launch, before)
+            self.assertEqual(file_guard.write_generation(), launch)
+
+            target.unlink()
+            file_guard.flush_activity()
+            self.assertGreater(file_guard.write_generation(), launch)
+            self.assertEqual(
+                self.events,
+                [
+                    {"paths": [os.path.normcase(source), os.path.normcase(target)], "cwds": []},
+                    {"paths": [os.path.normcase(target)], "cwds": []},
+                ],
+            )
+
+    def test_patch_replace_tracks_only_the_committed_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / ".ap-notes.tmp"
+            before = file_guard.write_generation()
+            fd, staging = tempfile.mkstemp(prefix=f".ap-{os.getpid()}-", suffix=".tmp", dir=tmp)
+            os.close(fd)
+            self.assertEqual(file_guard.write_generation(), before)
+            os.replace(staging, target)
+            file_guard.flush_activity()
+            self.assertGreater(file_guard.write_generation(), before)
+            self.assertEqual(self.events, [{"paths": [os.path.normcase(target)], "cwds": []}])
+
+    @unittest.skipUnless(os.rename in os.supports_dir_fd, "requires rename with dir_fd")
+    def test_rename_skips_only_the_fd_relative_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp).resolve() / "target.py"
+            with file_guard.suppress():
+                (Path(tmp) / "source.py").touch()
+                directory = os.open(tmp, os.O_RDONLY)
+            try:
+                os.rename("source.py", target, src_dir_fd=directory)
+            finally:
+                os.close(directory)
+            file_guard.flush_activity()
+            self.assertEqual(self.events, [{"paths": [os.path.normcase(target)], "cwds": []}])
+
     def test_distinct_path_cap_is_bounded_at_64(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             file_guard.set_activity_emitter(self.events.append, debounce_seconds=5.0)
@@ -77,9 +129,12 @@ class FileActivityUnitTest(unittest.TestCase):
     def test_suppressed_writes_are_not_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "internal.txt"
+            before = file_guard.write_generation()
             with file_guard.suppress():
                 target.write_text("hidden", encoding="utf-8")
+                target.replace(Path(tmp) / "committed.txt").unlink()
             file_guard.flush_activity()
+            self.assertEqual(file_guard.write_generation(), before)
             self.assertEqual(self.events, [])
 
     def test_bash_spawn_records_cwd_activity(self) -> None:

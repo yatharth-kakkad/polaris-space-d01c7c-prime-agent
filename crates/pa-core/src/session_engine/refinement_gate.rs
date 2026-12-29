@@ -46,10 +46,12 @@ pub(crate) fn without_refinements(messages: Vec<AgentMessage>) -> Vec<AgentMessa
 /// the `images.blockImages` gate applies to the converted provider rows.
 pub(crate) fn convert_to_llm(
     settings: crate::settings::SettingsManager,
+    session: std::sync::Arc<tokio::sync::Mutex<crate::session::manager::SessionManager>>,
 ) -> pa_agent::agent_loop::ConvertToLlmFn {
     let settings = std::sync::Arc::new(settings);
     std::sync::Arc::new(move |messages| {
         let settings = std::sync::Arc::clone(&settings);
+        let session = std::sync::Arc::clone(&session);
         Box::pin(async move {
             let (enabled, images_blocked) = tokio::task::spawn_blocking(move || {
                 let live = settings.reopen();
@@ -74,7 +76,8 @@ pub(crate) fn convert_to_llm(
                     })
                     .collect()
             };
-            let converted = super::messages::loop_convert_to_llm(messages);
+            let mut converted = super::messages::loop_convert_to_llm(messages);
+            super::result_views::project(&session, &mut converted).await;
             Ok(if images_blocked {
                 super::image_gate::without_images(converted)
             } else {
@@ -102,7 +105,11 @@ mod tests {
     async fn live_request_gate_filters_saved_rows_and_preserves_quoted_user_content() {
         let tmp = tempfile::tempdir().unwrap();
         let mut settings = SettingsManager::create(tmp.path(), tmp.path().join("agent"));
-        let convert = convert_to_llm(settings.reopen());
+        let session = crate::session::manager::SessionManager::in_memory(tmp.path());
+        let convert = convert_to_llm(
+            settings.reopen(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        );
         let digest =
             super::super::harness_digest::harness_digest_prompt_row("saved memory", 1, "fp");
         let quote =
@@ -122,7 +129,11 @@ mod tests {
         use pa_agent::types::{ImageContent, Message, TextContent, UserContent, UserPart};
         let tmp = tempfile::tempdir().unwrap();
         let mut settings = SettingsManager::create(tmp.path(), tmp.path().join("agent"));
-        let convert = convert_to_llm(settings.reopen());
+        let session = crate::session::manager::SessionManager::in_memory(tmp.path());
+        let convert = convert_to_llm(
+            settings.reopen(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        );
         let user = |part: UserPart| {
             Message::User(pa_agent::types::UserMessage {
                 content: UserContent::Parts(vec![part]),

@@ -11,9 +11,9 @@ mod threshold_tests;
 
 pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+const MAX_REQUESTED_AUTO_COMPACTION_TOKENS: u64 = 775_000;
 
-/// The percentage of the context window past which a threshold compaction
-/// always fires (guards estimate drift on large windows).
+/// Default fraction of the context window requested for auto-compaction.
 pub const COMPACT_THRESHOLD_RATIO: f64 = 0.95;
 pub const DEFAULT_THRESHOLD_PERCENT: f64 = COMPACT_THRESHOLD_RATIO * 100.0;
 
@@ -24,7 +24,7 @@ pub const COMBINED_LIMIT_HEADROOM_FLOOR: u64 = 4_096;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompactionSettings {
     pub enabled: bool,
-    /// Requested percentage ceiling; output and reserve headroom can trigger earlier.
+    /// Requested percentage before the large-window, retention and output limits.
     pub threshold_percent: f64,
     /// Headroom under the combined input+output ceiling (a floor of
     /// [`COMBINED_LIMIT_HEADROOM_FLOOR`]): combined-limit providers reject
@@ -158,13 +158,9 @@ fn div4(chars: u64) -> u64 {
     chars.div_ceil(4)
 }
 
-/// The effective compaction threshold: a retention-floored percentage capped by model safety.
-/// PERCENTAGE: `context_window * threshold_percent / 100` (estimate drift on
-/// large windows). COMBINED-LIMIT: `context_window - max_output_tokens -
-/// max(reserve_tokens, COMBINED_LIMIT_HEADROOM_FLOOR)`: the output budget
-/// must still fit. TS checks only `contextWindow - reserveTokens`; reserving
-/// the output budget is a deliberate Rust-side fix. A non-positive threshold
-/// disables the trigger.
+/// The last token count before automatic compaction. Cap the requested
+/// percentage on large windows, then allow room for the retained history.
+/// The model's combined input/output limit always wins. Zero disables the trigger.
 #[must_use]
 pub fn compaction_threshold(
     context_window: u64,
@@ -176,7 +172,9 @@ pub fn compaction_threshold(
     } else {
         DEFAULT_THRESHOLD_PERCENT
     };
-    let requested = (context_window as f64 * (percent / 100.0)) as u64;
+    // The trigger is strict `>`, so one below the cap fires at the cap.
+    let requested = ((context_window as f64 * (percent / 100.0)) as u64)
+        .min(MAX_REQUESTED_AUTO_COMPACTION_TOKENS - 1);
     // Retained history and both summary passes must fit below the trigger,
     // otherwise a low percentage re-summarizes the same retained context on
     // every tool turn. Two reserves cover both summary completion budgets.
@@ -685,10 +683,28 @@ mod tests {
     }
 
     #[test]
+    fn trailing_context_can_reach_the_large_window_trigger() {
+        let mut settings = CompactionSettings::default();
+        let mut messages = vec![assistant_message(774_999, 1)];
+        assert!(!threshold_compaction_due(
+            &messages, 1_048_576, 32_000, &settings
+        ));
+        messages.push(user_message("abcd", 2));
+        assert!(threshold_compaction_due(
+            &messages, 1_048_576, 32_000, &settings
+        ));
+
+        // Don't compact again on the history plus summaries we just retained.
+        settings.keep_recent_tokens = 750_000;
+        assert!(!threshold_compaction_due(
+            &messages, 1_048_576, 32_000, &settings
+        ));
+        assert!(should_compact(782_770, 1_048_576, 32_000, &settings));
+    }
+
+    #[test]
     fn threshold_fires_before_a_combined_limit_overflow() {
-        // The live 400 shape: 1_017_457 input tokens under the old trigger
-        // (window - reserve = 1_032_192) but over the combined ceiling once the
-        // 32_000 requested output no longer fits — the new trigger fires first.
+        // The old reserve-only trigger missed this combined-limit overflow.
         let settings = CompactionSettings::default();
         let messages = vec![
             user_message("live session turn", 1),
@@ -699,33 +715,36 @@ mod tests {
         ));
         let messages = vec![
             user_message("live session turn", 1),
-            assistant_message(990_000, 2),
+            assistant_message(751_616, 2),
         ];
         assert!(!threshold_compaction_due(
-            &messages, 1_048_576, 32_000, &settings
+            &messages, 800_000, 32_000, &settings
         ));
-        // A 64k output budget pushes the combined ceiling below the percentage
-        // one (1_048_576 - 65_536 - 16_384 = 966_656): 970_000 fires on the
-        // combined ceiling alone — under the old reserve line AND 95% of the window.
         let messages = vec![
             user_message("live session turn", 1),
-            assistant_message(970_000, 2),
+            assistant_message(751_617, 2),
         ];
         assert!(threshold_compaction_due(
-            &messages, 1_048_576, 65_536, &settings
+            &messages, 800_000, 32_000, &settings
         ));
-        assert!(!threshold_compaction_due(
-            &messages, 1_048_576, 0, &settings
+        // A 64k output budget pushes the combined ceiling to 718_080,
+        // below both the percentage ceiling and the large-window cap.
+        let messages = vec![
+            user_message("live session turn", 1),
+            assistant_message(720_000, 2),
+        ];
+        assert!(threshold_compaction_due(
+            &messages, 800_000, 65_536, &settings
         ));
+        assert!(!threshold_compaction_due(&messages, 800_000, 0, &settings));
     }
 
     #[test]
     fn threshold_percentage_ceiling_guards_large_windows() {
-        // Past 95% of a large window the percentage ceiling fires before
-        // the combined ceiling (1_048_576 * 0.95 = 996_147).
+        // The percentage ceiling still fires before the cap when it is lower.
         let settings = CompactionSettings::default();
-        assert!(should_compact(996_148, 1_048_576, 32_000, &settings));
-        assert!(!should_compact(996_000, 1_048_576, 32_000, &settings));
+        assert!(should_compact(760_001, 800_000, 0, &settings));
+        assert!(!should_compact(760_000, 800_000, 0, &settings));
     }
 
     #[test]

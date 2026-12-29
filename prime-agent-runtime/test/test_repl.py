@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import queue
@@ -1333,6 +1334,144 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
             self.assertTrue(evidence(f"assert True\nawait bash({command!r})")["passed"])
         self.assertIsNone(evidence("h = bash('python -m unittest missing_test')"))
         self.assertIsNone(evidence("await h"))  # Old command, potentially different edits.
+        self.assertFalse(evidence("result = await bash('false')\nassert result")["passed"])
+        failed = evidence("r = await bash('false')\nassert r.exit_code == 0")
+        passed = evidence("r = await bash('true')\nassert r.exit_code == 0")
+        self.assertNotEqual(failed["probe"], passed["probe"])
+        self.assertIsNone(evidence("h = bash('true')\nassert h"))
+        self.assertIsNone(evidence("result = await h\nassert result"))
+
+    def test_verification_rejects_composite_and_dry_runner_commands(self):
+        commands = ["python3 -m unittest\nprintf ok", "pytest --co -q",
+                    "make test -n", "cd . # && python3 -m unittest missing_test"]
+        with tempfile.TemporaryDirectory() as folder:
+            done = self.repl.execute("composite", (
+                "from contextlib import chdir\nfrom rlm import bash\n"
+                f"with chdir({folder!r}):\n    results = [await bash(cmd) for cmd in {commands!r}]"
+            ))[-1]
+        self.assertEqual(done["commands"][0]["exitCode"], 0)
+        self.assertEqual([cmd["runner"] for cmd in done["commands"]], [False] * len(commands))
+        self.assertNotIn("check", done)
+
+    def test_verification_separates_launch_scope_and_mixed_assertions(self):
+        command = "  python3 -m unittest test_scope  "
+
+        def check(folder, expected):
+            return self.repl.execute("scope", (
+                "from contextlib import chdir\nfrom rlm import bash\n"
+                f"with chdir({folder!r}): h = bash({command!r})\n"
+                f"r = await h\nexpected = {expected}\nassert r.exit_code == expected"
+            ))[-1]
+
+        with tempfile.TemporaryDirectory() as bad, tempfile.TemporaryDirectory() as good:
+            with open(os.path.join(good, "test_scope.py"), "w", encoding="utf-8") as f:
+                f.write("import unittest\nclass Case(unittest.TestCase):\n    def test_ok(self): self.assertEqual(2+2, 4)\n")
+            failed = check(bad, 1)
+            mismatch = check(good, 1)
+            passed = check(good, 0)
+            probe = hashlib.sha256(f"{os.path.realpath(good)}\0{command}".encode()).hexdigest()
+        self.assertFalse(failed["check"]["passed"])
+        self.assertNotIn("assertionCheck", failed)
+        self.assertNotEqual(failed["commands"][0]["probe"], probe)
+        self.assertEqual(passed["check"], {"passed": True, "probe": probe})
+        self.assertNotIn(good, json.dumps(passed))
+        self.assertNotIn("check", mismatch)
+        self.assertEqual(mismatch["commands"][0]["probe"], probe)
+        self.assertEqual(mismatch["commands"][0]["exitCode"], 0)
+        assertion = mismatch["assertionCheck"]
+        self.assertFalse(assertion["passed"])
+        self.assertNotEqual(assertion["probe"], probe)
+        self.assertEqual(passed["assertionCheck"], {**assertion, "passed": True})
+        alone = self.repl.execute("alone", "assert r.exit_code == expected")[-1]
+        self.assertNotEqual(alone["check"]["probe"], assertion["probe"])
+
+    def test_verification_retains_failure_from_a_task_launching_after_cell_done(self):
+        command = "python3 -m unittest missing_delayed_test"
+        self.repl.execute("schedule", (
+            "import asyncio\nfrom rlm import bash\ngate = asyncio.Event()\n"
+            f"async def run():\n    await gate.wait()\n    return await bash({command!r})\n"
+            "task = asyncio.create_task(run())"
+        ))
+        self.repl.send({"type": "execute", "id": "release", "code": "gate.set()\nr = await task"})
+        done = release = None
+        while done is None or release is None:
+            event = self.repl.read_event()
+            if event["event"] == "done":
+                done = event
+            data = event.get("data", {}).get("application/vnd.prime-agent.bash-activity+json")
+            if data and not data["active"]:
+                release = data
+        self.assertNotIn("check", done)
+        self.assertNotIn("commands", done)
+        probe = hashlib.sha256(f"{os.getcwd()}\0{command}".encode()).hexdigest()
+        self.assertEqual((release["failedProbe"], release["exitCode"]), (probe, 1))
+
+    def test_verification_keeps_completed_and_late_failures_separate(self):
+        late = "python3 -m unittest missing_late_test"
+        now = "python3 -m unittest missing_now_test"
+        # Consume the notice with poll(), without a terminal await of the handle.
+        events = self.repl.execute("mixed", (
+            f"from rlm import bash\nh = bash({late!r})\nawait h._wait()\nh.poll()\n"
+            f"result = await bash({now!r})"
+        ))
+        done = events[-1]
+        self.assertFalse(done["check"]["passed"])
+        self.assertEqual([cmd["exitCode"] for cmd in done["commands"]], [None, 1])
+        releases = []
+        while len(releases) < 2:
+            data = self.repl.read_event().get("data", {}).get("application/vnd.prime-agent.bash-activity+json")
+            if data and not data["active"]:
+                releases.append(data)
+        self.assertEqual(
+            [(row["failedProbe"], row["exitCode"]) for row in releases if "failedProbe" in row],
+            [(done["commands"][0]["probe"], 1)],
+        )
+
+    @unittest.skipUnless(os.name == "posix", "foreground output fence is POSIX-only")
+    def test_verification_binds_exact_output_to_the_prelaunch_write_cutoff(self):
+        early = "  printf 'first  line\\n'  "
+        final = "printf 'last\\n'"
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "source")
+            journal = os.path.join(folder, "processes")
+            events = self.repl.execute("edits", (
+                "import os\nfrom rlm import bash, file_guard\nfrom pathlib import Path\n"
+                f"os.environ['PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL'] = {journal!r}\n"
+                "os.environ['PRIME_AGENT_KERNEL_OWNER_PID'] = str(os.getpid())\n"
+                "file_guard.set_activity_emitter(None, debounce_seconds=60)\n"
+                f"p = Path({path!r})\np.write_text('first')\nh = bash({early!r})\n"
+                f"p.write_text('last')\nr = await h\ns = await bash({final!r})\nassert s"
+            ))
+            self.assertGreater(os.path.getsize(journal), 0)
+        order = []
+        for event in events:
+            data = event.get("data", {})
+            if data.get("application/vnd.prime-agent.file-activity+json", {}).get("paths"):
+                order.append("write")
+            if data.get("application/vnd.prime-agent.bash-activity+json", {}).get("active"):
+                order.append("launch")
+        self.assertEqual(order, ["write", "launch", "write", "launch"])
+        done = events[-1]
+        self.assertNotIn("check", done)
+        self.assertEqual(done["commands"], [
+            {
+                "probe": hashlib.sha256(f"{os.getcwd()}\0{cmd}".encode()).hexdigest(), "runner": False,
+                "exitCode": 0, "fresh": fresh, "outputDigest": hashlib.sha256(output).hexdigest(),
+            }
+            for cmd, fresh, output in [(early, False, b"first  line\n"), (final, True, b"last\n")]
+        ])
+
+    @unittest.skipUnless(os.name == "posix", "foreground output fence is POSIX-only")
+    def test_verification_never_digests_dropped_or_lossy_output(self):
+        events = self.repl.execute("incomplete", (
+            "from rlm import bash\n"
+            "large = await bash(\"printf '%2100000s' x\")\n"
+            "binary = await bash(r\"printf '\\377'\")"
+        ))
+        self.assertEqual(
+            [(cmd["exitCode"], "outputDigest" in cmd) for cmd in events[-1]["commands"]],
+            [(0, False), (0, False)],
+        )
 
     def test_verification_rejects_vacuous_assertion_successes(self):
         vacuous = [

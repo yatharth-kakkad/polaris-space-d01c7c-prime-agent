@@ -1,0 +1,1 @@
+- Fixed lost or stale verification results when commands run together or finish in the background, and added exact retrieval for large successful test outputs shortened in model context.

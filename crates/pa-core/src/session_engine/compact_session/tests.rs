@@ -186,17 +186,11 @@ fn active_verification_compaction_line_is_zero_overhead_when_absent_or_resolved(
     assert!(suffix.contains("1 failed [repro_1]"));
     assert!(suffix.contains("rlm.verify.status()"));
 
-    driver
-        .record(
-            &serde_json::json!({
-                "id": "repro_1",
-                "passed": true,
-                "scope": "real"
-            }),
-            None,
-        )
-        .unwrap();
-    let resolved = driver.current().unwrap();
+    // Exercise the compactor on a resolved snapshot, not a manual pass claim.
+    let mut resolved = state;
+    resolved.obligations[0].status = pa_types::verification::ObligationStatus::Passed;
+    resolved.counts =
+        pa_types::verification::VerificationCounts::from_obligations(&resolved.obligations);
     let mut summary2 = "Clean summary".to_string();
     assert!(append_active_verification_line(&mut summary2, Some(&resolved)).is_none());
     assert_eq!(summary2, "Clean summary");

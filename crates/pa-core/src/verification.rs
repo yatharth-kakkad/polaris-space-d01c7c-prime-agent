@@ -9,11 +9,15 @@
 //! - Clean-room blind challenges are bounded per obligation and per session to
 //!   prevent runaway agent-to-agent loops.
 
+#[cfg(test)]
+mod ambient_tests;
+pub(crate) mod runs;
+mod watches;
+
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use pa_types::session::FileEntry;
 use pa_types::verification::{
     CheckScope, ObligationStatus, PersistedVerificationState, SessionVerificationState,
     VerificationCounts, VerificationObligation, VERIFICATION_MAX_CHALLENGES_PER_OBLIGATION,
@@ -30,8 +34,23 @@ use crate::session::manager::SessionManager;
 /// runs checks or edits files without explicitly calling `rlm.verify.expect(...)`.
 pub const AMBIENT_INITIAL_REPRO_ID: &str = "ambient:initial_repro";
 pub const AMBIENT_LAST_CHECK_ID: &str = "ambient:last_check";
+const AMBIENT_CHECK_PREFIX: &str = "ambient:check:";
+const AMBIENT_OVERFLOW: &str = "ambientOverflow";
+const OVERFLOW_WARNING: &str =
+    "verification ledger full; additional failed checks remain untracked";
 
 const MAX_TRACKED_MUTATED_FILES: usize = 32;
+
+pub(crate) fn is_ambient(item: &VerificationObligation) -> bool {
+    matches!(
+        item.id.as_str(),
+        AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
+    ) || item.id.starts_with(AMBIENT_CHECK_PREFIX)
+}
+
+fn ambient_overflow(state: &SessionVerificationState) -> bool {
+    state.rest.get(AMBIENT_OVERFLOW) == Some(&Value::Bool(true))
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -45,8 +64,10 @@ fn normalize_text(raw: &str, max_chars: usize) -> String {
 
 fn obligation_id(payload: &Value) -> Result<&str> {
     let id = payload["id"].as_str().unwrap_or_default().trim();
-    if id.is_empty() {
-        bail!("obligation id must be a non-empty string");
+    if id.is_empty() || id.chars().count() > VERIFICATION_MAX_ID {
+        bail!(
+            "obligation id must be a non-empty string of at most {VERIFICATION_MAX_ID} characters"
+        );
     }
     Ok(id)
 }
@@ -58,7 +79,7 @@ fn digest_field(payload: &Value, name: &str, alias: &str) -> Option<String> {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| normalize_text(s, 64))
+        .map(|s| normalize_text(s, 80))
 }
 
 fn normalize_path_str(raw: &str) -> String {
@@ -93,6 +114,19 @@ fn paths_match(watched: &str, mutated: &str) -> bool {
     }
     // Match a repo-relative watched path against an absolute path from file_guard (or vice versa).
     m.ends_with(&format!("/{w}")) || w.ends_with(&format!("/{m}"))
+}
+
+fn extend_watches(tracked: &mut Vec<String>, paths: &[String], limit: usize) -> bool {
+    let before = tracked.len();
+    for path in paths {
+        if tracked.len() >= limit {
+            break;
+        }
+        if !tracked.iter().any(|p| paths_match(p, path)) {
+            tracked.push(path.clone());
+        }
+    }
+    tracked.len() != before
 }
 
 fn is_ephemeral_scratch_path(norm: &str, cwd: Option<&Path>) -> bool {
@@ -251,24 +285,22 @@ pub fn parse_persisted_verification_state(data: &Value) -> Option<PersistedVerif
 /// (used by child sessions performing read-only `rlm.verify.status()`).
 #[must_use]
 pub fn read_persisted_verification_from_file(path: &Path) -> Option<SessionVerificationState> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines().rev() {
-        if !line.contains(VERIFICATION_STATE_CUSTOM_TYPE) {
-            continue;
-        }
-        let Ok(FileEntry::Custom { payload, .. }) = serde_json::from_str::<FileEntry>(line) else {
-            continue;
-        };
-        if payload.custom_type != VERIFICATION_STATE_CUSTOM_TYPE {
-            continue;
-        }
-        if let Some(data) = payload.data.as_ref() {
-            if let Some(persisted) = parse_persisted_verification_state(data) {
-                return persisted.state;
-            }
+    read_checked_branch(path).ok().flatten()
+}
+
+/// Child reads must distinguish unavailable evidence from an empty ledger.
+pub(crate) fn read_checked_branch(path: &Path) -> Result<Option<SessionVerificationState>> {
+    let Some(mut state) = crate::session::window::read_verification_state(path)? else {
+        return Ok(None);
+    };
+    for item in &mut state.obligations {
+        // Only this copy changes. A child must never write the parent's file.
+        if item.status == ObligationStatus::Passed && !runs::current_receipt(item, Path::new("")) {
+            item.status = ObligationStatus::Stale;
         }
     }
-    None
+    state.counts = VerificationCounts::from_obligations(&state.obligations);
+    Ok(Some(state))
 }
 
 /// Code writes in the current user request. A document edit after a green
@@ -285,6 +317,8 @@ enum CodeEdits {
 pub struct VerificationDriver {
     state: Option<SessionVerificationState>,
     last_revision: u64,
+    // Never accept in-flight work from a replaced or restored branch.
+    pub(crate) binding: uuid::Uuid,
     is_coordinator: bool,
     last_stop_gate_revision: Option<u64>,
     stop_gate_sent_this_request: bool,
@@ -318,6 +352,7 @@ impl VerificationDriver {
         Self {
             state: None,
             last_revision: 0,
+            binding: uuid::Uuid::new_v4(),
             is_coordinator,
             last_stop_gate_revision: None,
             stop_gate_sent_this_request: false,
@@ -361,14 +396,18 @@ impl VerificationDriver {
                 state.counts = VerificationCounts::from_obligations(&state.obligations);
                 // A resumed check can resolve the same failure without a fresh write.
                 // Never inherit watch paths from the branch we just left.
-                if let Some(last) = state
-                    .obligations
-                    .iter()
-                    .find(|o| o.id == AMBIENT_LAST_CHECK_ID)
-                {
-                    driver.mutated_files.clone_from(&last.watch_files);
-                    if last.status.is_open() {
-                        driver.unverified_files.clone_from(&last.watch_files);
+                for item in state.obligations.iter().filter(|o| is_ambient(o)) {
+                    extend_watches(
+                        &mut driver.mutated_files,
+                        &item.watch_files,
+                        MAX_TRACKED_MUTATED_FILES,
+                    );
+                    if item.status.is_open() {
+                        extend_watches(
+                            &mut driver.unverified_files,
+                            &item.watch_files,
+                            MAX_TRACKED_MUTATED_FILES,
+                        );
                     }
                 }
             }
@@ -426,18 +465,17 @@ impl VerificationDriver {
         }
         let mut checks = Vec::new();
         let mut files = Vec::new();
+        if self.code_edits != CodeEdits::None && ambient_overflow(state) {
+            checks.push(OVERFLOW_WARNING.to_string());
+        }
         for item in &state.obligations {
-            if !matches!(
-                item.status,
-                ObligationStatus::Stale | ObligationStatus::Failed
-            ) {
+            if !item.status.is_open()
+                || (item.status == ObligationStatus::Pending
+                    && !self.touched_obligations.contains(&item.id))
+            {
                 continue;
             }
-            let ambient = matches!(
-                item.id.as_str(),
-                AMBIENT_INITIAL_REPRO_ID | AMBIENT_LAST_CHECK_ID
-            );
-            if ambient {
+            if is_ambient(item) {
                 if self.code_edits == CodeEdits::None
                     || (item.status == ObligationStatus::Stale
                         && self.code_edits == CodeEdits::Checked)
@@ -538,10 +576,20 @@ impl VerificationDriver {
             rest: JsonMap::new(),
         };
         if let Some(session) = session {
-            let data = serde_json::to_value(&persisted)?;
-            session.append_custom_entry(VERIFICATION_STATE_CUSTOM_TYPE, Some(data))?;
+            Self::persist(&persisted, session)?;
         }
         Ok(persisted)
+    }
+
+    pub(crate) fn persist(
+        snapshot: &PersistedVerificationState,
+        session: &mut SessionManager,
+    ) -> Result<()> {
+        session.append_custom_entry(
+            VERIFICATION_STATE_CUSTOM_TYPE,
+            Some(serde_json::to_value(snapshot)?),
+        )?;
+        Ok(())
     }
 
     /// Declare an immutable verification obligation. Refuses silent overwrites of an
@@ -556,7 +604,10 @@ impl VerificationDriver {
         payload: &Value,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
-        let id = normalize_text(obligation_id(payload)?, VERIFICATION_MAX_ID);
+        let id = obligation_id(payload)?.to_owned();
+        if id.starts_with("ambient:") {
+            bail!("Ambient checks are reserved for observed tool executions.");
+        }
         let raw_stmt = payload
             .get("statement")
             .and_then(Value::as_str)
@@ -573,11 +624,18 @@ impl VerificationDriver {
                 .get("watchFiles")
                 .or_else(|| payload.get("watch_files")),
         )?;
+        let cwd = payload.get("cwd");
+        if cwd.is_some_and(|v| !v.as_str().is_some_and(|path| Path::new(path).is_absolute())) {
+            bail!("Expected an absolute verification workspace.");
+        }
         let ts = now_ms();
         let state = self.ensure_state_mut(ts);
 
         if let Some(existing) = state.obligations.iter_mut().find(|o| o.id == id) {
             if existing.status != ObligationStatus::Waived {
+                if existing.scope != scope {
+                    bail!("Verification scope mismatch for {id:?}.");
+                }
                 if existing.statement != statement {
                     bail!(
                         "Obligation \"{id}\" is immutable and already declared with a different statement; use waive(\"{id}\", reason) or declare a new id."
@@ -590,13 +648,22 @@ impl VerificationDriver {
                         );
                     }
                 }
+                if let (Some(base), Some(cwd)) = (existing.rest.get(runs::WATCH_BASE), cwd) {
+                    if base != cwd {
+                        bail!("Verification workspace changed for {id:?}.");
+                    }
+                }
                 let mut additions = watch_files;
                 additions.retain(|path| !existing.watch_files.contains(path));
                 if existing.watch_files.len() + additions.len() > VERIFICATION_MAX_WATCH_FILES {
                     bail!("watch_files may contain at most {VERIFICATION_MAX_WATCH_FILES} entries");
                 }
-                let extended = !additions.is_empty()
+                let mut extended = !additions.is_empty()
                     || (existing.probe_hash.is_none() && probe_hash.is_some());
+                if let Some(cwd) = cwd.filter(|_| !existing.rest.contains_key(runs::WATCH_BASE)) {
+                    existing.rest.insert(runs::WATCH_BASE.into(), cwd.clone());
+                    extended = true;
+                }
                 existing.watch_files.extend(additions);
                 if existing.probe_hash.is_none() {
                     existing.probe_hash = probe_hash;
@@ -619,6 +686,10 @@ impl VerificationDriver {
             );
         }
 
+        let mut rest = JsonMap::new();
+        if let Some(cwd) = cwd {
+            rest.insert(runs::WATCH_BASE.into(), cwd.clone());
+        }
         state.obligations.push(VerificationObligation {
             id: id.clone(),
             statement,
@@ -632,14 +703,13 @@ impl VerificationDriver {
             challenge_count: 0,
             created_at: ts,
             updated_at: ts,
-            rest: JsonMap::new(),
+            rest,
         });
         self.touched_obligations.insert(id);
         self.finalize_mutation(ts, session)
     }
 
-    /// Record an execution receipt for a declared obligation.
-    /// Refuses silent probe-hash substitution and forces `Failed` when `had_traceback` is true.
+    /// Record a failure report. Only an observed run can supply a passing receipt.
     ///
     /// # Errors
     ///
@@ -650,7 +720,21 @@ impl VerificationDriver {
         payload: &Value,
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
+        if payload["passed"] == true {
+            bail!("A manual report cannot pass a check; run the declared probe with rlm.verify.run().");
+        }
+        self.record_execution(payload, session)
+    }
+
+    fn record_execution(
+        &mut self,
+        payload: &Value,
+        session: Option<&mut SessionManager>,
+    ) -> Result<PersistedVerificationState> {
         let id = obligation_id(payload)?;
+        if id.starts_with("ambient:") {
+            bail!("Ambient results are reserved for observed tool executions.");
+        }
         let Some(passed) = payload.get("passed").and_then(Value::as_bool) else {
             bail!("record requires boolean field `passed`");
         };
@@ -681,6 +765,9 @@ impl VerificationDriver {
         if item.status == ObligationStatus::Waived {
             bail!("Obligation \"{id}\" has been waived and cannot be recorded as passed/failed.");
         }
+        if parsed_scope.is_some_and(|scope| scope != item.scope) {
+            bail!("Verification scope mismatch for {id:?}.");
+        }
         if passed && !had_traceback && item.probe_hash.is_some() && probe_hash.is_none() {
             bail!("Locked check for {id:?} requires its probe receipt; use await rlm.verify.run(name).");
         }
@@ -690,12 +777,6 @@ impl VerificationDriver {
                     "Probe hash mismatch for obligation \"{id}\": locked check cannot be silently substituted. Waive \"{id}\" with a reason or declare a new obligation."
                 );
             }
-        } else if item.probe_hash.is_none() && probe_hash.is_some() {
-            item.probe_hash = probe_hash;
-        }
-
-        if let Some(scope) = parsed_scope {
-            item.scope = scope;
         }
         let effective_passed = passed && !had_traceback;
         item.status = if effective_passed {
@@ -718,13 +799,8 @@ impl VerificationDriver {
         item.updated_at = ts;
         self.touched_obligations.insert(item.id.clone());
         if effective_passed && item.scope == CheckScope::Real {
-            let watched = &item.watch_files;
-            if watched.is_empty() {
-                self.unverified_files.clear();
-            } else {
-                self.unverified_files
-                    .retain(|u| !watched.iter().any(|w| paths_match(w, u)));
-            }
+            self.unverified_files
+                .retain(|u| !item.watch_files.iter().any(|w| paths_match(w, u)));
         }
         self.finalize_mutation(ts, session)
     }
@@ -755,6 +831,9 @@ impl VerificationDriver {
         let Some(item) = state.obligations.iter_mut().find(|o| o.id == id) else {
             bail!("Unknown verification obligation \"{id}\".");
         };
+        if item.status == ObligationStatus::Waived {
+            bail!("This check is already waived; its audit reason cannot be replaced.");
+        }
         item.status = ObligationStatus::Waived;
         item.waiver_reason = Some(reason);
         item.updated_at = ts;
@@ -772,23 +851,44 @@ impl VerificationDriver {
         mutated_paths: &[String],
         session: Option<&mut SessionManager>,
     ) -> Result<Option<PersistedVerificationState>> {
+        self.invalidate_matching(mutated_paths, /*code_write*/ false, session)
+    }
+
+    fn invalidate_matching(
+        &mut self,
+        mutated_paths: &[String],
+        code_write: bool,
+        session: Option<&mut SessionManager>,
+    ) -> Result<Option<PersistedVerificationState>> {
         if mutated_paths.is_empty() {
             return Ok(None);
         }
+        // Before the first edit an ambient check has no watch list. A new
+        // source file can affect it just as much as a previously seen one.
+        self.stale_where(
+            |item| {
+                (code_write && is_ambient(item))
+                    || item
+                        .watch_files
+                        .iter()
+                        .any(|w| mutated_paths.iter().any(|m| paths_match(w, m)))
+            },
+            session,
+        )
+    }
+
+    pub(crate) fn stale_where(
+        &mut self,
+        mut predicate: impl FnMut(&VerificationObligation) -> bool,
+        session: Option<&mut SessionManager>,
+    ) -> Result<Option<PersistedVerificationState>> {
         let Some(state) = self.state.as_mut() else {
             return Ok(None);
         };
         let ts = now_ms();
         let mut changed = false;
         for item in &mut state.obligations {
-            if item.status != ObligationStatus::Passed || item.watch_files.is_empty() {
-                continue;
-            }
-            let touched = item
-                .watch_files
-                .iter()
-                .any(|w| mutated_paths.iter().any(|m| paths_match(w, m)));
-            if touched {
+            if item.status == ObligationStatus::Passed && predicate(item) {
                 item.status = ObligationStatus::Stale;
                 item.updated_at = ts;
                 self.touched_obligations.insert(item.id.clone());
@@ -798,7 +898,7 @@ impl VerificationDriver {
         if !changed {
             return Ok(None);
         }
-        Ok(Some(self.finalize_mutation(ts, session)?))
+        self.finalize_mutation(ts, session).map(Some)
     }
 
     /// Admit a bounded clean-room blind challenge run, refusing loops past budget
@@ -860,6 +960,7 @@ impl VerificationDriver {
         session: Option<&mut SessionManager>,
     ) -> Result<PersistedVerificationState> {
         let ts = now_ms();
+        self.binding = uuid::Uuid::new_v4();
         self.state = None;
         self.code_edits = CodeEdits::None;
         self.mutated_files.clear();
@@ -882,7 +983,7 @@ impl VerificationDriver {
         if !self.is_coordinator || paths.is_empty() {
             return Ok(None);
         }
-        let mut workspace_writes = Vec::new();
+        let mut code_write = false;
         let cwd = session.as_deref().map(SessionManager::get_cwd);
         for raw in paths {
             let norm = normalize_path_str(raw);
@@ -890,18 +991,39 @@ impl VerificationDriver {
                 continue;
             }
             if is_code_file(&norm) {
+                code_write = true;
                 self.code_edits = CodeEdits::Unchecked;
             }
             for tracked in [&mut self.mutated_files, &mut self.unverified_files] {
-                if tracked.len() < MAX_TRACKED_MUTATED_FILES
-                    && !tracked.iter().any(|p| paths_match(p, &norm))
-                {
-                    tracked.push(norm.clone());
+                // Bounded recency, not the first 32 writes for the life of the chat.
+                tracked.retain(|p| p != &norm);
+                if tracked.len() == MAX_TRACKED_MUTATED_FILES {
+                    tracked.remove(0);
                 }
+                tracked.push(norm.clone());
             }
-            workspace_writes.push(norm);
         }
-        self.invalidate_paths(&workspace_writes, session)
+        // Explicit watches also cover paths outside the passive workspace.
+        self.invalidate_matching(paths, code_write, session)
+    }
+
+    pub(crate) fn ambient_watches(&self) -> Vec<String> {
+        let first = self
+            .mutated_files
+            .len()
+            .saturating_sub(VERIFICATION_MAX_WATCH_FILES);
+        self.mutated_files[first..].to_vec()
+    }
+
+    pub(crate) fn passed_runner(&self, probe: &str) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.obligations.iter().any(|o| {
+                is_ambient(o)
+                    && o.status == ObligationStatus::Passed
+                    && o.scope == CheckScope::Real
+                    && o.probe_hash.as_deref() == Some(probe)
+            })
+        })
     }
 
     /// Record a completed kernel check. Output is diagnostic only: model prose,
@@ -917,7 +1039,7 @@ impl VerificationDriver {
         is_error: bool,
         session: Option<&mut SessionManager>,
     ) -> Result<Option<PersistedVerificationState>> {
-        if !self.is_coordinator || code.contains("rlm.verify.") {
+        if !self.is_coordinator || check["explicit"] == true {
             return Ok(None);
         }
         let (Some(passed), Some(probe)) = (check["passed"].as_bool(), check["probe"].as_str())
@@ -925,7 +1047,8 @@ impl VerificationDriver {
             return Ok(None);
         };
         let failed = is_error || !passed;
-        if !failed && self.mutated_files.is_empty() {
+        if probe.is_empty() || (!failed && self.mutated_files.is_empty() && check["runner"] != true)
+        {
             return Ok(None);
         }
 
@@ -935,12 +1058,8 @@ impl VerificationDriver {
         } else {
             CheckScope::Real
         };
-        let watch_snapshot: Vec<String> = self
-            .mutated_files
-            .iter()
-            .take(VERIFICATION_MAX_WATCH_FILES)
-            .cloned()
-            .collect();
+        let watch_snapshot = self.ambient_watches();
+        let digest = check["artifactDigest"].as_str().map(str::to_owned);
 
         let (id, statement, status, observation) = if failed {
             let (id, statement) = if self.mutated_files.is_empty() {
@@ -958,7 +1077,10 @@ impl VerificationDriver {
                 id,
                 statement,
                 ObligationStatus::Failed,
-                compact_failure_line(output),
+                check["exitCode"].as_i64().map_or_else(
+                    || compact_failure_line(output),
+                    |exit| format!("exit {exit}"),
+                ),
             )
         } else {
             (
@@ -972,22 +1094,43 @@ impl VerificationDriver {
         // Unlike explicit receipts, a passive observation only earns a revision
         // if something other than the time of observation has changed.
         let state = self.ensure_state_mut(ts);
+        // Keep the two original slots, but never displace an unresolved probe or
+        // reuse a waiver. Additional failures recycle only completed passive slots.
+        let primary = state.obligations.iter().position(|o| o.id == id);
+        let matching = state.obligations.iter().position(|o| {
+            (o.id == id || o.id.starts_with(AMBIENT_CHECK_PREFIX))
+                && o.status != ObligationStatus::Waived
+                && o.probe_hash.as_deref() == Some(probe)
+                && (!failed || o.scope == scope)
+        });
+        let full = state.obligations.len() >= VERIFICATION_MAX_OBLIGATIONS;
+        let slot = matching.or_else(|| {
+            if primary.map_or(full, |i| {
+                let status = state.obligations[i].status;
+                status == ObligationStatus::Waived || (failed && status.is_open())
+            }) {
+                state.obligations.iter().position(|o| {
+                    o.id.starts_with(AMBIENT_CHECK_PREFIX) && o.status == ObligationStatus::Passed
+                })
+            } else {
+                primary
+            }
+        });
         let mut changed = false;
         let mut accepted = false;
-        if let Some(item) = state.obligations.iter_mut().find(|o| o.id == id) {
-            let new_watches = !watch_snapshot.is_empty()
-                && (item.watch_files.len() != watch_snapshot.len()
-                    || watch_snapshot.iter().any(|p| !item.watch_files.contains(p)));
-            // An unrelated or mock pass must not erase an unresolved real check.
+        if let Some(index) = slot {
+            let item = &mut state.obligations[index];
+            let same_probe = item.probe_hash.as_deref() == Some(probe);
             accepted = item.status != ObligationStatus::Waived
-                && (failed
-                    || !item.status.is_open()
-                    || (scope == CheckScope::Real && item.probe_hash.as_deref() == Some(probe)));
+                && (!item.status.is_open()
+                    || (same_probe && (failed || scope == CheckScope::Real)));
+            let new_watches = item.watch_files != watch_snapshot;
             if accepted
                 && (item.status != status
                     || item.scope != scope
-                    || item.probe_hash.as_deref() != Some(probe)
+                    || !same_probe
                     || item.last_result.as_deref() != Some(observation.as_str())
+                    || item.artifact_digest != digest
                     || new_watches)
             {
                 item.status = status;
@@ -995,22 +1138,26 @@ impl VerificationDriver {
                 item.scope = scope;
                 item.probe_hash = Some(probe.to_owned());
                 item.last_result = Some(observation);
-                if new_watches {
-                    item.watch_files.clone_from(&watch_snapshot);
-                }
+                item.watch_files.clone_from(&watch_snapshot);
+                item.artifact_digest.clone_from(&digest);
                 item.updated_at = ts;
                 changed = true;
             }
-        } else if state.obligations.len() < VERIFICATION_MAX_OBLIGATIONS {
+        } else if !full {
+            let id = if primary.is_some() {
+                format!("{AMBIENT_CHECK_PREFIX}{}", state.obligations.len())
+            } else {
+                id.to_owned()
+            };
             accepted = true;
             state.obligations.push(VerificationObligation {
-                id: id.to_string(),
+                id,
                 statement: statement.to_string(),
                 status,
                 scope,
                 probe_hash: Some(probe.to_owned()),
                 watch_files: watch_snapshot.clone(),
-                artifact_digest: None,
+                artifact_digest: digest.clone(),
                 last_result: Some(observation),
                 waiver_reason: None,
                 challenge_count: 0,
@@ -1019,25 +1166,37 @@ impl VerificationDriver {
                 rest: JsonMap::new(),
             });
             changed = true;
+        } else if failed && !ambient_overflow(state) {
+            // The missing identities cannot safely be discharged by any later pass.
+            state
+                .rest
+                .insert(AMBIENT_OVERFLOW.to_string(), Value::Bool(true));
+            changed = true;
         }
-        // A real pass can still resolve the initial repro even if last_check
-        // itself was unchanged, waived, or could not be added to a full ledger.
+        // The same command may also be the initial repro or have failed under mocks.
         if !failed && scope == CheckScope::Real {
-            if let Some(repro) = state.obligations.iter_mut().find(|o| {
-                o.id == AMBIENT_INITIAL_REPRO_ID
-                    && o.status.is_open()
-                    && o.probe_hash.as_deref() == Some(probe)
+            for repro in state.obligations.iter_mut().filter(|o| {
+                is_ambient(o) && o.status.is_open() && o.probe_hash.as_deref() == Some(probe)
             }) {
                 repro.status = ObligationStatus::Passed;
                 repro.scope = CheckScope::Real;
-                repro.watch_files = watch_snapshot;
+                repro.watch_files.clone_from(&watch_snapshot);
+                repro.artifact_digest.clone_from(&digest);
                 repro.last_result = Some("post-edit real check passed".to_string());
                 repro.updated_at = ts;
+                accepted = true;
                 changed = true;
             }
-            if accepted {
-                self.unverified_files.clear();
-                if self.code_edits == CodeEdits::Unchecked {
+            if accepted
+                && !ambient_overflow(state)
+                && !state
+                    .obligations
+                    .iter()
+                    .any(|o| is_ambient(o) && o.status.is_open())
+            {
+                self.unverified_files
+                    .retain(|f| !watch_snapshot.contains(f));
+                if self.unverified_files.is_empty() && self.code_edits == CodeEdits::Unchecked {
                     self.code_edits = CodeEdits::Checked;
                 }
             }
@@ -1092,6 +1251,9 @@ pub fn open_obligation_summary_for(state: Option<&SessionVerificationState>) -> 
         group.push(item.id.as_str());
     }
     let mut parts = Vec::new();
+    if ambient_overflow(state) {
+        parts.push(OVERFLOW_WARNING.to_string());
+    }
     for (label, ids) in [
         ("failed", failed),
         ("stale", stale_ids),
@@ -1151,7 +1313,7 @@ fn state_response(driver: &VerificationDriver) -> Result<Value> {
         None => json!({
             "schema": VERIFICATION_SCHEMA_VERSION,
             "obligations": [],
-            "revision": 0,
+            "revision": driver.last_revision,
             "updatedAt": 0,
             "challengeRuns": 0,
             "counts": VerificationCounts::default(),
@@ -1243,6 +1405,15 @@ pub fn handle_verification_host_request(
         }
         "verify_clear" | "verify.clear" => {
             require_coordinator("clear verification obligations")?;
+            if driver
+                .state
+                .as_ref()
+                .is_some_and(|s| s.obligations.iter().any(|o| o.status.is_open()))
+            {
+                bail!(
+                    "Resolve or explicitly waive outstanding checks before clearing verification."
+                );
+            }
             (
                 VerificationAction::Clear,
                 Some(driver.clear(Some(session))?),
@@ -1269,6 +1440,7 @@ pub fn handle_verification_host_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pa_types::session::FileEntry;
 
     #[test]
     fn immutable_obligation_blocks_silent_statement_and_probe_substitution() {
@@ -1299,7 +1471,7 @@ mod tests {
 
         // Recording with a substituted probe hash must fail.
         let hash_err = driver
-            .record(
+            .record_execution(
                 &json!({
                     "id": "distance_repro",
                     "passed": true,
@@ -1332,7 +1504,7 @@ mod tests {
 
         // Even if caller passes passed=true, hadTraceback=true forces Failed.
         let after_tb = driver
-            .record(
+            .record_execution(
                 &json!({
                     "id": "dims_invariant",
                     "passed": true,
@@ -1349,7 +1521,7 @@ mod tests {
 
         // Genuine pass transitions to Passed.
         let after_pass = driver
-            .record(
+            .record_execution(
                 &json!({
                     "id": "dims_invariant",
                     "passed": true,
@@ -1497,7 +1669,7 @@ mod tests {
             )
             .unwrap();
         driver
-            .record(&json!({"id": "examples", "passed": true}), None)
+            .record_execution(&json!({"id": "examples", "passed": true}), None)
             .unwrap();
         driver.observe_file_writes(&docs, None).unwrap();
         driver.set_coordinator(/*is_coordinator*/ false);
@@ -1582,7 +1754,7 @@ mod tests {
         let contract = |file: &str| json!({"id":"solve", "statement":"solver is correct", "watchFiles":[file]});
         driver.declare(&contract("solver.py"), None).unwrap();
         driver
-            .record(&json!({"id":"solve", "passed":true}), None)
+            .record_execution(&json!({"id":"solve", "passed":true}), None)
             .unwrap();
         driver.declare(&contract("solver.py"), None).unwrap();
         assert_eq!(driver.current().unwrap().counts.passed, 1);
