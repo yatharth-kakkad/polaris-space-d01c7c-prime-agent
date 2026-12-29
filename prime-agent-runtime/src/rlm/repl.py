@@ -40,7 +40,9 @@ from typing import Any
 
 from . import file_guard
 from ._search import rg_mode, rg_summary, web_preview_matches
-from .bash import BashResult, _BASH_COMMAND_MIME, _kill_live_handles, _rehydrate_persistent_shells
+from .bash import (
+    BashResult, _BASH_COMMAND_MIME, _has_live_opaque_shell, _kill_live_handles, _rehydrate_persistent_shells,
+)
 from .factory import schedule_activity
 
 PROTOCOL_VERSION = 3
@@ -161,7 +163,7 @@ def _constant_expression(node: ast.expr) -> bool:
 class _Command:
     probe: str
     runner: bool
-    generation: int
+    generation: int | None
     exit_code: int | None = None
     output_digest: str | None = None
 
@@ -194,6 +196,8 @@ class _CellExecution:
         self.assertion_lines: set[int] = set()
         self.assertion_failed = False
         self.assertion_can_verify = False
+        self.first_assertion: tuple[int, int] | None = None
+        self.body_frame: types.FrameType | None = None
         self.external_verdict = False
         self.rg_mode: str | None = None
         self.search: BashResult | _WebSearch | None = None
@@ -223,7 +227,7 @@ class _CellExecution:
                     "probe": cmd.probe,
                     "runner": cmd.runner,
                     "exitCode": cmd.exit_code,
-                    "fresh": cmd.generation == generation,
+                    "fresh": generation is not None and cmd.generation == generation,
                     **({"outputDigest": cmd.output_digest} if cmd.output_digest else {}),
                 }
                 for cmd in commands
@@ -511,12 +515,17 @@ def _record_web_search(text: str, preview: str, count: int) -> None:
     cell.record_search(_WebSearch(text, preview, count, file_guard.write_generation()))
 
 
+def _is_test_command(command: str) -> bool:
+    stripped = command.strip(" \t")
+    return bool(_TEST_COMMAND.fullmatch(stripped) and not _DRY_RUN.search(stripped))
+
+
 def record_launch(
-    activity_id: str, command: str, generation: int, *, launch_cwd: str, rg_configured: bool | None = None
+    activity_id: str, command: str, generation: int, *,
+    launch_cwd: str, prior_overlap: bool, rg_configured: bool | None = None,
 ) -> str | None:
     """Register a shell and return its probe for late failure reporting if it is a test."""
-    stripped = command.strip(" \t")
-    runner = bool(_TEST_COMMAND.fullmatch(stripped) and not _DRY_RUN.search(stripped))
+    runner = _is_test_command(command)
     # Neither a launch cwd nor a shell argv entry can contain NUL.
     raw = f"{launch_cwd}\0{command}".encode("utf-8", "surrogatepass")
     probe = hashlib.sha256(raw).hexdigest()
@@ -529,7 +538,12 @@ def record_launch(
     else:
         if rg_configured is not None and not runner and not cell.commands and cell.owns_search():
             cell.rg_mode = rg_mode(command, configured=rg_configured)
-        cell.commands[activity_id] = _Command(probe, runner, generation)
+        # An earlier opaque shell can write after the test reads its inputs.
+        # Launch order alone is not a fence; require its terminal await first.
+        overlap = runner and (
+            prior_overlap or any(not cmd.runner and cmd.exit_code is None for cmd in cell.commands.values())
+        )
+        cell.commands[activity_id] = _Command(probe, runner, None if overlap else generation)
         if runner:
             if cell.runner_digest is None:
                 cell.runner_digest = hashlib.sha256()
@@ -540,17 +554,29 @@ def record_launch(
 
 
 def record_check(
-    activity_id: str, *, exit_code: int | None = None, output: str | None = None, result: BashResult | None = None
+    activity_id: str | None, *, exit_code: int | None = None, output: str | None = None, result: BashResult | None = None
 ) -> bool:
-    """Only a terminal await in the launching cell supplies an exit."""
+    """Only a terminal await supplies an exit. Failed launches have no activity ID."""
     cell = _current_cell_execution.get()
     if cell is None or cell.finished.is_set():
         return False
-    cmd = cell.commands.get(activity_id)
+    cmd = cell.commands.get(activity_id) if activity_id is not None else None
     if cmd is None:
         cell.commands_clipped = True
         return False
     if exit_code is not None:
+        if cmd.exit_code is None and cell.first_assertion and cell.assertion_can_verify:
+            # Even a passing test can rewrite an artifact. Only processes
+            # joined before the first assertion leave its evidence current.
+            # A trailing expression has no body frame.
+            frame = cell.body_frame
+            line, col = cell.first_assertion
+            before = frame is not None and frame.f_lineno is not None and frame.f_lineno < line
+            if frame is not None and frame.f_lineno == line and col:
+                pos = inspect.getframeinfo(frame, context=0).positions
+                before = bool(pos and pos.end_lineno == line and pos.end_col_offset is not None and pos.end_col_offset <= col)
+            if not before:
+                cell.assertion_can_verify = False
         cmd.exit_code = exit_code
         if output is not None:
             cmd.output_digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
@@ -1192,10 +1218,11 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
         checks = [stmt for stmt in tree.body if isinstance(stmt, ast.Assert)]
         if checks:
             cell.assertion_lines = {stmt.lineno for stmt in checks}
+            cell.first_assertion = (checks[0].lineno, checks[0].col_offset)
             cell.assertion = "\n".join(ast.dump(stmt.test) for stmt in checks)
             cell.assertion_can_verify = any(
                 _constant_truth(stmt.test) is not True and not _constant_expression(stmt.test) for stmt in checks
-            )
+            ) and not _has_live_opaque_shell()
     trailing: ast.Expression | None = None
     if tree.body and isinstance(tree.body[-1], ast.Expr):
         trailing = ast.Expression(tree.body.pop().value)
@@ -1221,7 +1248,15 @@ async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any]) -> Any:
         for code_obj in codes:
             value = eval(code_obj, ns)  # noqa: S307 - executing the model's cell is the runtime's job
             if code_obj.co_flags & inspect.CO_COROUTINE:
-                value = await value
+                cell = _current_cell_execution.get()
+                if code_obj is codes[0] and cell is not None and cell.first_assertion:
+                    cell.body_frame = value.cr_frame
+                    try:
+                        value = await value
+                    finally:
+                        cell.body_frame = None
+                else:
+                    value = await value
     except SystemExit as exc:
         return _CellSystemExit(exc)
     return value

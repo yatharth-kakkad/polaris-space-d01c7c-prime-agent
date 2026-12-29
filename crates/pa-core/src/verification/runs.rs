@@ -90,11 +90,7 @@ impl Runs {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for run in runs.values_mut() {
-            run.written |= run
-                .contract
-                .watch_files
-                .iter()
-                .any(|w| paths.iter().any(|m| super::paths_match(w, m)));
+            run.written |= paths.iter().any(|m| watches::contains(&run.contract, m));
         }
     }
 

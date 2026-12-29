@@ -83,6 +83,14 @@ class VerifyApiUnitTest(unittest.IsolatedAsyncioTestCase):
             await rlm.verify.expect("end", "stay here", check=lambda: os.chdir(tmp), run_now=True)
             self.assertTrue(self.host.await_args.args[1]["hadTraceback"])
 
+    async def test_watch_preserves_filenames_and_rejects_missing_paths(self) -> None:
+        paths = [".//relative", " leading", "trailing ", r"a\b"]
+        await rlm.verify.expect("literal", "watch these files", watch=paths)
+        self.assertEqual(self.obligations["literal"]["watchFiles"], paths)
+        for invalid in ("", "  ", ".", "./", "././"):
+            with self.subTest(path=invalid), self.assertRaises(ValueError):
+                await rlm.verify.expect("invalid", "watch a file", watch=invalid)
+
     async def test_status_does_not_invalidate_parent_watches_from_local_files(self) -> None:
         self.obligations["parent"] = {
             "id": "parent", "status": "passed", "watchFiles": ["module.py"],
@@ -148,7 +156,40 @@ class VerifyApiUnitTest(unittest.IsolatedAsyncioTestCase):
         self.host.assert_not_awaited()
 
     async def test_callable_requires_local_evidence(self) -> None:
+        def comparison(actual=0):
+            actual == 1  # Missing return or assert.
+
+        def direct(actual=1):
+            assert actual == 1
+
+        def explicit_predicate(actual=1):
+            if actual != 1:
+                raise AssertionError(actual)
+
+        def delegated_assertion():
+            direct()
+
+        def predicate(actual=1):
+            return actual == 1
+
+        def delegated_boolean():
+            return predicate()
+
         for name, check in [
+            ("direct", direct),
+            ("partial", partial(direct, 1)),
+            ("explicit", explicit_predicate),
+            ("delegated_boolean", delegated_boolean),
+        ]:
+            await rlm.verify.expect(name, name, check=check, run_now=True)
+            receipt = self.host.await_args.args[1]
+            self.assertEqual((receipt["returned"], receipt["hadTraceback"]), (True, False), name)
+        for name, check in [
+            ("empty", lambda: None),
+            ("forgotten", comparison),
+            ("printed", lambda: print("passed")),
+            ("delegated_assertion", delegated_assertion),
+            ("failed_partial", partial(direct, 0)),
             ("prose", lambda: "passed"),
             ("slots", lambda: [{"ok": False}]),
             ("model", lambda: rlm.query("Is it correct?", schema={"type": "boolean"})),
@@ -159,6 +200,20 @@ class VerifyApiUnitTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(receipt["hadTraceback"], name)
         self.assertNotIn("rlm.query", [c.args[0] for c in self.host.await_args_list])
         self.assertTrue(await rlm.query("outside", schema={"type": "boolean"}))
+
+    async def test_optimized_away_assertion_is_not_local_evidence(self) -> None:
+        # The assignment remains after optimization removes the only assertion.
+        code = compile(
+            "def optimized():\n    actual = 1\n    assert actual == 1\n",
+            "<synthetic>", "exec", optimize=1,
+        )
+        namespace = {}
+        exec(code, namespace)
+        await rlm.verify.expect(
+            "optimized", "check with assertions disabled", check=namespace["optimized"], run_now=True,
+        )
+        receipt = self.host.await_args.args[1]
+        self.assertEqual((receipt["returned"], receipt["hadTraceback"]), (False, True))
 
     async def test_callable_cannot_ignore_failed_or_unfinished_shells(self) -> None:
         handles = []
@@ -182,6 +237,21 @@ class VerifyApiUnitTest(unittest.IsolatedAsyncioTestCase):
         finally:
             for handle in handles:
                 await handle
+
+    async def test_caught_launch_error_still_vetoes_the_callable(self) -> None:
+        async def check():
+            try:
+                await rlm.bash("exit 0")
+            except OSError:
+                return True
+            return False
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            os.environ, PRIME_AGENT_BASH_SHELL=os.path.join(folder, "missing-shell"),
+        ):
+            await rlm.verify.expect("launch", "runs a command", check=check, run_now=True)
+        receipt = self.host.await_args.args[1]
+        self.assertEqual((receipt["returned"], receipt["hadTraceback"], receipt["shellFailed"]), (True, False, True))
 
     async def test_delayed_child_shell_vetoes_only_the_run_that_created_it(self) -> None:
         children = []
@@ -218,6 +288,20 @@ class VerifyApiUnitTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await rlm.verify.expect("cancel", "interrupted", check=interrupted, run_now=True)
         self.assertFalse(self.verify._in_probe.get())
+        method, receipt = self.host.await_args.args
+        self.assertEqual((method, receipt["returned"], receipt["hadTraceback"]),
+                         ("verify_complete", False, True))
+
+    async def test_callable_cleanup_cannot_turn_a_pending_cancellation_into_a_pass(self) -> None:
+        async def check():
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return True
+
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(rlm.verify.expect("cleanup", "must finish", check=check, run_now=True))
         method, receipt = self.host.await_args.args
         self.assertEqual((method, receipt["returned"], receipt["hadTraceback"]),
                          ("verify_complete", False, True))

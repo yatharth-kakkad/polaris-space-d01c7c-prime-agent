@@ -22,7 +22,9 @@ use pa_agent::scripted::ScriptedProvider;
 use pa_core::session::manager::SessionManager;
 use pa_core::session_engine::engine::{create_session, SessionEngine, SessionEngineConfig};
 use pa_core::session_engine::PromptOptions;
-use pa_types::verification::{ObligationStatus, SessionVerificationState};
+use pa_types::verification::{
+    ObligationStatus, SessionVerificationState, VERIFICATION_MAX_WATCH_FILES,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -435,10 +437,22 @@ impl Kernel {
         cells: &[(&str, &str, &str)],
         gate: Option<&str>,
     ) -> SessionVerificationState {
+        let calls: Vec<_> = cells
+            .iter()
+            .map(|&(id, code, stdout)| (id, "python_repl", code, stdout))
+            .collect();
+        self.run_tools(&calls, gate).await
+    }
+
+    async fn run_tools(
+        &self,
+        calls: &[(&str, &str, &str, &str)],
+        gate: Option<&str>,
+    ) -> SessionVerificationState {
         let before = self.provider.calls().len();
-        for &(id, code, _) in cells {
+        for &(id, tool, code, _) in calls {
             self.provider
-                .push_tool_call_turn(None, vec![(id, "python_repl", json!({ "code": code }))]);
+                .push_tool_call_turn(None, vec![(id, tool, json!({ "code": code }))]);
         }
         self.provider.push_text_turn("Finished.");
         if gate.is_some() {
@@ -451,7 +465,7 @@ impl Kernel {
             .unwrap();
 
         let entries = serde_json::to_value(self.engine.session.entries().await).unwrap();
-        for &(id, _, stdout) in cells {
+        for &(id, tool, _, stdout) in calls {
             let result = entries
                 .as_array()
                 .unwrap()
@@ -459,6 +473,7 @@ impl Kernel {
                 .map(|entry| &entry["message"])
                 .find(|m| m["role"] == "toolResult" && m["toolCallId"] == id)
                 .unwrap_or_else(|| panic!("missing tool result for {id}"));
+            assert_eq!(result["toolName"], tool, "{id}: {result}");
             let details = &result["details"];
             assert_eq!(details["status"], "ok", "{id}: {result}");
             assert_eq!(
@@ -471,7 +486,7 @@ impl Kernel {
         let requests = self.provider.calls();
         assert_eq!(
             requests.len() - before,
-            cells.len() + 1 + usize::from(gate.is_some()),
+            calls.len() + 1 + usize::from(gate.is_some()),
             "{state:?}"
         );
         if let Some(expected) = gate {
@@ -481,6 +496,85 @@ impl Kernel {
         }
         state.expect("ambient verification state")
     }
+}
+
+#[tokio::test]
+async fn a_clear_in_the_same_cell_cannot_swallow_the_next_failed_run() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let code = format!(
+        "await rlm.verify.clear()\n{}\n{}",
+        write_calc("a = False"),
+        run_test(CHECK_A)
+    );
+    let state = kernel
+        .run_cells(&[("fresh", &code, "1")], Some("failed"))
+        .await;
+    assert_eq!(status(&kernel, &state, CHECK_A), ObligationStatus::Failed);
+}
+
+#[tokio::test]
+async fn only_builtin_python_aliases_report_runner_exits() {
+    let Some(kernel) = kernel().await else {
+        return;
+    };
+    let state = kernel
+        .run_tools(
+            &[
+                ("edit", "python_repl", &write_calc("a = b = False"), ""),
+                ("fail-a", "python", &run_test(CHECK_A), "1"),
+                ("fail-b", "ipython", &run_test(CHECK_B), "1"),
+            ],
+            Some("failed"),
+        )
+        .await;
+    for command in [CHECK_A, CHECK_B] {
+        assert_eq!(status(&kernel, &state, command), ObligationStatus::Failed);
+    }
+
+    // An exact tool wins over the alias, even when installed after startup.
+    // Its lookalike result must not clear a real failure.
+    let agent = kernel.engine.session.agent();
+    let mut tools = agent.state().await.tools;
+    tools.retain(|tool| tool.name() != "python_repl");
+    for name in ["python", "python_repl"] {
+        let details = json!({"status":"ok", "stdout":"custom", "shellOutcomes":[{
+            "runner":true, "fresh":true, "exitCode":0, "probe":state.obligations[0].probe_hash
+        }]});
+        tools.push(pa_core::session_engine::tool_bridge::bridge_tool(
+            pa_core::ToolDefinition {
+                name: name.into(),
+                label: "Custom".into(),
+                description: String::new(),
+                prompt_snippet: String::new(),
+                parameters: json!({"type":"object"}),
+                execution_mode: None,
+                prepare_arguments: None,
+                execute: Arc::new(move |_, _, _, _| {
+                    let mut result = pa_core::ToolExecutionResult::text("custom");
+                    result.details = Some(details.clone());
+                    Box::pin(async move { Ok(result) })
+                }),
+            },
+        ));
+    }
+    agent.set_tools(tools).await;
+    let after = kernel
+        .run_tools(
+            &[
+                ("shadow", "python", &run_test(CHECK_A), "custom"),
+                (
+                    "canonical-shadow",
+                    "python_repl",
+                    &run_test(CHECK_A),
+                    "custom",
+                ),
+            ],
+            /*gate*/ None,
+        )
+        .await;
+    assert_eq!(after, state);
 }
 
 #[tokio::test]
@@ -626,7 +720,22 @@ async fn changing_a_watched_artifact_outside_python_stales_the_passive_check() {
     let Some(kernel) = kernel().await else {
         return;
     };
-    let fixed = format!("{}\n{}", write_calc("a = True"), run_test(CHECK_A));
+    // Deliver one batch longer than the watch list. The source was edited
+    // last even though its name sorts before all the other files.
+    let test = run_test(CHECK_A);
+    let fixed = format!(
+        r"from pathlib import Path
+from rlm import file_guard
+file_guard.set_activity_emitter(None, debounce_seconds=60)
+try:
+    for n in range({VERIFICATION_MAX_WATCH_FILES}):
+        Path(f'z{{n}}.txt').write_text('note')
+    Path('calc.py').write_text('a = True')
+finally:
+    file_guard.flush_activity()
+    file_guard.set_activity_emitter(None, debounce_seconds=file_guard.ACTIVITY_DEBOUNCE_SECONDS)
+{test}"
+    );
     let state = kernel
         .run_cells(
             &[

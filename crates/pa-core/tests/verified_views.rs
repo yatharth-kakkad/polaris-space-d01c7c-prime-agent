@@ -308,6 +308,10 @@ file_guard.flush_activity()"#,
     );
     cell("silent", r#"ignored=await bash("exit 9")"#);
     cell(
+        "raised",
+        r#"print("before exception"); raise RuntimeError("broken cell")"#,
+    );
+    cell(
         "exits",
         "print(r.exit_code, n.exit_code, w.exit_code, m.exit_code, f.exit_code)",
     );
@@ -337,8 +341,15 @@ file_guard.flush_activity()"#,
     let calls = provider.calls();
     let request = calls.last().unwrap();
     assert_eq!(visible(request, "pass"), projected);
+    let raised = visible(request, "raised");
+    let details = raised.details.as_ref().expect("failed cell details");
+    assert_eq!(details["status"], "error");
+    assert_eq!(details["stdout"], "before exception\n");
+    assert!(raised.is_error);
+    assert_eq!(json!(raised), json!(stored_row(&entries, "raised")));
     // A shell's nonzero exit is independent of the enclosing cell's success.
     let silent = visible(request, "silent");
+    assert!(!silent.is_error);
     let details = silent.details.as_ref().unwrap();
     assert_eq!(details["status"], "ok");
     assert_eq!(details["shellOutcomes"][0]["exitCode"], 9);

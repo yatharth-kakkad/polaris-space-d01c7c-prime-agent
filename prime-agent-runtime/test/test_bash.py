@@ -1451,7 +1451,7 @@ class BashVerificationTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(_in_probe.reset, _in_probe.set(owner))
         handle = bash(self.block)
         try:
-            for read in (handle.poll, handle.output, handle.tail):
+            for read in (handle.poll, handle.output, handle.tail, lambda: handle.running):
                 read()  # The owner can inspect its own pending command.
                 other = _Probe("other", cwd=os.getcwd())
                 token = _in_probe.set(other)

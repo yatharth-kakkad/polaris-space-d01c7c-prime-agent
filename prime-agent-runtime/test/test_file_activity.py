@@ -53,7 +53,8 @@ class FileActivityUnitTest(unittest.TestCase):
             file_guard.flush_activity()
             self.assertEqual(self.events, [])
 
-            # Repeated writes coalesce into one debounced emission with deduplicated paths.
+            # Coalesce duplicates in last-write order for the host's bounded watch list.
+            p2.write_text("first", encoding="utf-8")
             p1.write_text("v1", encoding="utf-8")
             p1.write_text("v2", encoding="utf-8")
             p2.write_text("hello", encoding="utf-8")

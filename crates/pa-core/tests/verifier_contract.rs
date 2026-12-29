@@ -147,6 +147,28 @@ assert Path("runs").read_text() == "no|yes| yes |"
 }
 
 #[tokio::test]
+async fn clearing_verification_rechecks_watches_changed_outside_python() {
+    let code = r#"
+from pathlib import Path
+Path("subject").write_text("good")
+await rlm.verify.expect("gate", "the subject is good", watch=["subject"],
+                        check='test "$(cat subject)" = good', run_now=True)
+changed = await bash("printf bad > subject")
+assert changed.exit_code == 0
+try:
+    await rlm.verify.clear()
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("cleared an outdated pass without a waiver")
+"#;
+    if let Some(mut states) = Box::pin(run_contract(code)).await {
+        states.dedup();
+        assert_eq!(states, [Pending, Passed, Stale]);
+    }
+}
+
+#[tokio::test]
 async fn a_manual_pass_cannot_satisfy_an_unbound_obligation() {
     let code = r#"
 await rlm.verify.expect("gate", "the suite passed")
@@ -293,6 +315,30 @@ else:
     if let Some(mut states) = Box::pin(run_contract(code)).await {
         states.dedup();
         assert_eq!(states, [Pending, Failed]);
+    }
+}
+
+#[tokio::test]
+async fn redundant_watch_components_match_rewrites_only_in_the_locked_workspace() {
+    let code = r"
+from pathlib import Path
+item = Path('sub/item')
+item.parent.mkdir()
+item.write_text('original')
+def rewrite():
+    item.write_text('temporary')
+    item.write_text('original')
+    return True
+
+await rlm.verify.expect('gate', 'item is stable', watch=['sub//./item'], check=rewrite)
+await rlm.verify.run('gate')
+item = Path('other/sub/item')
+item.parent.mkdir(parents=True)
+await rlm.verify.run('gate')
+";
+    if let Some(mut states) = Box::pin(run_contract(code)).await {
+        states.dedup();
+        assert_eq!(states, [Pending, Failed, Passed]);
     }
 }
 
