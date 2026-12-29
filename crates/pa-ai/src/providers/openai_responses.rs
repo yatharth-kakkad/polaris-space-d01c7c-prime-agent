@@ -531,9 +531,10 @@ async fn run_stream(
     }
 
     // Never hydrate two streamed calls from one terminal item, or pick one
-    // of several conflicting final items. Item IDs are optional, call IDs are not.
+    // of several conflicting final items. Item IDs and terminal call IDs can
+    // be omitted, but a shared item ID cannot name different calls.
     let mut terminal_tools = HashMap::new();
-    let mut item_ids = HashSet::new();
+    let mut terminal_item_ids = HashMap::new();
     for item in response["output"].as_array().into_iter().flatten() {
         if item["type"] != "function_call" {
             continue;
@@ -541,12 +542,12 @@ async fn run_stream(
         let call_id = item["call_id"].as_str().unwrap_or_default();
         let item_id = item["id"].as_str().unwrap_or_default();
         if (!call_id.is_empty() && terminal_tools.insert(call_id, item).is_some())
-            || (!item_id.is_empty() && !item_ids.insert(item_id))
+            || (!item_id.is_empty() && terminal_item_ids.insert(item_id, call_id).is_some())
         {
             return Err(malformed("malformed_tool_call"));
         }
     }
-    item_ids.clear();
+    let mut item_ids = HashSet::new();
     let mut call_ids = HashSet::new();
     for block in &output.content {
         let AssistantContent::ToolCall(call) = block else {
@@ -557,6 +558,12 @@ async fn run_stream(
         };
         if (!call_id.is_empty() && !call_ids.insert(call_id))
             || (!item_id.is_empty() && !item_ids.insert(item_id))
+            || (!call_id.is_empty()
+                && terminal_item_ids
+                    .get(item_id)
+                    .is_some_and(|terminal_call_id| {
+                        !terminal_call_id.is_empty() && *terminal_call_id != call_id
+                    }))
         {
             return Err(malformed("malformed_tool_call"));
         }
@@ -972,7 +979,7 @@ mod tests {
             json!({"type":"response.function_call_arguments.done", "output_index":0,
                 "item_id":"fc", "name":"example", "arguments":"{}"}),
             json!({"type":"response.output_item.done", "output_index":0, "item":call}),
-            json!({"type":"response.completed", "response":{"status":"completed"}}),
+            json!({"type":"response.completed", "response":{"status":"completed", "output":[call]}}),
         ];
         assert_eq!(
             response_with_eof(&events).await.stop_reason,
@@ -985,6 +992,8 @@ mod tests {
             (3, "/item/id"),
             (3, "/item/call_id"),
             (3, "/item/name"),
+            (4, "/response/output/0/id"),
+            (4, "/response/output/0/call_id"),
         ] {
             let mut conflict = events.clone();
             *conflict[index].pointer_mut(path).unwrap() = json!("other");
