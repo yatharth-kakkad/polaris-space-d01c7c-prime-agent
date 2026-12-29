@@ -131,17 +131,18 @@ impl SessionFile {
         // never holds the raw file bytes alongside the parsed entries.
         let file = fs::File::open(path)
             .with_context(|| format!("read session file {}", path.display()))?;
-        let mut lines = std::io::BufReader::new(file).lines();
+        let mut reader = std::io::BufReader::new(file);
         let read_context = || format!("read session file {}", path.display());
-        let mut first = None;
-        for line in lines.by_ref() {
-            let line = line.with_context(read_context)?;
-            if !line.trim().is_empty() {
-                first = Some(line);
+        let mut first = String::new();
+        loop {
+            first.clear();
+            if reader.read_line(&mut first).with_context(read_context)? == 0 {
+                return Err(anyhow!("empty session file {}", path.display()));
+            }
+            if !first.trim().is_empty() {
                 break;
             }
         }
-        let first = first.ok_or_else(|| anyhow!("empty session file {}", path.display()))?;
         let header_value: Value = serde_json::from_str(first.trim())
             .with_context(|| format!("invalid session header in {}", path.display()))?;
         if header_value.get("type").and_then(Value::as_str) != Some("session") {
@@ -165,8 +166,20 @@ impl SessionFile {
             skipped_lines: 0,
             usage_row_sink: UsageRowSinkSlot::default(),
         };
-        for line in lines {
-            let line = line.with_context(read_context)?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader
+                .read_until(b'\n', &mut line)
+                .with_context(read_context)?
+                == 0
+            {
+                break;
+            }
+            let Ok(line) = std::str::from_utf8(&line) else {
+                file.skipped_lines += 1;
+                continue;
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
