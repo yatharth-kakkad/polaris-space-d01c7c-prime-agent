@@ -1,6 +1,7 @@
 //! The once-runner: one model-turn attempt with its retry/failover
 //! selection and the wire-shape serializers for stream events, tool
 //! results, and agent messages.
+use pa_agent::types::{AgentEvent, AgentMessage};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::engine::{session_wire_value, AssistantSnapshot};
@@ -96,7 +97,12 @@ impl AgentSessionEngine {
         let abort_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(aborted()));
         let subscription_abort_armed = std::sync::Arc::clone(&abort_armed);
         let subscription_agent = std::sync::Arc::clone(agent);
+        // Only the worker's exact offer is a new inbox admission. Other custom
+        // rows (including standalone injected prompts) have their own owners.
+        let offered = std::sync::Arc::new(std::sync::Mutex::new(None));
         let subscription = {
+            let offered = std::sync::Arc::clone(&offered);
+            let ready_tokens = std::sync::Arc::clone(&self.ready_tokens);
             let live = std::sync::Arc::clone(&live);
             let tx = tx.clone();
             let pending_model_changes = pending_model_changes.clone();
@@ -112,6 +118,16 @@ impl AgentSessionEngine {
             agent
                 .subscribe(move |event, signal| {
                     let live = live.load(std::sync::atomic::Ordering::SeqCst);
+                    // A steering or loop guard may bypass this turn's budget consult.
+                    if live && matches!(event, AgentEvent::TurnEnd { .. }) {
+                        ready_tokens.store(0, std::sync::atomic::Ordering::Release);
+                    }
+                    let ready_inbox = matches!(
+                        &event,
+                        AgentEvent::MessageEnd { message: AgentMessage::Custom(row) }
+                            if offered.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take().as_ref() == Some(row)
+                    );
                     let tx = tx.clone();
                     let pending_model_changes = pending_model_changes.clone();
                     let model_switch_generation = std::sync::Arc::clone(&model_switch_generation);
@@ -123,7 +139,6 @@ impl AgentSessionEngine {
                     let abort_armed = std::sync::Arc::clone(&subscription_abort_armed);
                     let subscription_agent = std::sync::Arc::clone(&subscription_agent);
                     Box::pin(async move {
-                        use pa_agent::types::AgentEvent;
                         if !live {
                             return Ok(());
                         }
@@ -257,19 +272,24 @@ impl AgentSessionEngine {
                                             }
                                         }
                                     }
-                                    // Every admitted user row, including the initial
-                                    // batch and later queued/continuation rows. The
-                                    // core emits these only after admission succeeds.
-                                    pa_agent::types::AgentMessage::Standard(
-                                        pa_agent::types::Message::User(_),
-                                    ) => {
+                                    AgentMessage::Custom(_) if !ready_inbox => {}
+                                    AgentMessage::Standard(pa_agent::types::Message::User(_))
+                                    | AgentMessage::Custom(_) => {
                                         // The loop awaits this listener before starting the
                                         // provider. Enqueueing alone does not confirm the write.
                                         let value = session_wire_value(agent_message).ok_or_else(|| {
-                                            anyhow::anyhow!("Cannot serialize admitted user message")
+                                            anyhow::anyhow!(
+                                                "Cannot serialize admitted {} message",
+                                                agent_message.role()
+                                            )
                                         })?;
+                                        let event = if ready_inbox {
+                                            EngineEvent::ReadyInbox(value)
+                                        } else {
+                                            EngineEvent::UserMessage(value)
+                                        };
                                         let (ack, saved) = oneshot::channel();
-                                        tx.send((EngineEvent::UserMessage(value), Some(ack)))
+                                        tx.send((event, Some(ack)))
                                             .map_err(|_| pa_agent::abort::aborted_error())?;
                                         // On cancellation the host joins the run before draining
                                         // the tail. Never wait for that drain to release us.
@@ -277,7 +297,6 @@ impl AgentSessionEngine {
                                             .await?
                                             .map_err(|_| pa_agent::abort::aborted_error())?;
                                     }
-                                    _ => {}
                                 }
                             }
                             // The loop-boundary frames: the run-opening frames stay with the
@@ -365,10 +384,33 @@ impl AgentSessionEngine {
                 })
                 .await
         };
-        let subscription = TurnSubscription {
+        let mut subscription = TurnSubscription {
             subscription: Some(subscription),
             live,
+            ready_agent: None,
         };
+        if let Some(ready_input) = self.ready_input.get().filter(|_| first_attempt).cloned() {
+            let live = std::sync::Arc::clone(&subscription.live);
+            let abort_armed = std::sync::Arc::clone(&abort_armed);
+            let generation = std::sync::Arc::clone(&self.model_switch_generation);
+            let start = generation.load(std::sync::atomic::Ordering::SeqCst);
+            agent.set_ready_input_hook(Some(std::sync::Arc::new(move |model, thinking| {
+                if !live.load(std::sync::atomic::Ordering::SeqCst)
+                    || abort_armed.load(std::sync::atomic::Ordering::SeqCst)
+                    || generation.load(std::sync::atomic::Ordering::SeqCst) != start
+                {
+                    return None;
+                }
+                let AgentMessage::Custom(row) = ready_input(model, thinking)? else {
+                    return None;
+                };
+                *offered
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(row.clone());
+                Some(AgentMessage::Custom(row))
+            })));
+            subscription.ready_agent = Some(agent);
+        }
         // Admit the turn without blocking the forwarding loop: the admission
         // future settles only when the whole turn settles, while the loop
         // hands each streamed event to `emit` the moment it arrives (buffering
@@ -546,12 +588,13 @@ impl AgentSessionEngine {
 /// past the awaited unsubscribe, and a listener left behind would forward and
 /// account (`account_message`, goal usage) every later run's events again.
 /// Drop silences it at once; the removal it spawns is only cleanup.
-struct TurnSubscription {
+struct TurnSubscription<'a> {
     subscription: Option<pa_agent::agent::Subscription>,
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ready_agent: Option<&'a pa_agent::agent::Agent>,
 }
 
-impl TurnSubscription {
+impl TurnSubscription<'_> {
     async fn unsubscribe(mut self) {
         if let Some(subscription) = self.subscription.take() {
             subscription.unsubscribe().await;
@@ -559,9 +602,12 @@ impl TurnSubscription {
     }
 }
 
-impl Drop for TurnSubscription {
+impl Drop for TurnSubscription<'_> {
     fn drop(&mut self) {
         self.live.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(agent) = self.ready_agent {
+            agent.set_ready_input_hook(/*hook*/ None);
+        }
         if let (Some(subscription), Ok(runtime)) = (
             self.subscription.take(),
             tokio::runtime::Handle::try_current(),

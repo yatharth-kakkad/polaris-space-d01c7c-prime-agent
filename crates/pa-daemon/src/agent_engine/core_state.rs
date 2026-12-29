@@ -135,6 +135,29 @@ impl AgentSessionEngine {
         }
     }
 
+    /// Only the same live route that earned this headroom may spend it.
+    /// Do not load settings, build a session, or wait for a model switch.
+    pub(crate) fn ready_input_room(
+        &self,
+        model: &pa_agent::types::Model,
+        thinking: pa_agent::types::ThinkingLevel,
+    ) -> Option<u64> {
+        let remaining = self
+            .ready_tokens
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if remaining == 0 || self.live_handles()?.turn_agent.model_override().is_some() {
+            return None;
+        }
+        let target = self.provider_target.try_read().ok()?;
+        let current = &target.as_ref()?.model;
+        let level = (*self.effective_thinking.try_read().ok()?)?;
+        (model.id == current.id
+            && model.provider == current.provider
+            && model.context_window == current.context_window
+            && thinking == super::map_thinking_level(level))
+        .then_some(remaining)
+    }
+
     pub(crate) fn built_handles(&self) -> Option<Arc<BuiltHandles>> {
         self.core_state().built()
     }

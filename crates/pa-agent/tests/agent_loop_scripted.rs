@@ -386,6 +386,102 @@ async fn tool_call_turn_dispatches_and_feeds_result_back() {
 }
 
 #[tokio::test]
+async fn ready_input_only_joins_an_unsteered_post_tool_request() {
+    let (agent, provider, events) = scripted_agent(vec![EchoTool::new("echo")]).await;
+    // One batch per poll: the second owns the first post-tool boundary.
+    agent.steer(AgentMessage::user("initial"));
+    agent.steer(AgentMessage::user("steered"));
+    provider.push_tool_call_turn(
+        None,
+        vec![("first", "echo", serde_json::json!({ "text": "first" }))],
+    );
+    provider.push_tool_call_turn(
+        None,
+        vec![
+            ("a", "echo", serde_json::json!({ "text": "a" })),
+            ("b", "echo", serde_json::json!({ "text": "b" })),
+        ],
+    );
+    provider.push_text_turn("finished");
+    let ready = AgentMessage::user("ready");
+    agent.set_ready_input_hook(Some(Arc::new({
+        let events = Arc::clone(&events);
+        let ready = ready.clone();
+        move |_, _| {
+            events.lock().unwrap().push("ready_input");
+            Some(ready.clone())
+        }
+    })));
+
+    agent.prompt("go").await.unwrap();
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(
+        calls[1].messages.as_slice(),
+        [.., Message::ToolResult(_), Message::User(user)]
+            if user.content == UserContent::Text("steered".into())
+    ));
+    let context: Vec<_> = calls[2]
+        .messages
+        .iter()
+        .cloned()
+        .map(AgentMessage::from)
+        .collect();
+    assert!(matches!(
+        context.as_slice(),
+        [.., a, b, input] if input == &ready
+            && tool_result(a).tool_call_id == "a" && tool_result(b).tool_call_id == "b"
+    ));
+    let state = agent.state().await;
+    assert_eq!(context, state.messages[..state.messages.len() - 1]);
+    let log = events.lock().unwrap();
+    assert_eq!(
+        log.iter().filter(|&&event| event == "ready_input").count(),
+        1
+    );
+    let boundary = [
+        "turn_end",
+        "turn_start",
+        "ready_input",
+        "message_start",
+        "message_end",
+        "message_start",
+    ];
+    assert!(log.windows(boundary.len()).any(|window| window == boundary));
+}
+
+#[tokio::test]
+async fn abort_during_post_tool_turn_start_prevents_ready_input() {
+    let (agent, provider, _) = scripted_agent(vec![EchoTool::new("echo")]).await;
+    provider.push_tool_call_turn(
+        None,
+        vec![("call", "echo", serde_json::json!({ "text": "work" }))],
+    );
+    agent.set_ready_input_hook(Some(Arc::new(|_, _| panic!("no live post-tool request"))));
+    let subscription = agent
+        .subscribe({
+            let agent = agent.clone();
+            let provider = Arc::clone(&provider);
+            move |event, _signal| {
+                if matches!(event, AgentEvent::TurnStart) && !provider.calls().is_empty() {
+                    agent.abort();
+                }
+                Box::pin(async { Ok(()) })
+            }
+        })
+        .await;
+    agent.prompt("go").await.unwrap();
+    subscription.unsubscribe().await;
+    assert_eq!(provider.calls().len(), 1);
+    let state = agent.state().await;
+    assert_eq!(
+        assistant_text(&state.messages[3]).stop_reason,
+        StopReason::Aborted
+    );
+}
+
+#[tokio::test]
 async fn tool_calls_overlap_only_in_parallel_mode_and_emit_in_order() {
     // Both calls target the same slow tool: overlap shows up as its
     // concurrent-execution high-water mark.
@@ -708,6 +804,9 @@ async fn any_terminating_result_ends_the_batch_after_other_calls_execute() {
         Arc::new(TerminatingTool),
     ])
     .await;
+    agent.set_ready_input_hook(Some(Arc::new(|_, _| {
+        panic!("a terminating batch must yield")
+    })));
     provider.push_tool_call_turn(
         None,
         vec![

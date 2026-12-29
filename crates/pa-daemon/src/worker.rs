@@ -23,6 +23,7 @@ pub(crate) use summary::emit_action_update_fresh;
 
 mod inbox_router;
 mod queue;
+mod ready_input;
 
 pub(crate) use queue::admit_inbox_notice_locked_with_route;
 #[cfg(test)]
@@ -581,6 +582,45 @@ impl Worker {
                 // The in-run autonomous continuation seam: the hook holds
                 // itself weakly through the registered arc.
                 concrete.register_arc();
+                let ready_core = Arc::clone(&core);
+                let ready_arrivals = Arc::clone(&inbox_arrivals);
+                let ready_pauses = input_pauses.clone();
+                let ready_engine = Arc::downgrade(concrete);
+                let _ = concrete.ready_input.set(Arc::new(move |model, thinking| {
+                    // Most tool boundaries have no queued work. Never wait for an
+                    // arrival, an approval, or another owner to release the queue.
+                    if ready_core.try_lock().ok()?.steering.len() != 1 {
+                        return None;
+                    }
+                    let engine = ready_engine.upgrade()?;
+                    let _route = engine.reload_lock.try_lock().ok()?;
+                    let remaining = engine.ready_input_room(model, thinking)?;
+                    if !engine.inbox_routing.try_lock().ok()?.enabled {
+                        return None;
+                    }
+                    let allow_inline = crate::agent_inbox::allow_inline_delivery(&engine);
+                    let mut core = ready_core.try_lock().ok()?;
+                    if !core.busy
+                        || core.store.is_none()
+                        || core.shutdown_requested
+                        || core.supervisor_lost
+                        || core.abort_requested
+                        || core.retry_abort_requested
+                        || core.turn_cancelled
+                        || core.input_reopen_required
+                        || core.queued_input_parked(&ready_pauses)
+                    {
+                        return None;
+                    }
+                    let slot = engine.inbox.try_lock().ok()?;
+                    ready_input::take_ready_input(
+                        &mut core,
+                        &ready_arrivals,
+                        slot.as_ref()?,
+                        allow_inline,
+                        remaining,
+                    )
+                }));
                 let sink_core = Arc::clone(&core);
                 let sink_notify = Arc::clone(&work_notify);
                 let autonomous_sink: crate::agent_engine::AutonomousAdmission = {

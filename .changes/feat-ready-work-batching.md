@@ -1,0 +1,1 @@
+- Include ready shell successes with the next required tool continuation instead of waking the model a second time.

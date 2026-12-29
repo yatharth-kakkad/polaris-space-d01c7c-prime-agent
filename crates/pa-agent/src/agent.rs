@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use crate::abort::{AbortController, AbortSignal};
 use crate::agent_loop::{
     AfterToolCallFn, AgentEventSink, AgentLoopConfig, BeforeToolCallFn, ConvertToLlmFn,
-    GetContinuationMessagesFn, PollMessagesFn, ShouldStopAfterTurnFn, ShouldStopBeforeTurnFn,
-    TransformContextFn,
+    GetContinuationMessagesFn, PollMessagesFn, ReadyInputFn, ShouldStopAfterTurnFn,
+    ShouldStopBeforeTurnFn, TransformContextFn,
 };
 use crate::stream::StreamFn;
 use crate::types::{
@@ -410,6 +410,7 @@ struct AgentInner {
     /// The natural-turn-end continuation hook: settable after construction so the session engine
     /// can install it. A plain mutex: cloned at run-config build, never held across an await.
     get_continuation_messages: Mutex<Option<GetContinuationMessagesFn>>,
+    ready_input: Mutex<Option<ReadyInputFn>>,
     /// The `MessageEnd` landing transform: settable after construction so
     /// the session engine can install it. A plain mutex: cloned at event
     /// processing entry, never held across an await.
@@ -774,13 +775,15 @@ impl AgentInner {
                     Box::pin(async move { inner.process_events(event).await })
                 })
             };
-            crate::agent_loop::run_agent_loop(
-                messages,
+            let ready_input = inner.ready_input.lock().unwrap().clone();
+            crate::agent_loop::run_agent_loop_with_input(
+                Some(messages),
                 context,
                 &config,
                 emit,
                 Some(&signal),
                 inner.stream_fn.as_ref(),
+                ready_input,
             )
             .await
             .map(|_| ())
@@ -806,12 +809,15 @@ impl AgentInner {
                     Box::pin(async move { inner.process_events(event).await })
                 })
             };
-            crate::agent_loop::run_agent_loop_continue(
+            let ready_input = inner.ready_input.lock().unwrap().clone();
+            crate::agent_loop::run_agent_loop_with_input(
+                /*prompts*/ None,
                 context,
                 &config,
                 emit,
                 Some(&signal),
                 inner.stream_fn.as_ref(),
+                ready_input,
             )
             .await
             .map(|_| ())
@@ -903,6 +909,7 @@ impl Agent {
             should_stop_after_turn: options.should_stop_after_turn,
             should_stop_before_turn: options.should_stop_before_turn,
             get_continuation_messages: Mutex::new(options.get_continuation_messages),
+            ready_input: Mutex::new(None),
             message_end_transform: Mutex::new(None),
             model_override: Mutex::new(None),
             session_id: options.session_id,
@@ -1083,6 +1090,16 @@ impl Agent {
     /// Panics if the `get_continuation_messages` mutex is poisoned.
     pub fn set_continuation_hook(&self, hook: Option<GetContinuationMessagesFn>) {
         *self.inner.get_continuation_messages.lock().unwrap() = hook;
+    }
+
+    /// Install a nonblocking input hook for unsteered post-tool requests.
+    /// The loop snapshots it at run start. `None` disables it for future runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the `ready_input` mutex is poisoned.
+    pub fn set_ready_input_hook(&self, hook: Option<ReadyInputFn>) {
+        *self.inner.ready_input.lock().unwrap() = hook;
     }
 
     /// Install or replace the `MessageEnd` landing transform: the owner that

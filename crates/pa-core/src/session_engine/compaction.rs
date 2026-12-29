@@ -274,6 +274,15 @@ fn message_timestamp(message: &AgentMessage) -> u64 {
     }
 }
 
+/// Automatic compaction decision and conservative token headroom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionStatus {
+    /// Whether the existing threshold requires compaction.
+    pub due: bool,
+    /// Additional estimated tokens that fit before the threshold is crossed.
+    pub remaining: u64,
+}
+
 /// Whether the live context crossed the effective threshold
 /// ([`compaction_threshold`]) and an automatic compaction should run. Usage
 /// from before the newest `CompactionSummary` never re-triggers.
@@ -284,8 +293,24 @@ pub fn threshold_compaction_due(
     max_output_tokens: u64,
     settings: &CompactionSettings,
 ) -> bool {
+    threshold_compaction_status(messages, context_window, max_output_tokens, settings).due
+}
+
+/// Return the threshold decision and conservative remaining token headroom.
+/// Headroom is zero when the decision cannot safely admit more input.
+#[must_use]
+pub fn threshold_compaction_status(
+    messages: &[AgentMessage],
+    context_window: u64,
+    max_output_tokens: u64,
+    settings: &CompactionSettings,
+) -> CompactionStatus {
+    let no_room = CompactionStatus {
+        due: false,
+        remaining: 0,
+    };
     if !settings.enabled || context_window == 0 {
-        return false;
+        return no_room;
     }
     let compaction_timestamp = messages.iter().rev().find_map(|message| match message {
         AgentMessage::CompactionSummary(summary) => Some(summary.timestamp),
@@ -297,7 +322,7 @@ pub fn threshold_compaction_due(
         if compaction_timestamp
             .is_some_and(|timestamp| message_timestamp(&messages[index]) <= timestamp)
         {
-            return false;
+            return no_room;
         }
         estimate.tokens
     }
@@ -309,17 +334,38 @@ pub fn threshold_compaction_due(
             .rev()
             .find(|message| matches!(message, AgentMessage::Assistant(_)))
         else {
-            return false;
+            return no_room;
         };
         if assistant.stop_reason == pa_types::ai::StopReason::Error {
-            return false;
+            return no_room;
         }
         if compaction_timestamp.is_some_and(|timestamp| assistant.timestamp <= timestamp) {
-            return false;
+            return no_room;
         }
         calculate_context_tokens(&assistant.usage)
     };
-    should_compact(context_tokens, context_window, max_output_tokens, settings)
+    if should_compact(context_tokens, context_window, max_output_tokens, settings) {
+        return CompactionStatus {
+            due: true,
+            remaining: 0,
+        };
+    }
+    // Providers may omit usage entirely. A zero-input anchor cannot establish
+    // room for an extra row: it would hide the entire preceding history.
+    let measured_input = estimate
+        .last_usage_index
+        .and_then(|index| assistant_usage(&messages[index]))
+        .is_some_and(|usage| calculate_context_tokens(&usage) > usage.output);
+    if !measured_input
+        || !pa_types::compaction::is_valid_threshold_percent(settings.threshold_percent)
+    {
+        return no_room;
+    }
+    CompactionStatus {
+        due: false,
+        remaining: compaction_threshold(context_window, max_output_tokens, settings)
+            .saturating_sub(context_tokens.max(estimate.tokens)),
+    }
 }
 
 /// Valid cut point indices: user/assistant/custom/branch/compaction-summary
@@ -648,6 +694,133 @@ mod tests {
         let estimate = estimate_context_tokens(&messages);
         assert_eq!(estimate.last_usage_index, None);
         assert_eq!(estimate.tokens, 2);
+    }
+
+    #[test]
+    fn compaction_status_bounds_extra_input_without_changing_the_trigger() {
+        let settings = CompactionSettings {
+            threshold_percent: 95.0,
+            enabled: true,
+            reserve_tokens: 127_500,
+            keep_recent_tokens: 10,
+        };
+        let check = |messages: &[AgentMessage], expected: CompactionStatus| {
+            assert_eq!(
+                threshold_compaction_status(messages, 128_000, 0, &settings),
+                expected
+            );
+            assert_eq!(
+                threshold_compaction_due(messages, 128_000, 0, &settings),
+                expected.due
+            );
+        };
+        for (usage, expected) in [
+            (
+                499,
+                CompactionStatus {
+                    due: false,
+                    remaining: 1,
+                },
+            ),
+            (
+                500,
+                CompactionStatus {
+                    due: false,
+                    remaining: 0,
+                },
+            ),
+            (
+                501,
+                CompactionStatus {
+                    due: true,
+                    remaining: 0,
+                },
+            ),
+        ] {
+            check(&[assistant_message(usage, 1)], expected);
+        }
+
+        // A reported input plus the trailing estimate must fit together.
+        check(
+            &[
+                assistant_message(10, 1),
+                user_message(&"x".repeat(1_920), 2),
+            ],
+            CompactionStatus {
+                due: false,
+                remaining: 10,
+            },
+        );
+
+        // A raw usage fallback can still trigger, but cannot grant extra room.
+        for usage in [499, 501] {
+            let mut assistant = assistant_message(usage, 2);
+            if let AgentMessage::Assistant(assistant) = &mut assistant {
+                assistant.stop_reason = pa_types::ai::StopReason::Aborted;
+            }
+            check(
+                &[assistant],
+                CompactionStatus {
+                    due: usage > 500,
+                    remaining: 0,
+                },
+            );
+        }
+
+        let no_room = CompactionStatus {
+            due: false,
+            remaining: 0,
+        };
+        // Missing usage after a large prompt cannot buy extra context space.
+        check(
+            &[
+                user_message(&"x".repeat(2_000), 1),
+                assistant_message(0, 2),
+                user_message("tail", 3),
+            ],
+            no_room,
+        );
+        check(&[user_message("no assistant", 1)], no_room);
+        check(&[assistant_message(499, 1), compaction_summary(2)], no_room);
+        let mut error = assistant_message(499, 1);
+        if let AgentMessage::Assistant(assistant) = &mut error {
+            assistant.stop_reason = pa_types::ai::StopReason::Error;
+        }
+        check(&[error], no_room);
+        let messages = [assistant_message(499, 1)];
+        assert_eq!(
+            threshold_compaction_status(&messages, 0, 0, &settings),
+            no_room
+        );
+        assert_eq!(
+            threshold_compaction_status(&messages, 4_000, 32_000, &settings),
+            no_room
+        );
+        let disabled = CompactionSettings {
+            enabled: false,
+            ..settings
+        };
+        assert_eq!(
+            threshold_compaction_status(&messages, 128_000, 0, &disabled),
+            no_room
+        );
+        let invalid = CompactionSettings {
+            threshold_percent: f64::NAN,
+            ..settings
+        };
+        assert_eq!(
+            threshold_compaction_status(&messages, 128_000, 0, &invalid),
+            no_room
+        );
+        let over = [assistant_message(501, 1)];
+        assert!(threshold_compaction_due(&over, 128_000, 0, &invalid));
+        assert_eq!(
+            threshold_compaction_status(&over, 128_000, 0, &invalid),
+            CompactionStatus {
+                due: true,
+                remaining: 0
+            }
+        );
     }
 
     #[test]

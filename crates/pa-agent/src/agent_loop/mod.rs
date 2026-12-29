@@ -62,6 +62,10 @@ pub type ShouldStopBeforeTurnFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type PollMessagesFn =
     Arc<dyn Fn() -> crate::BoxFut<'static, anyhow::Result<Vec<AgentMessage>>> + Send + Sync>;
 
+/// Offers one already-ready message for a required post-tool request. Must
+/// return immediately; unlike steering, this cannot start another turn.
+pub type ReadyInputFn = Arc<dyn Fn(&Model, ThinkingLevel) -> Option<AgentMessage> + Send + Sync>;
+
 /// Returns continuation messages when the agent would otherwise stop.
 pub type GetContinuationMessagesFn = Arc<
     dyn Fn(
@@ -182,4 +186,5 @@ mod run;
 mod tool_call;
 mod tools;
 
+pub(crate) use entry::run_agent_loop_with_input;
 pub use entry::{run_agent_loop, run_agent_loop_continue};
