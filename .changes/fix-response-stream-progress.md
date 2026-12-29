@@ -1,0 +1,1 @@
+- Fixed Responses streams that kept waiting after completion or stalled during a tool call. Unfinished tool previews no longer run.

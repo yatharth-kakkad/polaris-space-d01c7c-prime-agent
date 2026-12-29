@@ -35,6 +35,51 @@ struct Slot {
     content_index: usize,
 }
 
+/// What the processor actually accepted, not merely the type of the wire frame.
+#[derive(Debug)]
+pub(super) enum ResponseProgress {
+    Ignored,
+    Reasoning { open: bool },
+    Output,
+    ToolPreview(usize),
+    ToolFinal(usize, ToolFinality),
+    IncompleteTool(usize),
+    Terminal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolFinality {
+    Arguments,
+    Item,
+}
+
+// Retain the tolerant preview for diagnostics, but never mark repaired or
+// explicitly incomplete arguments as an executable tool call.
+fn final_arguments(
+    item: &Value,
+    text: &str,
+    index: usize,
+) -> (Map<String, Value>, ResponseProgress) {
+    let Ok(Value::Object(arguments)) = serde_json::from_str(text) else {
+        let preview = parse_streaming_json(Some(text));
+        return (
+            preview.as_object().cloned().unwrap_or_default(),
+            ResponseProgress::IncompleteTool(index),
+        );
+    };
+    let progress = if item
+        .get("status")
+        .is_some_and(|status| status != "completed")
+    {
+        ResponseProgress::IncompleteTool(index)
+    } else if item["type"] == "response.function_call_arguments.done" {
+        ResponseProgress::ToolFinal(index, ToolFinality::Arguments)
+    } else {
+        ResponseProgress::ToolFinal(index, ToolFinality::Item)
+    };
+    (arguments, progress)
+}
+
 /// Incremental Responses stream event processor (port of `processResponsesStream`).
 pub struct ResponsesStreamProcessor<'a> {
     model: &'a Model,
@@ -79,10 +124,40 @@ impl<'a> ResponsesStreamProcessor<'a> {
         }
     }
 
+    // Match the slot handle_event will use, including its fallback for an omitted index.
+    pub(super) fn conflicts_with_tool(
+        &self,
+        output_index: Option<&Value>,
+        update: &Value,
+        item_id_key: &str,
+    ) -> bool {
+        let Some(slot) = output_index
+            .map_or(self.current_output_index, Value::as_u64)
+            .and_then(|index| self.slots.get(&index))
+        else {
+            return false;
+        };
+        let fields = [
+            ("id", item_id_key),
+            ("call_id", "call_id"),
+            ("name", "name"),
+        ];
+        slot.item["type"] == "function_call"
+            && fields.into_iter().any(|(key, update_key)| {
+                let known = slot.item[key].as_str().unwrap_or_default();
+                let supplied = update[update_key].as_str().unwrap_or_default();
+                !known.is_empty() && !supplied.is_empty() && known != supplied
+            })
+    }
+
     /// Process one parsed stream event. Errors mirror the TS thrown `StreamFailureError`s.
     // Long by design: mirrors the provider's stream shape.
     #[allow(clippy::too_many_lines)]
-    pub fn handle_event(&mut self, event: &Value) -> Result<(), ProviderError> {
+    pub(super) fn handle_event(
+        &mut self,
+        event: &Value,
+    ) -> Result<ResponseProgress, ProviderError> {
+        let mut progress = ResponseProgress::Ignored;
         let event_type = event
             .get("type")
             .and_then(|value| value.as_str())
@@ -127,6 +202,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 partial: self.output.clone(),
                             });
                         if let Some(index) = output_index {
+                            progress = ResponseProgress::Reasoning { open: true };
                             self.slots.insert(
                                 index,
                                 Slot {
@@ -138,6 +214,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         }
                     }
                     "message" => {
+                        progress = ResponseProgress::Output;
                         self.output
                             .content
                             .push(AssistantContent::Text(TextContent {
@@ -162,6 +239,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                         }
                     }
                     "function_call" => {
+                        progress = ResponseProgress::ToolPreview(content_index);
                         let call_id = item
                             .get("call_id")
                             .and_then(|value| value.as_str())
@@ -232,6 +310,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("thinking") {
+                        if !delta.is_empty() {
+                            progress = ResponseProgress::Output;
+                        }
                         if let Some(slot) = self.current_slot(output_index) {
                             if let Some(item_obj) = slot.item.as_object_mut() {
                                 let summary = item_obj
@@ -322,6 +403,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("thinking") {
+                        if !delta.is_empty() {
+                            progress = ResponseProgress::Output;
+                        }
                         if let Some(AssistantContent::Thinking(block)) =
                             self.output.content.get_mut(content_index)
                         {
@@ -387,6 +471,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                             }
                         }
                         if append {
+                            if !delta.is_empty() {
+                                progress = ResponseProgress::Output;
+                            }
                             if let Some(AssistantContent::Text(block)) =
                                 self.output.content.get_mut(content_index)
                             {
@@ -433,6 +520,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                             }
                         }
                         if append {
+                            if !delta.is_empty() {
+                                progress = ResponseProgress::Output;
+                            }
                             if let Some(AssistantContent::Text(block)) =
                                 self.output.content.get_mut(content_index)
                             {
@@ -458,6 +548,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("toolCall") {
+                        if !delta.is_empty() {
+                            progress = ResponseProgress::ToolPreview(content_index);
+                        }
                         let mut parsed: Option<Value> = None;
                         if let Some(slot) = self.current_slot(output_index) {
                             parsed = slot.partial_json.append(delta);
@@ -489,19 +582,19 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     .map(|slot| slot.content_index);
                 if let Some(content_index) = content_index {
                     if self.block_kind(content_index) == Some("toolCall") {
-                        let (previous_partial, parsed) = match self.current_slot(output_index) {
-                            Some(slot) => {
-                                let previous = slot.partial_json.text().to_string();
-                                slot.partial_json =
-                                    StreamingJsonAccumulator::new(arguments.to_string());
-                                (previous, parse_streaming_json(Some(arguments)))
-                            }
-                            None => (String::new(), parse_streaming_json(Some(arguments))),
-                        };
+                        let previous_partial =
+                            self.current_slot(output_index)
+                                .map_or_else(String::new, |slot| {
+                                    let previous = slot.partial_json.text().to_string();
+                                    slot.partial_json =
+                                        StreamingJsonAccumulator::new(arguments.to_string());
+                                    previous
+                                });
                         if let Some(AssistantContent::ToolCall(tool_call)) =
                             self.output.content.get_mut(content_index)
                         {
-                            tool_call.arguments = parsed.as_object().cloned().unwrap_or_default();
+                            (tool_call.arguments, progress) =
+                                final_arguments(event, arguments, content_index);
                         }
                         if let Some(delta) = arguments.strip_prefix(&previous_partial) {
                             if !delta.is_empty() {
@@ -536,6 +629,14 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     "reasoning" => {
                         if let Some(content_index) = content_index {
                             if self.block_kind(content_index) == Some("thinking") {
+                                if output_index.is_some() {
+                                    progress = ResponseProgress::Reasoning {
+                                        open: self
+                                            .slots
+                                            .values()
+                                            .any(|slot| slot.item["type"] == "reasoning"),
+                                    };
+                                }
                                 let summary_text = item
                                     .get("summary")
                                     .and_then(|summary| summary.as_array())
@@ -592,6 +693,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                     "message" => {
                         if let Some(content_index) = content_index {
                             if self.block_kind(content_index) == Some("text") {
+                                if output_index.is_some() {
+                                    progress = ResponseProgress::Output;
+                                }
                                 let parts = item
                                     .get("content")
                                     .and_then(Value::as_array)
@@ -634,11 +738,9 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                     .and_then(|value| value.as_str())
                                     .filter(|text| !text.is_empty())
                                     .unwrap_or(&accumulated_arguments);
-                                let arguments = if arguments_text.is_empty() {
-                                    json!({})
-                                } else {
-                                    parse_streaming_json(Some(arguments_text))
-                                };
+                                let (arguments, finality) =
+                                    final_arguments(&item, arguments_text, content_index);
+                                progress = finality;
                                 let call_id = item
                                     .get("call_id")
                                     .and_then(|value| value.as_str())
@@ -654,7 +756,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                         .and_then(|value| value.as_str())
                                         .unwrap_or("")
                                         .to_string(),
-                                    arguments: arguments.as_object().cloned().unwrap_or_default(),
+                                    arguments,
                                     thought_signature: None,
                                     rest: Map::default(),
                                 };
@@ -674,11 +776,11 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                 let arguments_text = item
                                     .get("arguments")
                                     .and_then(|value| value.as_str())
-                                    .unwrap_or("{}");
-                                let arguments = parse_streaming_json(Some(arguments_text))
-                                    .as_object()
-                                    .cloned()
                                     .unwrap_or_default();
+                                let content_index = self.output.content.len();
+                                let (arguments, finality) =
+                                    final_arguments(&item, arguments_text, content_index);
+                                progress = finality;
                                 let call_id = item
                                     .get("call_id")
                                     .and_then(|value| value.as_str())
@@ -700,7 +802,6 @@ impl<'a> ResponsesStreamProcessor<'a> {
                                         thought_signature: None,
                                         rest: Map::default(),
                                     }));
-                                let content_index = self.output.content.len() - 1;
                                 self.writer.push_partial(|| {
                                     let tool_call = match self.output.content.last() {
                                         Some(AssistantContent::ToolCall(tool_call)) => {
@@ -725,6 +826,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 }
             }
             "response.completed" | "response.incomplete" => {
+                progress = ResponseProgress::Terminal;
                 self.saw_terminal_response = true;
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
                 if self.model.provider == "xai" {
@@ -859,7 +961,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
             _ => {}
         }
 
-        Ok(())
+        Ok(progress)
     }
 
     /// Record a terminal response's reported usage on the output message: split the token
