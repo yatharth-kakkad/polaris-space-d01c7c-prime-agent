@@ -153,6 +153,15 @@ impl SessionFile {
         self.persist_entry_at(entry_type, fields, &crate::util::now_iso())
     }
 
+    /// Persist the resolved session override, including an explicit clear.
+    pub(crate) fn persist_subagent_model(&mut self, model: Option<&str>) -> Result<()> {
+        self.persist_entry(
+            "custom",
+            json!({ "customType": "subagent_model_state", "data": { "model": model } }),
+        )?;
+        Ok(())
+    }
+
     /// Durably mark that this session has drawn the Anthropic subscription
     /// ban-risk warning (the once-per-session-lifecycle gate, operator
     /// directive 2026-09-29): append the

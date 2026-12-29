@@ -1,0 +1,1 @@
+- Fixed saved chats losing their subagent model selection when reopened, including changes made before the first prompt.

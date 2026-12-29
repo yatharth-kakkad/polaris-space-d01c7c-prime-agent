@@ -13,6 +13,36 @@ use serde::{Deserialize, Serialize};
 use super::{build_session_context, SessionContext};
 
 const CHUNK_BYTES: usize = 64 * 1024;
+const SUBAGENT_MODEL_STATE: &str = "subagent_model_state";
+
+/// Read a `custom` row's subagent override. Only an explicit null clears a
+/// previous choice; malformed rows leave the previous choice in force.
+#[must_use]
+pub fn parse_subagent_model_state(
+    fields: &serde_json::Value,
+) -> Option<crate::session_engine::turn_boundary::SubagentModelChange> {
+    use crate::session_engine::turn_boundary::SubagentModelChange;
+
+    if fields.get("customType")?.as_str()? != SUBAGENT_MODEL_STATE {
+        return None;
+    }
+    let value = fields.get("data")?.get("model")?;
+    if value.is_null() {
+        return Some(SubagentModelChange::Clear);
+    }
+    let selector = value.as_str()?;
+    if !matches!(selector, "auto" | "inherit") {
+        let (provider, id) = selector.split_once('/')?;
+        if [provider, id]
+            .into_iter()
+            .any(|part| part.is_empty() || part.trim() != part)
+        {
+            return None;
+        }
+    }
+    Some(SubagentModelChange::Set(selector.to_owned()))
+}
+
 /// Actual source read ranges and sidecar bytes for this open.
 #[derive(Default, Clone, Debug)]
 pub struct WindowReadStats {
@@ -385,6 +415,13 @@ impl WindowedSessionStore {
             }
             let on_path = expected.as_deref() == Some(id);
             if on_path {
+                // A model choice belongs to this branch, not the whole file.
+                if window_done
+                    && meta.kind == "custom"
+                    && meta.custom_type.as_deref() == Some(SUBAGENT_MODEL_STATE)
+                {
+                    metadata_entries.push(text.to_owned());
+                }
                 let role = display_role(
                     &meta.kind,
                     meta.message.as_ref().map(|message| message.role.as_str()),
@@ -544,6 +581,9 @@ impl WindowedSessionStore {
             match kind {
                 "session_info" | "session_state" | "git_state" => {
                     latest.insert(kind.to_owned(), index);
+                }
+                "custom" if parse_subagent_model_state(&value).is_some() => {
+                    latest.insert(SUBAGENT_MODEL_STATE.to_owned(), index);
                 }
                 "child_usage_attributed"
                     if value["targetId"]

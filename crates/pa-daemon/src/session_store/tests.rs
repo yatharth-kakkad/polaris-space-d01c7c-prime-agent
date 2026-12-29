@@ -104,6 +104,59 @@ fn bounded_header_treats_an_empty_file_as_headerless() {
     assert!(!is_valid_session_file(&path));
 }
 
+#[cfg(unix)]
+#[test]
+fn subagent_model_follows_the_active_branch_across_compaction() {
+    use pa_core::session_engine::turn_boundary::SubagentModelChange::{Clear, Set};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    let mut session = SessionFile::create("/repo", /*parent_session*/ None, 0);
+    session.set_path(path.clone());
+    assert_eq!(session.persisted_subagent_model(), None);
+    session
+        .persist_subagent_model(Some("provider/org/model"))
+        .unwrap();
+    let chosen = session.leaf_id().unwrap().to_owned();
+    session.persist_subagent_model(/*model*/ None).unwrap();
+    assert_eq!(
+        SessionFile::open(&path).unwrap().persisted_subagent_model(),
+        Some(Clear)
+    );
+
+    // Abandon the clear. The old choice must survive a malformed row, even
+    // when both are outside the retained transcript.
+    session.branch_to(Some(&chosen)).unwrap();
+    let old = session.append_message(&json!({"role":"user", "content":"old", "timestamp":0}));
+    session.append_entry(
+        "custom",
+        json!({"customType":"subagent_model_state", "data":{}}),
+    );
+    let kept = session.append_message(&json!({"role":"user", "content":"kept", "timestamp":1}));
+    session.append_entry(
+        "compaction",
+        json!({"summary":"summary", "firstKeptEntryId":kept, "tokensBefore":10}),
+    );
+    session.rewrite().unwrap();
+
+    let mut window = SessionFile::open_windowed(&path).unwrap();
+    assert!(window.entry(&old).is_none());
+    let expected = Some(Set("provider/org/model".to_owned()));
+    assert_eq!(window.persisted_subagent_model(), expected);
+    assert_eq!(
+        SessionFile::open(&path).unwrap().persisted_subagent_model(),
+        expected
+    );
+    window.persist_subagent_model(/*model*/ None).unwrap();
+    assert_eq!(window.persisted_subagent_model(), Some(Clear));
+    assert_eq!(
+        SessionFile::open_windowed(&path)
+            .unwrap()
+            .persisted_subagent_model(),
+        Some(Clear)
+    );
+}
+
 #[test]
 fn open_folds_captured_child_usage_attributions() {
     let store = SessionFile::open(&captured_attribution_fixture()).unwrap();

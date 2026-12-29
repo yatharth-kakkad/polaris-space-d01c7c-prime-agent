@@ -103,6 +103,8 @@ impl Worker {
     /// engine and children registry, broadcast `session_state`, and return the
     /// updated `subagentModel`.
     pub(crate) async fn handle_set_subagent_model(&self, payload: &Value) -> DaemonResponse {
+        // Resolve and commit against the same session, including during a switch.
+        let _replacement_gate = self.replacement_gate.lock().await;
         if let Err(response) = self.require_created("set_subagent_model") {
             return response;
         }
@@ -193,7 +195,33 @@ impl Worker {
             }
         };
 
-        self.engine.set_subagent_model(resolved.clone());
+        // A successful RPC must survive reopening the chat, even before its
+        // first prompt. Keep the live engine and future children unchanged
+        // if the session file does not accept the setting.
+        let core = std::sync::Arc::clone(&self.core);
+        let engine = std::sync::Arc::clone(&self.engine);
+        let selection = resolved.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            let mut guard = core.lock().unwrap();
+            let store = guard
+                .store
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing session store"))?;
+            store.persist_subagent_model(selection.as_deref())?;
+            engine.set_subagent_model(selection);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result);
+        if let Err(error) = saved {
+            return response_failure(
+                None,
+                "set_subagent_model",
+                &format!("Could not save subagent model: {error}"),
+                None,
+            );
+        }
 
         let session_state_frame = if let Some(agent_engine) = &self.agent_engine {
             let busy = self.core.lock().unwrap().busy;
@@ -345,6 +373,27 @@ mod tests {
             response.error.as_deref(),
             Some("RLM max depth must be a non-negative integer.")
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_subagent_model_write_does_not_change_the_live_selection() {
+        let worker = created_worker().await;
+        let directory = tempfile::tempdir().unwrap();
+        // An existing directory is not an appendable session file.
+        worker
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .as_mut()
+            .unwrap()
+            .set_path(directory.path().to_path_buf());
+        let result = worker
+            .dispatch("set_subagent_model", &json!({"model": "auto"}))
+            .await;
+        assert!(!result.success, "an unrecorded selection was acknowledged");
+        let state = worker.dispatch("get_state", &json!({})).await;
+        assert_eq!(state.data.unwrap()["subagentModel"], Value::Null);
     }
 
     #[tokio::test]

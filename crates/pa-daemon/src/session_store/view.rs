@@ -5,6 +5,7 @@ use super::{
     json, HashMap, MessageWindowScalars, SessionEntry, SessionFile, SessionMessages,
     TranscriptPageRows, Value,
 };
+use pa_core::session_engine::turn_boundary::SubagentModelChange;
 use pa_types::daemon::TranscriptPage;
 
 /// One display-transcript row: its entry id and wire message.
@@ -69,6 +70,30 @@ impl SessionFile {
     #[must_use]
     pub fn anthropic_warning_shown(&self) -> bool {
         self.anthropic_warning_shown
+    }
+
+    /// The newest valid choice on this branch. Absence preserves the settings
+    /// default, whereas an explicit clear overrides it.
+    #[must_use]
+    pub(crate) fn persisted_subagent_model(&self) -> Option<SubagentModelChange> {
+        let read = |entry: &SessionEntry| {
+            if entry.type_ != "custom" {
+                return None;
+            }
+            pa_core::session::window::parse_subagent_model_state(&entry.fields)
+        };
+        self.walk_back(self.branch_leaf())
+            .find_map(|position| read(&self.entries[position]))
+            .or_else(|| {
+                let window = self.window.as_ref()?;
+                // The metadata preceding the retained suffix contains only the
+                // latest on-path choice. A branch bypassing the cut can't use it.
+                let boundary = window.loaded_entries - window.retained_ids.len();
+                if boundary == 0 || !self.on_branch(boundary) {
+                    return None;
+                }
+                self.entries[..boundary].iter().find_map(read)
+            })
     }
 
     /// Latest persisted session plan state along the active branch, falling back

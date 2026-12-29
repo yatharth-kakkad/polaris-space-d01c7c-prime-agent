@@ -19,6 +19,33 @@ fn fixture() -> String {
     rows.into_iter().map(|row| row.to_string() + "\n").collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn subagent_model_prefix_keeps_only_the_latest_valid_choice_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("choice.jsonl");
+    let choice = |id: &str, parent: &str, model: serde_json::Value| json!({"type":"custom", "customType":"subagent_model_state", "id":id, "parentId":parent, "data":{"model":model}});
+    let clear = choice("clear", "auto", json!(null));
+    let rows = [
+        json!({"type":"session", "id":"s", "version":3, "cwd":"/tmp", "timestamp":"now"}),
+        json!({"type":"custom", "id":"start", "parentId":null, "customType":"other"}),
+        choice("auto", "start", json!("auto")),
+        clear.clone(),
+        choice("bad", "clear", json!("provider/")),
+        choice("sibling", "clear", json!("inherit")),
+        json!({"type":"message", "id":"kept", "parentId":"bad", "message":{"role":"user", "content":"hi", "timestamp":0}}),
+        json!({"type":"compaction", "id":"leaf", "parentId":"kept", "summary":"summary", "firstKeptEntryId":"kept", "tokensBefore":1}),
+    ];
+    let body: String = rows.into_iter().map(|row| row.to_string() + "\n").collect();
+    std::fs::write(&path, body).unwrap();
+    let cold = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert_eq!(cold.metadata_entries(), [clear.to_string()]);
+    window_cache::evict_live_snapshot(&path);
+    let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert!(warm.read_stats().cache_hit);
+    assert_eq!(warm.metadata_entries(), cold.metadata_entries());
+}
+
 /// The stats carry the cumulative aggregate, not the raw row.
 #[test]
 fn older_path_stats_fold_child_usage_attributions() {
