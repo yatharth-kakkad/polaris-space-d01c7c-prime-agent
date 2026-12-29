@@ -529,6 +529,12 @@ impl ReplKernelManager {
         }
         let mut frame = request.to_json();
         frame["id"] = json!(request_id);
+        // A newer Python runtime must never send private cancellation
+        // frames to an older host: an unknown event retires that kernel.
+        if execution.namespace_code && !execution.opts.internal && !execution.opts.runtime_bootstrap
+        {
+            frame["collectReceipts"] = json!(true);
+        }
 
         let (mut send_task, stdin_retire) = {
             let writer = lock(&self.inner.child).as_ref().map(|c| c.stdin.clone());

@@ -185,7 +185,12 @@ impl Inner {
             return;
         }
         for execution in executions {
-            lock(&execution.buffers).reuse_blocker = None;
+            let unreceived = {
+                let mut buffers = lock(&execution.buffers);
+                buffers.reuse_blocker = None;
+                std::mem::take(&mut buffers.collect_replies)
+            };
+            drop(unreceived);
             if let Some(tx) = lock(&execution.result_tx).take() {
                 let _ = tx.send(Err(anyhow!("{message}")));
             }
@@ -219,6 +224,7 @@ impl Inner {
         }
         if !buffers.settled {
             buffers.settled = true;
+            let unreceived = std::mem::take(&mut buffers.collect_replies);
             // The execution settled: its watchers exit rather than await a
             // stop signal that will never fire.
             execution.notify_terminated();
@@ -307,6 +313,7 @@ impl Inner {
                 detached: None,
             };
             drop(buffers);
+            drop(unreceived);
             if let Some(tx) = lock(&execution.result_tx).take() {
                 let _ = tx.send(Ok(InternalExecuteResult {
                     result,

@@ -17,6 +17,47 @@ impl Inner {
     pub(crate) fn handle_event(self: &Arc<Self>, frame: KernelEvent) {
         let event = match frame {
             KernelEvent::Standard(event) => event,
+            KernelEvent::CollectReceipt {
+                id,
+                request_id,
+                delivered,
+            } => {
+                use super::host_requests::CollectReply;
+                let Some(cell) = lock(&self.guarded).active_execution(&id) else {
+                    return;
+                };
+                let reply = {
+                    let mut buffers = lock(&cell.buffers);
+                    if buffers.settled || !lock(&self.guarded).holds(&cell) {
+                        return;
+                    }
+                    if delivered
+                        && !matches!(
+                            buffers.collect_replies.get(&request_id),
+                            Some(CollectReply::Sent(_))
+                        )
+                    {
+                        return; // A premature positive is not cancellation.
+                    }
+                    buffers.collect_replies.remove(&request_id)
+                };
+                // Complete before a following done frame lets the parent pick
+                // queued work. Neither run nor drop captured holds under locks.
+                match reply {
+                    Some(CollectReply::Waiting(cancel)) => {
+                        let _ = cancel.send(());
+                    }
+                    Some(CollectReply::Sent(actions))
+                        if delivered && !cell.stop_signal.is_aborted() =>
+                    {
+                        for action in actions {
+                            action();
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             KernelEvent::VerifyExit { id, data } => {
                 // Bind this exit before the next protocol frame (verify_complete).
                 // A detached user cell can still own a live, named probe.

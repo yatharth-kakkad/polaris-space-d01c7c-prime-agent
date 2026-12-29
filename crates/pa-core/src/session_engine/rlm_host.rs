@@ -243,6 +243,22 @@ pub struct RlmCreateSessionRequest {
 /// as a dyn object — the daemon supplies the implementation, pa-core owns the contract.
 pub type RlmHostFuture<T> = std::pin::Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 
+/// Attach an action to delivery of the current `collect` snapshot, not merely
+/// to observing child settlement. Direct native callers receive the snapshot
+/// at return. A kernel request instead confirms successful decoding; a lost
+/// reply drops the action (including any collector holds it owns).
+pub fn on_collect_delivery(action: impl FnOnce() + Send + 'static) {
+    let mut action = Some(action);
+    let _ = crate::kernel::manager::COLLECT_RECEIPTS.try_with(|pending| {
+        if let Some(action) = action.take() {
+            pending.borrow_mut().push(Box::new(action));
+        }
+    });
+    if let Some(action) = action {
+        action();
+    }
+}
+
 /// The child-session machinery the daemon supplies. Sessions without a
 /// host answer with the no-children behavior: empty rosters, explicit
 /// spawn failures, no selector matches.

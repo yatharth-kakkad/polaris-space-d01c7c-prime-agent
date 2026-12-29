@@ -320,6 +320,7 @@ impl Worker {
         let core = SessionCore {
             active_session_id: config.active_session_id.clone(),
             generation: crate::util::new_display_id(),
+            child_notices_after: crate::child_status_notices::next_order(),
             last_event_sequence: 0,
             store: None,
             cwd: String::new(),

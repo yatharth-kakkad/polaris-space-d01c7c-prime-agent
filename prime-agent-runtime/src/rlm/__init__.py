@@ -816,18 +816,30 @@ async def collect(
             f"targets must be None, a target, or a list of targets, got {type(targets).__name__}"
         )
     request: dict[str, Any] = {"targets": selectors, "timeout_ms": timeout_ms}
-    if timeout_ms:
-        from . import repl
+    from . import repl
 
-        if (cell := repl.current_cell_id()) is not None:
-            request["cell"] = cell
+    cell = repl.current_cell_id()
+    if cell is not None and repl._accept_collect_receipts():
+        request.update(cell=cell, acceptReceipt=True)
+    elif cell is not None and timeout_ms > 0:
+        request["cell"] = cell
     if wait_any:
         request["wait_any"] = True
     payload = await host_request("rlm.collect", request)
-    results = payload.get("results")
-    if not isinstance(results, list):
-        raise RuntimeError("rlm.collect returned an invalid results list")
-    return [_child_result_from_payload(entry) for entry in results]
+    token = payload.get("collectReceipt")
+    decoded = False
+    try:
+        results = payload.get("results")
+        if not isinstance(results, list):
+            raise RuntimeError("rlm.collect returned an invalid results list")
+        rows = [_child_result_from_payload(entry) for entry in results]
+        decoded = True
+        return rows
+    finally:
+        # One synchronous frame after the entire list decodes: no extra await
+        # at which cancellation could overtake delivery of the snapshot.
+        if cell is not None and request.get("acceptReceipt") and isinstance(token, str):
+            repl._collect_receipt(cell, token, delivered=decoded)
 
 
 RLM_PROGRESS_NOTE_MAX_LENGTH = 512

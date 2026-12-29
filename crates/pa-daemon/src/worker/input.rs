@@ -8,6 +8,7 @@ use super::{
     QUEUED_INPUT_SUSPENDED,
 };
 
+use pa_core::session_engine::rlm_notices::ChildCompletion;
 use serde_json::Value;
 
 use crate::protocol::{response_failure, DaemonResponse};
@@ -235,11 +236,6 @@ impl Worker {
         } else {
             "follow_up"
         };
-        // These commands are resume sites: an admitted turn with
-        // `wake: "immediate"` resumes the suspension.
-        if !require_busy {
-            self.resume_queued_input();
-        }
         let message = payload
             .get("message")
             .and_then(Value::as_str)
@@ -253,19 +249,26 @@ impl Worker {
         // notice injection rides this command with the one-shot capability.
         // The inbox notice kind carries the same provenance with NO client
         // route (the daemon's inbox paths admit it), so it refuses outright.
+        let mut notice_order = None;
+        let mut completion = None;
+        let mut child_notice = None;
         if let Some(row) = custom_message.as_ref() {
             if crate::child_status_notices::is_reserved_child_status_custom_type(row) {
-                let minted = crate::child_status_notices::consume(
+                let Some(mint) = crate::child_status_notices::take(
                     payload.get("rlmNoticeNonce").and_then(Value::as_str),
-                );
-                if !minted {
+                ) else {
                     return response_failure(
                         None,
                         lane.as_str(),
                         &crate::child_status_notices::reserved_intake_error(),
                         None,
                     );
-                }
+                };
+                notice_order = Some(mint.order);
+                completion = mint
+                    .completion
+                    .filter(|run| crate::child_status_notices::matches_completion(row, run));
+                child_notice = pa_core::session_engine::inbox::child_status_notice_fields(row);
             }
             if crate::worker::is_inbox_notice_custom_type(row) {
                 return response_failure(
@@ -276,112 +279,120 @@ impl Worker {
                 );
             }
         }
-        // The routed lifecycle class: a minted child-status row lands in
-        // the session's durable inbox (class `child-exited`/`child-failed`)
-        // and ONE coalesced wake row replaces the loud follow-up turn —
-        // the same routing the kernel notices and agent messages take. A
-        // disabled inbox, an engine without a store, or a closed session
-        // falls back to the direct lane row below.
-        if let Some(row) = custom_message.as_ref() {
-            if self.route_child_status_notice(row, lane) {
-                let command = if lane == Lane::Steering {
-                    "steer"
-                } else {
-                    "follow_up"
-                };
-                return response_success(None, command, Some(json!({ "queued": true })));
-            }
+        if !require_busy && notice_order.is_none() {
+            self.resume_queued_input();
         }
-        let mut core = self.core.lock().unwrap();
-        if require_busy && (!core.busy || core.queued_input_parked(&self.input_pauses)) {
+        // Skip stale or collected notices before recording a burst arrival,
+        // then recheck under the admission lock after reading routing settings.
+        let skip_notice = |order, core: &super::SessionCore| {
+            !core.created
+                || core.shutdown_requested
+                || order <= core.child_notices_after
+                || completion.as_ref().is_some_and(ChildCompletion::delivered)
+                || self
+                    .agent_engine
+                    .as_deref()
+                    .is_some_and(crate::agent_engine::AgentSessionEngine::session_is_closed)
+        };
+        if notice_order.is_some_and(|order| skip_notice(order, &self.core.lock().unwrap())) {
             return response_success(None, command, Some(json!({ "queued": false })));
         }
-        let images = parse_prompt_images(payload);
-        let item = QueuedItem {
-            priority: if custom_message.is_some() {
-                QueuePriority::Background
-            } else {
-                QueuePriority::Human
-            },
-            preview: None,
-            message: message.to_string(),
-            custom_message,
-            agent_message: None,
-            queue_key: None,
-            admission_id: None,
-            images,
-            done: None,
-            queue_visible: true,
-            policy: TurnPolicy::Queued,
-            forced_batch: false,
-        };
-        match lane {
-            Lane::Steering => enqueue_priority(&mut core.steering, item),
-            Lane::FollowUp => enqueue_priority(&mut core.follow_up, item),
-        }
-        let snapshot = Self::snapshot_locked(&core);
-        drop(core);
-        // The queue-write checkpoint: an undelivered lane is live work. The
-        // operation names are TS's journal strings, so the journals stay
-        // comparable record-for-record.
-        let queued_operation = match lane {
-            Lane::Steering => "steer_queued",
-            Lane::FollowUp => "follow_up_queued",
-        };
-        self.checkpoint_queue(QueueCheckpoint::Admitted {
-            operation: queued_operation,
-        });
-        let _ = self.emit_action_update(&snapshot);
-        self.work_notify.notify_one();
-        response_success(None, command, Some(json!({ "queued": true })))
-    }
-
-    /// Route one minted reserved child-status row into the session inbox
-    /// (the agent-lifecycle notification class) instead of parking its
-    /// full row: the notice becomes one durable inbox entry and one
-    /// coalesced wake row carries the arrival. Answers whether the row
-    /// routed; a non-reserved row, a disabled inbox, an engine without a
-    /// store, or a closed session answers `false` and the caller parks
-    /// the direct lane row.
-    fn route_child_status_notice(&self, row: &Value, lane: Lane) -> bool {
-        if !crate::child_status_notices::is_reserved_child_status_custom_type(row) {
-            return false;
-        }
-        let Some(engine) = self.agent_engine.as_ref() else {
-            return false;
-        };
-        if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir) {
-            return false;
-        }
-        let Some(fields) = pa_core::session_engine::inbox::child_status_notice_fields(row) else {
-            return false;
-        };
-        let Some(inbox) = engine.inbox() else {
-            return false;
-        };
-        let closed_engine = std::sync::Arc::clone(engine);
-        let closed = move || closed_engine.session_is_closed();
-        match admit_inbox_notice(
-            &self.recovery,
-            &self.core,
-            &self.work_notify,
-            &inbox,
-            &self.inbox_arrivals,
-            fields,
-            lane,
-            closed,
-            Some(engine.as_ref()),
-        ) {
-            Ok(_queued) => {
-                // The routed arrival is a lane change like any other: the
-                // refreshed strip must reach the clients (the projection
-                // recomputes under the emission lock so a concurrent read
-                // hook's newer copy is never overwritten).
-                let _ = crate::worker::emit_action_update_fresh(&self.core, &self.events);
-                true
+        let inbox_route = child_notice.and_then(|fields| {
+            let engine = self.agent_engine.as_deref()?;
+            if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &self.config.agent_dir) {
+                return None;
             }
-            Err(_) => false,
+            let inbox = engine.inbox()?;
+            let delay = super::inbox_router::wake_delay(&fields, Some(engine));
+            let allow_inline = crate::agent_inbox::record_arrival_allow_inline(engine);
+            Some((engine, inbox, fields, delay, allow_inline))
+        });
+        // Both routes share the withdrawal's lock. A collection after mint
+        // claim either wins here or retracts the parked row after unlock.
+        let mut core = self.core.lock().unwrap();
+        if notice_order.is_some_and(|order| skip_notice(order, &core)) {
+            return response_success(None, command, Some(json!({ "queued": false })));
         }
+        let routed = if let Some((engine, inbox, fields, delay, allow_inline)) = inbox_route {
+            let admitted = super::admit_inbox_notice_locked_with_route(
+                &mut core,
+                &inbox,
+                &self.inbox_arrivals,
+                fields,
+                delay,
+                allow_inline,
+                lane,
+                || engine.session_is_closed(),
+                Some(engine),
+            );
+            // A retired inbox isn't quota refusal: don't forward the old
+            // run's notice to the replacement session's direct lane.
+            if admitted.is_err() && (engine.session_is_closed() || !engine.is_live_inbox(&inbox)) {
+                return response_success(None, command, Some(json!({ "queued": false })));
+            }
+            admitted.is_ok()
+        } else {
+            false
+        };
+        // A disabled, missing, or full inbox falls back to the direct lane.
+        if !routed {
+            if require_busy && (!core.busy || core.queued_input_parked(&self.input_pauses)) {
+                return response_success(None, command, Some(json!({ "queued": false })));
+            }
+            let images = parse_prompt_images(payload);
+            let item = QueuedItem {
+                priority: if custom_message.is_some() {
+                    QueuePriority::Background
+                } else {
+                    QueuePriority::Human
+                },
+                preview: None,
+                message: message.to_string(),
+                custom_message,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images,
+                done: None,
+                queue_visible: true,
+                policy: TurnPolicy::Queued,
+                forced_batch: false,
+            };
+            match lane {
+                Lane::Steering => enqueue_priority(&mut core.steering, item),
+                Lane::FollowUp => enqueue_priority(&mut core.follow_up, item),
+            }
+        }
+        // Only an admitted child notice resumes suspended input. Do not unlock
+        // and then resume over a later abort or withdrawal.
+        let resume = notice_order.is_some() && !require_busy && !core.recovery_review_required;
+        if resume && core.queued_input_suspended {
+            core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
+            if !core.busy {
+                core.abort_requested = false;
+            }
+        }
+        drop(core);
+        let operation = if routed || lane == Lane::Steering {
+            "steer_queued"
+        } else {
+            "follow_up_queued"
+        };
+        // A collect may have already withdrawn the row. Neither the busy
+        // verdict nor the strip should resurrect it from an earlier snapshot.
+        self.checkpoint_queue(if completion.is_some() {
+            QueueCheckpoint::Settle { operation }
+        } else {
+            QueueCheckpoint::Admitted { operation }
+        });
+        let _ = super::emit_action_update_fresh(&self.core, &self.events);
+        if resume {
+            self.wake_queued_input();
+        } else {
+            self.work_notify.notify_one();
+        }
+        response_success(None, command, Some(json!({ "queued": true })))
     }
 
     /// Agent-to-agent delivery: render the `[agent-message from ...]` prompt and queue

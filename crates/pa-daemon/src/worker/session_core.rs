@@ -27,6 +27,9 @@ pub(super) struct SuppressedInboxReminder {
 pub(crate) struct SessionCore {
     pub(crate) active_session_id: String,
     pub(crate) generation: String,
+    /// Child-status mints must postdate this runtime's creation or last
+    /// replacement. Even the durable session id can survive an in-memory fork.
+    pub(super) child_notices_after: u64,
     pub(crate) last_event_sequence: u64,
     pub(crate) store: Option<SessionFile>,
     pub(crate) cwd: String,
@@ -205,6 +208,7 @@ impl SessionCore {
                 |store| store.session_id().to_string(),
             ),
             generation: String::new(),
+            child_notices_after: crate::child_status_notices::next_order(),
             last_event_sequence: 0,
             store,
             cwd,

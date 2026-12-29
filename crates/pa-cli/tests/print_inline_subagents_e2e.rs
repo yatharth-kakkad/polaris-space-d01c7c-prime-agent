@@ -858,6 +858,59 @@ fn print_inline_subagents_wait_for_a_retasked_child() {
     );
 }
 
+/// Leave the first result uncollected, then collect two more generations of
+/// the same child in one cell. Only the first notice belongs in the next
+/// provider request; extra notices drive extra turns on the faux queue.
+#[test]
+fn print_inline_collect_consumes_only_the_returned_runs() {
+    let lane = lane();
+    let kernel = PrintLane::kernel_python();
+    let cell = r#"
+kid = await rlm.spawn("first task", name="kid")
+row, = await rlm.list_subagents()
+while row.status == "running":
+    row, = await rlm.list_subagents()
+assert row.answer_preview == "first answer"
+for task in ("second", "third"):
+    await agent_message.send(task, receiver_role="child", receiver_name="kid")
+    result, = await rlm.collect(kid, timeout_ms=60000)
+    assert result.settled and result.answer == task + " answer", result
+print("BOTH ANSWERS COLLECTED")
+"#;
+    let script = serde_json::json!({
+        "responses": [
+            { "content": [{ "type": "toolCall", "name": "ipython", "arguments": { "code": cell } }] },
+            "PARENT DONE",
+            "EXTRA TURN",
+        ],
+        "repeatLastResponse": true,
+        "children": { "kid": { "responses": ["first answer", "second answer", "third answer"] } },
+    });
+    let (stdout, stderr, code) = lane.run(&["-p", "delegate three tasks"], &script, &kernel, &[]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let entries = PrintLane::entries(&lane.parent_session_file());
+    assert!(
+        entries.iter().any(|entry| {
+            entry["message"]["role"] == "toolResult"
+                && entry["message"]["content"]
+                    .to_string()
+                    .contains("BOTH ANSWERS COLLECTED")
+        }),
+        "{entries:?}"
+    );
+    let turns = entries
+        .iter()
+        .filter(|entry| entry["message"]["role"] == "assistant")
+        .count();
+    let notices: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["customType"] == "rlm_child_terminal_notice")
+        .map(|entry| entry["details"]["lastAssistantTextPreview"].as_str())
+        .collect();
+    assert_eq!((turns, notices), (2, vec![Some("first answer")]));
+    assert_eq!(stdout.trim_end(), "PARENT DONE");
+}
+
 /// A child whose task turn dies on a provider error settles FAILED, not
 /// done: the parent reads the failure row (never a completed-without-
 /// reply notice), and a re-tasked child that succeeds collects `done`

@@ -159,8 +159,9 @@ class _Command:
 
 
 class _CellExecution:
-    def __init__(self, *, capture_output: bool = True) -> None:
+    def __init__(self, *, capture_output: bool = True, collect_receipts: bool = False) -> None:
         self.finished = asyncio.Event()
+        self.collect_receipts = collect_receipts
         self.owner: asyncio.Task[Any] | None = None
         self._capture_output = capture_output
         self._out_lock = threading.Lock()
@@ -541,6 +542,15 @@ def _admit_beside_sync_cell(req: dict[str, Any], queue: asyncio.Queue[dict[str, 
     _loop.call_soon_threadsafe(queue.put_nowait, req)
 
 
+def _accept_collect_receipts() -> bool:
+    execution = _current_cell_execution.get()
+    return execution is not None and execution.collect_receipts and not execution.finished.is_set()
+
+
+def _collect_receipt(cell: str, request: str, *, delivered: bool) -> None:
+    _send({"event": "collect_receipt", "id": cell, "requestId": request, "delivered": delivered})
+
+
 async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     """Send one typed request to the host and await its raw reply dict."""
     if _loop is None:
@@ -555,7 +565,19 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     _pending_host[rid] = future
     try:
         _send({"event": "host_request", "id": rid, "data": data})
-        return await future
+        reply = await future
+        if data.get("type") == "rlm.collect" and isinstance(body := reply.get("result"), dict):
+            # Never let a response claim delivery of a different request.
+            if body.get("collectReceipt") != rid:
+                body.pop("collectReceipt", None)
+        return reply
+    except asyncio.CancelledError:
+        # A timed-out gather may leave its creating cell alive. Explicitly
+        # release the pending collection instead of holding notices until done.
+        if data.get("type") == "rlm.collect" and data.get("acceptReceipt") and _accept_collect_receipts():
+            if cell := current_cell_id():
+                _collect_receipt(cell, rid, delivered=False)
+        raise
     finally:
         _pending_host.pop(rid, None)
 
@@ -1155,7 +1177,9 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
         max_output_chars = raw_cap
     else:
         max_output_chars = _DEFAULT_MAX_OUTPUT_CHARS
-    execution = _CellExecution(capture_output=not runtime_bootstrap)
+    execution = _CellExecution(
+        capture_output=not runtime_bootstrap, collect_receipts=req.get("collectReceipts") is True,
+    )
     cell_token = _current_cell.set(cell_id)
     execution_token = _current_cell_execution.set(execution)
     suppress_token = file_guard.enter_suppress() if runtime_bootstrap else None

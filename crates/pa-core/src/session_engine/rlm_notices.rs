@@ -6,10 +6,85 @@ use super::agent_messaging::sanitize_message_header_value;
 use pa_types::ai::UserContent;
 use pa_types::session::CustomMessage;
 use serde_json::json;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub use pa_types::inbox_notice::{
     RLM_CHILD_FAILURE_CUSTOM_TYPE, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE,
 };
+
+/// Identity of one completed run, never a session name or a preview. The
+/// receipt travels only with the no-reply notice and that run's collect row.
+#[derive(Clone, Debug)]
+pub struct ChildCompletion(Arc<Completion>);
+
+#[derive(Debug)]
+struct Completion {
+    child_id: String,
+    run_id: String,
+    delivered: AtomicBool,
+}
+
+impl ChildCompletion {
+    #[must_use]
+    pub fn new(child_id: &str) -> Self {
+        Self(Arc::new(Completion {
+            child_id: child_id.to_owned(),
+            run_id: uuid::Uuid::new_v4().simple().to_string(),
+            delivered: AtomicBool::new(false),
+        }))
+    }
+
+    #[must_use]
+    pub fn child_id(&self) -> &str {
+        &self.0.child_id
+    }
+
+    #[must_use]
+    pub fn run_id(&self) -> &str {
+        &self.0.run_id
+    }
+
+    pub fn tag(&self, row: &mut CustomMessage) {
+        if row.custom_type != RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE {
+            return;
+        }
+        if let Some(details) = row
+            .details
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            if details.get("kind").and_then(serde_json::Value::as_str)
+                == Some("completed_without_reply")
+                && details.get("childId").and_then(serde_json::Value::as_str)
+                    == Some(self.child_id())
+            {
+                details.insert("runId".into(), json!(self.run_id()));
+            }
+        }
+    }
+
+    /// `child-exited` also carries cancellations. Only a typed, exact match can retire.
+    #[must_use]
+    pub fn matches(&self, details: &serde_json::Map<String, serde_json::Value>) -> bool {
+        details.get("kind").and_then(serde_json::Value::as_str) == Some("completed_without_reply")
+            && details.get("childId").and_then(serde_json::Value::as_str) == Some(self.child_id())
+            && details.get("runId").and_then(serde_json::Value::as_str) == Some(self.run_id())
+    }
+
+    /// Only the first confirmed delivery has to sweep pending notifications.
+    #[must_use]
+    pub fn mark_delivered(&self) -> bool {
+        !self.0.delivered.swap(true, Ordering::AcqRel)
+    }
+
+    #[must_use]
+    pub fn delivered(&self) -> bool {
+        self.0.delivered.load(Ordering::Acquire)
+    }
+}
 
 /// How a child run ended without an explicit reply (TS
 /// `RlmChildTerminalNoticeDetails`).

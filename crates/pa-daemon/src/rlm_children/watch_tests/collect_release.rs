@@ -1,6 +1,113 @@
 use super::*;
 
 #[tokio::test]
+async fn active_collect_keeps_the_notice_for_missing_or_partial_answers() {
+    let oversized = "é".repeat(ANSWER_TEXT_MAX_CHARS + 1);
+    for (stop, text) in [
+        (StopReason::Stop, ""),
+        (StopReason::Stop, "   "),
+        (StopReason::Aborted, "unfinished"),
+        (StopReason::Length, "cut short"),
+        (StopReason::Stop, oversized.as_str()),
+    ] {
+        let (result, notice) = collect_final_turn(stop, text).await;
+        assert_eq!((result.status, result.settled), ("done", true));
+        assert_eq!(
+            result.answer_text,
+            (!text.is_empty()).then(|| cap_text(text, ANSWER_TEXT_MAX_CHARS))
+        );
+        let notice = notice.expect("collect did not deliver a complete answer");
+        let details = &notice["customMessage"]["details"];
+        assert_eq!(details["kind"], "completed_without_reply");
+        assert_eq!(details["childId"], result.rlm_child_id);
+        assert!(details.get("runId").is_none());
+    }
+}
+
+#[tokio::test]
+async fn active_collect_keeps_a_failure_notice_even_with_answer_text() {
+    let (result, notice) = collect_final_turn(StopReason::Error, "partial answer").await;
+    assert_eq!((result.status, result.settled), ("error", true));
+    assert_eq!(result.answer_text.as_deref(), Some("partial answer"));
+    assert_failure_row(
+        &notice.expect("failure must still reach the parent"),
+        &result.rlm_child_id,
+        result.error.as_deref().expect("failure reason"),
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_parked_collect_releases_the_child_exit_notice() {
+    let (follow_up_tx, mut follow_up_rx) = mpsc::unbounded_channel();
+    let (sessions, _kill_rx) = sessions_with_fake_supervisor(
+        follow_up_tx,
+        0,
+        FakeKill::Success,
+        FakeChild::LeavesBeforeAnswerCapture,
+    )
+    .await;
+    let handle = spawn_child(&sessions).await;
+    let verdict = sessions.settle_notified();
+    let mut collect = sessions.collect(
+        vec![handle.rlm_child_id.clone()],
+        60_000,
+        /*wait_any*/ true,
+    );
+    // Register the waiter, then deliberately never poll it to delivery.
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    tokio::time::timeout(Duration::from_secs(10), verdict)
+        .await
+        .expect("watcher wakes wait_any before waiting for delivery");
+    assert!(follow_up_rx.try_recv().is_err(), "notice is still held");
+    drop(collect);
+
+    let notice = settled_follow_up(&sessions, follow_up_rx)
+        .await
+        .expect("undelivered answer still wakes the parent");
+    let details = &notice["customMessage"]["details"];
+    assert_eq!(details["kind"], "completed_without_reply");
+    assert_eq!(details["childId"], handle.rlm_child_id);
+    assert!(details["runId"].as_str().is_some_and(|id| !id.is_empty()));
+}
+
+#[tokio::test]
+async fn an_idle_read_from_a_refused_cancellation_cannot_settle_the_restored_run() {
+    let (sessions, _) = sessions_with_independent_children(vec![], &[]).await;
+    push_flagged_child(&sessions, "sub-a", "done-a").await;
+    let record = sessions.inner.children.lock().await[0].clone();
+    let gate = {
+        let mut row = record.lock().await;
+        assert!(row.run.apply(RunEvent::Cancel { reason: None }));
+        Arc::clone(&row.direct_observation)
+    };
+    // Park this observation after it snapshots the cancelled generation.
+    let blocked = gate.lock().await;
+    let refresh = sessions.inner.refresh_record(&record);
+    tokio::pin!(refresh);
+    assert!(futures::poll!(refresh.as_mut()).is_pending());
+    {
+        let mut row = record.lock().await;
+        row.answer_text = Some("provisional".into());
+        row.answer_preview = row.answer_text.clone();
+        row.answer_captured = true;
+        row.restore_after_refusal();
+        assert!(row.answer_text.is_none() && row.answer_preview.is_none());
+    }
+    drop(blocked);
+    refresh.await;
+    {
+        let row = record.lock().await;
+        assert!(row.run.is_running() && !row.answer_captured);
+    }
+    let rows = sessions.collect(vec![], 1000, false).await.unwrap();
+    assert_eq!(rows[0].status, "done");
+    assert_eq!(
+        rows[0].answer_text.as_deref(),
+        Some("the child final answer")
+    );
+}
+
+#[tokio::test]
 async fn collect_wait_all_bounds_worker_reads_and_reuses_a_captured_answer() {
     let (sessions, stall_reads) = sessions_with_independent_children(vec![], &["stall-b"]).await;
     push_flagged_child(&sessions, "sub-a", "done-a").await;
@@ -515,6 +622,7 @@ async fn a_blocking_collect_timeout_keeps_an_unadmitted_child_unsettled() {
         ..FakePeerGate::default()
     });
     let child_subagents = Arc::new(FakeChildSubagents {
+        final_turn: Some((StopReason::Stop, "the child final answer".to_owned())),
         prompt_gate: Some(Arc::clone(&gate)),
         ..FakeChildSubagents::default()
     });
@@ -551,8 +659,11 @@ async fn a_blocking_collect_timeout_keeps_an_unadmitted_child_unsettled() {
     );
 
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), follow_up_rx.recv())
+    let notice = tokio::time::timeout(Duration::from_secs(10), follow_up_rx.recv())
         .await
         .expect("the detached prompt owner still completes after collect times out")
         .expect("follow_up channel stays open");
+    let details = &notice["customMessage"]["details"];
+    assert_eq!(details["kind"], "completed_without_reply");
+    assert_eq!(details["childId"], handle.rlm_child_id);
 }
