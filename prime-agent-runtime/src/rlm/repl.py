@@ -379,7 +379,7 @@ _mcp_status_tasks: "set[asyncio.Task[None]]" = set()
 _interrupt_lock = threading.Lock()
 _inflight: set[str] = set()
 _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
-# Requests whose interrupt the SIGINT handler delivers. A set, not one slot:
+# Requests awaiting delivery by the SIGINT handler. A set, not one slot:
 # the host stops every running cell at once, and SIGINTs sent before the
 # handler runs coalesce into one handler call.
 _sigint_targets: set[str] = set()
@@ -976,9 +976,12 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
     # Handler runs in the main (loop) thread: current_task is whose step the signal interrupted.
     running = asyncio.current_task(_loop) if _loop is not None else None
     raise_now = False
-    # No lock (the main thread may hold it): the lookup by target id drops a
-    # SIGINT delayed past its request's finish, so it cannot hit a later cell.
+    # No lock (the main thread may hold it). A nested SIGINT can raise through
+    # this handler, so leave each target pending until delivery. Never clear
+    # the whole set: the reader may have added more targets in the meantime.
     for target in tuple(_sigint_targets):
+        if target not in _sigint_targets:
+            continue  # A nested handler consumed this snapshot entry.
         task = _active.get(target)
         if task is None or task.done():
             if task is not None:
@@ -989,14 +992,20 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
             elif target == _finishing_rid:
                 # Post-run repr/drain is synchronous main-thread work: raise into it.
                 raise_now = True
+            _sigint_targets.discard(target)
             continue
         _interrupted.add(target)
         if running is task:
             # The active request's own step (sync bytecode or an EINTR-woken syscall): raise into it.
             raise_now = True
+            _sigint_targets.discard(target)
+            continue
+        # A nested handler can also deliver this target during task.done().
+        if target not in _sigint_targets:
             continue
         # Loop idle in select() or another task mid-step: cancel the active task (same thread, safe).
         task.cancel()
+        _sigint_targets.discard(target)
         if (
             running is not None
             and running is not _serve_task
@@ -1080,8 +1089,8 @@ def _finish_locked(rid: str) -> None:
     # have no cancellable post-run work); it must never hit the next request.
     _handoff_interrupted.discard(rid)
     _interrupted.discard(rid)
-    # The target dies with its request: a later request reusing this id must
-    # not match a stale target when a delayed/external SIGINT arrives.
+    # Drop any undelivered target (e.g. SIGINT parked during a state commit)
+    # so a delayed signal cannot interrupt a later request reusing this id.
     _sigint_targets.discard(rid)
     _inflight.discard(rid)
     _pending_interrupts["ids"].discard(rid)
