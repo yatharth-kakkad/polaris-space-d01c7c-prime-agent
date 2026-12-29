@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt as _;
 use pa_core::kernel::normalize_requested_rlm_subagent_session_name;
+use pa_core::kernel::rlm_runtime::normalize_requested_rlm_root_session_name;
+use pa_core::session_engine::agent_messaging::assert_direct_agent_message_target;
 use pa_core::session_engine::rlm_host::{on_collect_delivery, RlmSpawnKind};
 
 use super::retirement::{Retirement, RetirementEvent, RetirementIntent};
@@ -152,6 +154,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 request.name.as_deref(),
                 "rlm.spawn",
             )?;
+            if let Some(name) = &requested_name {
+                assert_direct_agent_message_target(name)?;
+            }
             let child_id = format!("sub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
             let name = requested_name.unwrap_or_else(|| {
                 create_default_rlm_subagent_session_name(&request.prompt, &child_id)
@@ -528,6 +533,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
     ) -> RlmHostFuture<RlmCreateSessionHandle> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
+            let normalized_name = normalize_requested_rlm_root_session_name(
+                request.name.as_deref(),
+                "rlm.create_session",
+            )?;
+            if let Some(name) = &normalized_name {
+                assert_direct_agent_message_target(name)?;
+            }
             let identity = this.identity.lock().expect("identity lock").clone();
             if identity.rlm_depth != 0 {
                 bail!("rlm.create_session is available only from a depth-0 session");
@@ -555,14 +567,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 &model,
             );
             let thinking = clamped_thinking.as_deref();
-            // Enforce the same 1–3 word, max-36-char title contract used for
-            // untitled chat auto-titles and handoff sessions; omit if blank so
-            // auto-title names the chat cleanly.
-            let normalized_name = request
-                .name
-                .as_deref()
-                .and_then(pa_core::session_engine::auto_title::sanitize_auto_title)
-                .filter(|name| !name.eq_ignore_ascii_case("all"));
             let created = this
                 .launch_child(
                     "root",
@@ -1133,8 +1137,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 normalize_requested_rlm_subagent_session_name(Some(&name), "rlm.rename")?
                     .context("rlm.rename requires a name")?
             } else {
-                name
+                normalize_requested_rlm_root_session_name(Some(&name), "rlm.rename")?
+                    .context("rlm.rename requires a name")?
             };
+            assert_direct_agent_message_target(&name)?;
             // Serialize the daemon command and parent-side record update
             // against another rename or delete of this child.
             let rename_lock = if let Some(record) = &record {

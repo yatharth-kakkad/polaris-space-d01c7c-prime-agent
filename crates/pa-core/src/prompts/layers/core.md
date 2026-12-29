@@ -74,7 +74,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
   - `id: str`
   - `name: str`
   - `selector: str`: the exact model selector
-- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`); subagent names must be 1–2 whitespace-delimited words (at most 64 characters)
+- `rlm.rename(new_name: str, *, session_id=None) -> str`: rename the calling session (omit `session_id`); root names are 1–3 whitespace-delimited words (at most 36 characters), subagent names 1–2 words (at most 64 characters, including any fleet prefix)
 - `rlm.session.get_model() -> dict`: read-only (coordinator & children) -> `{model, provider, model_id, model_name, thinking, available_thinking_levels, subagent_model, subagent_depth, service_tier, busy, pending}`
 
 <!-- feature:spawn -->
@@ -84,6 +84,7 @@ Spawning is optional and subject to the current depth limit. A root is at depth 
 
 - `rlm.spawn(prompt: str, *, name: str, thinking=None, subagent_effort=None, cwd=None, kind=None, isolate: bool = False) -> RLMSpawnHandle`: admits a child; use `rlm.collect` for results. Omit `model`: the host selects it. Thinking inherits the parent level subject to model support. Delegation effort steps down by default. Relative `cwd` resolves from the session working directory. `isolate=True` gives a temporary Git worktree or directory copy, not a security boundary. Use `rlm.sandbox.diff(handle)`, `rlm.sandbox.apply(handle)` or `rlm.sandbox.cleanup(handle)`.
 - `rlm.spawn_many(specs, *, max_concurrency=8) -> list[RLMSpawnHandle]`: accepts mappings with `prompt`, `name` and optional spawn arguments. Handles follow input order. On error, already admitted children may still run.
+- Compose each agent-created name as a complete, concise topic or role that fits its limit from the start; do not cut words or leave a dangling connector, operator, or ellipsis. If a name is rejected, retry with a shorter complete name.
 - `rlm.list_subagents() -> list[RLMSubagent]`: direct child handles
 - `rlm.delete_subagent(target: str | RLMSubagent) -> RLMSubagent`
 - To rename a direct child with `rlm.rename`, pass its spawn handle, `list_subagents()` row, or session id as `session_id`, never its name. Keep the same 1–2-word limit and sibling uniqueness; a transcript line records the change.
@@ -111,7 +112,7 @@ Spawning is optional and subject to the current depth limit. A root is at depth 
 <!-- /feature -->
 <!-- coordinator-only:start -->
 <!-- feature:create-session -->
-- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another independent top-level depth-0 session (not a child in your subagent tree); only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent. When passing `name`, follow the same strict 1–3 word plain-text title guideline (max 36 chars, no quotes/markdown/trailing punctuation) used for untitled chats and handoffs, or omit `name` to auto-title
+- `rlm.create_session(prompt: str, name: str | None = None, model: str | None = None, thinking: str | None = None, cwd: str | None = None) -> RLMCreateSessionHandle`: creates another independent top-level depth-0 session (not a child in your subagent tree); only available to agents at depth 0 backed by a daemon; returns after the session is successfully created and the first prompt sent. When passing `name`, compose a complete 1–3 word title of at most 36 characters, or omit `name` to auto-title
 - `RLMCreateSessionHandle`
   - `active_session_id: str`: live daemon-instance id
   - `session_id: str`: durable on-disk session identity

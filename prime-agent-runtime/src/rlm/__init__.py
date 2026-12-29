@@ -316,14 +316,97 @@ def _validate_spawn_model(model: str | None, kind: str | None) -> None:
     )
 
 
-def _validate_subagent_name(name: str, *, operation: str, index: int | None = None) -> None:
+def _is_complete_title(name: str) -> bool:
+    """Match the host's structural title check without applying a length budget."""
+    name = name.strip()
+    if not any(char.isalnum() for char in name) or "..." in name or "…" in name:
+        return False
+
+    brackets: list[str] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    double_quote = False
+    backtick = False
+    smart_quote = False
+    for char in name:
+        if char in "([{":
+            brackets.append(char)
+        elif char in pairs:
+            if not brackets or brackets.pop() != pairs[char]:
+                return False
+        if char == '"':
+            double_quote = not double_quote
+        elif char == "`":
+            backtick = not backtick
+        elif char == "“":
+            if smart_quote:
+                return False
+            smart_quote = True
+        elif char == "”":
+            if not smart_quote:
+                return False
+            smart_quote = False
+    if brackets or double_quote or backtick or smart_quote:
+        return False
+
+    end = name
+    while True:
+        before = end
+        end = end.rstrip(')]}"`”!?').rstrip()
+        if end.endswith(".."):
+            return False
+        if end.endswith("."):
+            end = end[:-1].rstrip()
+        if end == before:
+            break
+    if not end or end[-1] in "&/\\|=-–—:;,":
+        return False
+    if end[-1] in "+#<>*^~":
+        stem = end.rstrip("+#<>*^~")
+        if not stem or stem[-1].isspace():
+            return False
+
+    word = end.split()[-1].lstrip('([{"`“')
+    if word.isascii() and word.lower() in {"and", "or", "but", "of", "to", "for", "with", "from"}:
+        return len(name.split()) == 1 and word.isupper()
+    return True
+
+
+def _validate_agent_name(
+    name: str,
+    *,
+    operation: str,
+    max_chars: int,
+    max_words: int,
+    label: str = "name",
+    index: int | None = None,
+) -> None:
+    prefix = f"specs[{index}] " if index is not None else ""
     if not isinstance(name, str) or not name.strip():
-        raise TypeError(f"{operation} name must be a non-empty str")
-    if len(name.strip()) > 64:
-        raise RuntimeError(f"{operation} name must be at most 64 characters")
-    if len(name.split()) > 2:
-        prefix = f"specs[{index}] " if index is not None else ""
-        raise ValueError(f"{prefix}{operation} subagent name must be 1–2 words (whitespace-delimited)")
+        raise TypeError(f"{prefix}{operation} name must be a non-empty str")
+    if len(name.strip()) > max_chars:
+        raise RuntimeError(
+            f"{prefix}{operation} name must be at most {max_chars} characters; "
+            "compose a shorter complete name"
+        )
+    if len(name.split()) > max_words:
+        raise ValueError(
+            f"{prefix}{operation} {label} must be 1–{max_words} words (whitespace-delimited); "
+            "compose a shorter complete name"
+        )
+    if not _is_complete_title(name):
+        raise ValueError(
+            f"{prefix}{operation} name must be complete: balance brackets and quotes, and avoid "
+            "punctuation-only text, dangling connectors or operators, and ellipses; compose a shorter "
+            "complete name without cutting words"
+        )
+    if name.strip().lower() in {"all", "broadcast"}:
+        raise ValueError(f"{prefix}{operation} name is reserved for broadcast; choose another name")
+
+
+def _validate_subagent_name(name: str, *, operation: str, index: int | None = None) -> None:
+    _validate_agent_name(
+        name, operation=operation, max_chars=64, max_words=2, label="subagent name", index=index
+    )
 
 
 async def spawn(
@@ -339,8 +422,8 @@ async def spawn(
 ) -> RLMSpawnHandle:
     """Spawn a recursive Prime Agent child and return once its task is admitted.
 
-    ``name`` is required, must contain 1–2 whitespace-delimited words and be at
-    most 64 characters after trimming, and must be unique among siblings.
+    ``name`` is required, must be complete, contain 1–2 whitespace-delimited
+    words and be at most 64 characters after trimming, and be unique among siblings.
     Omit ``model``. The host uses session settings; ``handle.model`` reports its selection.
     ``thinking`` defaults to the parent level, subject to the selected model's support.
     ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
@@ -477,9 +560,9 @@ async def spawn_many(
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
     optional ``thinking``, ``subagent_effort``, ``cwd``, ``kind`` or ``isolate``.
     Omit ``model`` in every spec: the host selects each child's model.
-    Each spec's shape, 1–2-word and 64-character name limits, and batch
-    name uniqueness are validated before the first spawn runs; remaining
-    checks — thinking levels, other name policy, and live sibling collisions —
+    Each spec's shape, name completeness, 1–2-word and 64-character limits,
+    and batch name uniqueness are validated before the first spawn runs; remaining
+    checks — thinking levels and live sibling collisions —
     are validated by the host and surface from the individual ``spawn`` calls. At most
     ``max_concurrency`` spawns are in flight at once, the returned handles
     keep input order. On failure, pending admissions are cancelled. Already
@@ -580,6 +663,7 @@ async def create_session(
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
     kwargs: dict[str, Any] = {}
     if name is not None:
+        _validate_agent_name(name, operation="rlm.create_session", max_chars=36, max_words=3)
         kwargs["name"] = name
     if model is not None:
         kwargs["model"] = model
@@ -1005,17 +1089,21 @@ async def rename(new_name: str, *, session_id: str | RLMSpawnHandle | RLMSubagen
     Omitting ``session_id`` or supplying the caller's own session id renames
     the current session. A spawn handle, a ``list_subagents()`` row, or a
     session id string can select a direct child; child names are not selectors.
-    Direct-child names must have 1–2 whitespace-delimited words, be at most 64
-    characters after trimming, and be unique among siblings. The renamed
-    session sees a transcript notice.
+    Names must be complete. Root names have 1–3 words and at most 36 characters;
+    child names have 1–2 words and at most 64 characters after trimming and must
+    be unique among siblings. The renamed session sees a transcript notice.
     """
     if not isinstance(new_name, str):
         raise TypeError(f"new_name must be str, got {type(new_name).__name__}")
+    if isinstance(session_id, (RLMSpawnHandle, RLMSubagent)):
+        _validate_subagent_name(new_name, operation="rlm.rename")
+    else:
+        # A string selector or self-rename can refer to a root or a child. The
+        # host applies the tighter target-specific budget after resolving it.
+        _validate_agent_name(new_name, operation="rlm.rename", max_chars=64, max_words=3)
     payload: dict[str, Any] = {"name": new_name}
     if session_id is not None:
         payload["session_id"] = _collect_target_selector(session_id, "session_id")
-        if isinstance(session_id, (RLMSpawnHandle, RLMSubagent)):
-            _validate_subagent_name(new_name, operation="rlm.rename")
     reply = await host_request("rlm.rename", payload)
     name = reply.get("name")
     if not isinstance(name, str):

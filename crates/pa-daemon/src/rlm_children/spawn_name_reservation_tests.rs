@@ -183,6 +183,34 @@ async fn typed_spawn_rejects_a_three_word_name_before_admission() {
     assert!(create_seen_rx.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn typed_create_and_rename_reject_invalid_names_before_supervisor_commands() {
+    let (create_seen_tx, mut create_seen_rx) = mpsc::unbounded_channel();
+    let (_, verdict_rx) = mpsc::unbounded_channel();
+    let (rename_seen_tx, mut rename_seen_rx) = mpsc::unbounded_channel();
+    let sessions =
+        sessions_with_gated_supervisor(create_seen_tx, verdict_rx, rename_seen_tx, None).await;
+
+    let too_long = "é".repeat(37);
+    for name in ["Storage &", "one two three four", too_long.as_str()] {
+        let error = sessions
+            .create_session(RlmCreateSessionRequest {
+                prompt: "start".into(),
+                name: Some(name.into()),
+                model: None,
+                thinking: None,
+                cwd: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("complete"), "{error}");
+        let error = sessions.rename(name.into(), None).await.unwrap_err();
+        assert!(error.to_string().contains("complete"), "{error}");
+    }
+    assert!(create_seen_rx.try_recv().is_err());
+    assert!(rename_seen_rx.try_recv().is_err());
+}
+
 /// The reservation lifecycle: the name is held across the parked admission — a racing same-name
 /// spawn fails closed — and freed at the settle, after which the live registry owns the name.
 #[tokio::test]
