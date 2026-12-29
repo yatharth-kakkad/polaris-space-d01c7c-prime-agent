@@ -1,6 +1,100 @@
 //! The streaming tests (prompt content, live assistant updates, the final message).
 use super::*;
 
+#[test]
+fn failed_batch_append_stops_the_provider_before_dispatch() {
+    use pa_agent::agent::{Agent, AgentOptions};
+    use pa_core::session_engine::{
+        engine::create_session, provider_adapter::real_stream_fn, AgentSession,
+    };
+
+    let script = json!({"responses": ["control reply", "must not run"]});
+    let (engine, dir) = faux_engine_with_settings(&script, 0);
+    let parsed = pa_ai::faux::script::parse_faux_script(&script).unwrap();
+    let provider = pa_ai::faux::script::register_faux_provider_from_script(&parsed);
+    let model = provider.get_model();
+    engine.faux_model.set(model.clone()).unwrap();
+    // Use the direct adapter and the agent's default conversion. Neither yields
+    // to settings/auth I/O, so the provider can start in the same poll that
+    // emits the user rows. An incidental yield must not be our write barrier.
+    engine.runtime.block_on(async {
+        let stream = real_stream_fn(/*api_key*/ None, model.clone());
+        let mut core = create_session(SessionEngineConfig {
+            cwd: dir.path().to_owned(),
+            agent_dir: dir.path().join("agent"),
+            model: json_round_trip(&model),
+            stream_fn: Some(Arc::clone(&stream)),
+            prewarm_ipython_kernel: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let agent = Arc::new(Agent::new(AgentOptions {
+            stream_fn: Some(stream),
+            ..Default::default()
+        }));
+        core.session = AgentSession::from_session_arc(
+            agent,
+            core.session.shared_persistence(),
+            Vec::new(),
+            /*harness_digest*/ None,
+        )
+        .await
+        .unwrap();
+        *engine.session.lock().await = Some(Arc::new(core));
+    });
+    let mut control = Vec::new();
+    admit(&engine, "control".to_string(), &mut control);
+    assert_eq!(control.last(), Some(&EngineEvent::Done(Ok(()))));
+    assert_eq!(provider.call_count(), 1);
+
+    let mut store = crate::session_store::SessionFile::create(
+        &dir.path().to_string_lossy(),
+        /*parent_session*/ None,
+        0,
+    );
+    store.set_path(dir.path().join("session.jsonl"));
+    let mut writes = Vec::new();
+    let mut last = None;
+    engine.run_prompt(
+        1,
+        PromptRequest {
+            message: "first".to_string(),
+            batch: vec![crate::engine::PromptBatchRow {
+                text: "second".to_string(),
+                images: Vec::new(),
+            }],
+            images: Vec::new(),
+            source: "user".to_string(),
+            agent_message_id: None,
+            custom_message: None,
+        },
+        &|| false,
+        &mut |event| {
+            if let EngineEvent::UserMessage(message) = event {
+                if !writes.is_empty() {
+                    store.set_path(dir.path().to_owned()); // A directory cannot accept the append.
+                }
+                let saved = store
+                    .persist_entry("message", json!({ "message": message }))
+                    .is_ok();
+                writes.push(saved);
+                return saved;
+            }
+            last = Some(event);
+            true
+        },
+    );
+    provider.unregister();
+    assert_eq!(writes, [true, false]);
+    assert_eq!(
+        provider.call_count(),
+        1,
+        "only the control reached the provider"
+    );
+    assert_eq!(last, Some(EngineEvent::DoneAborted));
+}
+
 /// Admitted images ride as multimodal blocks after the text.
 #[test]
 fn prompt_images_ride_the_user_message_content() {

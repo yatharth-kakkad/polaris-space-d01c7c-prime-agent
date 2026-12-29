@@ -8,7 +8,8 @@ use super::{
     WorkerRecoveryJournal, AGENT_MESSAGE_SOURCE, AUTONOMOUS_QUEUE_KEY,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Lane {
     Steering,
     FollowUp,
@@ -232,6 +233,14 @@ pub(crate) fn parse_prompt_images(payload: &Value) -> Vec<pa_agent::types::Image
 pub(crate) struct QueueLanes {
     pub(crate) steering: Vec<crate::journal::WorkerQueueItemRecord>,
     pub(crate) follow_up: Vec<crate::journal::WorkerQueueItemRecord>,
+    pub(crate) picked: Option<crate::journal::PickedInput>,
+}
+
+/// Picked rows leave the live queue immediately, but a racing checkpoint must
+/// retain the unaccepted rows until their session entries have been appended.
+pub(super) struct PendingInput {
+    pub(super) lane: Lane,
+    pub(super) rows: VecDeque<(String, crate::journal::WorkerQueueItemRecord)>,
 }
 
 /// The wire `customMessage` of a prompt/follow-up command: an injected custom
@@ -290,13 +299,23 @@ pub(crate) fn checkpoint_queue_recovery(
     core_lock: &std::sync::Mutex<SessionCore>,
     checkpoint: QueueCheckpoint,
 ) {
+    if let Err(error) = try_checkpoint_queue_recovery(recovery, core_lock, checkpoint) {
+        eprintln!("pa-daemon: could not checkpoint the input queue: {error:#}");
+    }
+}
+
+pub(super) fn try_checkpoint_queue_recovery(
+    recovery: &std::sync::Mutex<Option<WorkerRecoveryJournal>>,
+    core_lock: &std::sync::Mutex<SessionCore>,
+    checkpoint: QueueCheckpoint,
+) -> Result<()> {
     let mut guard = recovery.lock().unwrap();
     let Some(journal) = guard.as_mut() else {
-        return;
+        return Ok(());
     };
     // The lanes are read under the recovery lock (a microsecond core hold —
     // never across the journal's fsyncs): no persist interleaves this read.
-    let (active_session_id, session_id, session_file, lanes, turn_in_flight, suspended) = {
+    let (active_session_id, session_id, session_file, lanes, turn_in_flight, suspended, review) = {
         let core = core_lock.lock().unwrap();
         (
             core.active_session_id.clone(),
@@ -310,6 +329,7 @@ pub(crate) fn checkpoint_queue_recovery(
             queue_lanes(&core),
             core.busy,
             core.queued_input_suspended,
+            core.recovery_review_required,
         )
     };
     let (busy, operation) = match checkpoint {
@@ -324,38 +344,68 @@ pub(crate) fn checkpoint_queue_recovery(
     };
     // The verdict never publishes over a snapshot that did not
     // persist: the pair rides ONE durable append.
-    let _ = journal.record_queue_checkpoint(
+    journal.record_queue_checkpoint_review(
         &active_session_id,
         &session_id,
         session_file.as_deref(),
         busy,
         operation,
-        &lanes.steering,
-        &lanes.follow_up,
+        lanes,
         suspended,
-    );
+        review || journal.queue_review_required(&active_session_id),
+    )
+}
+
+impl QueuedItem {
+    pub(super) fn recovery_record(&self) -> crate::journal::WorkerQueueItemRecord {
+        crate::journal::WorkerQueueItemRecord {
+            message: self.message.clone(),
+            priority: Some(self.priority),
+            preview: self.preview.clone(),
+            custom_message: self.custom_message.clone(),
+            queue_key: self.queue_key.clone(),
+            queue_visible: self.queue_visible,
+            policy: self.policy.journal_value().to_string(),
+            forced_batch: self.forced_batch,
+            images: self.images.clone(),
+        }
+    }
+}
+
+impl QueueLanes {
+    pub(super) fn from_live(
+        steering: &VecDeque<QueuedItem>,
+        follow_up: &VecDeque<QueuedItem>,
+    ) -> Self {
+        Self {
+            steering: steering.iter().map(QueuedItem::recovery_record).collect(),
+            follow_up: follow_up.iter().map(QueuedItem::recovery_record).collect(),
+            picked: None,
+        }
+    }
 }
 
 pub(crate) fn queue_lanes(core: &SessionCore) -> QueueLanes {
-    fn items(lane: &VecDeque<QueuedItem>) -> Vec<crate::journal::WorkerQueueItemRecord> {
-        lane.iter()
-            .map(|item| crate::journal::WorkerQueueItemRecord {
-                message: item.message.clone(),
-                priority: Some(item.priority),
-                preview: item.preview.clone(),
-                custom_message: item.custom_message.clone(),
-                queue_key: item.queue_key.clone(),
-                queue_visible: item.queue_visible,
-                policy: item.policy.journal_value().to_string(),
-                forced_batch: item.forced_batch,
-                images: item.images.clone(),
-            })
-            .collect()
+    let mut lanes = QueueLanes::from_live(&core.steering, &core.follow_up);
+    // An explicitly cancelled delivery must not reappear while the engine drains.
+    // Keep its IDs in memory for a late user event. Graceful shutdown and an idle
+    // review of an uncertain write still need the reservation on disk.
+    if core.busy && core.turn_cancelled {
+        return lanes;
     }
-    QueueLanes {
-        steering: items(&core.steering),
-        follow_up: items(&core.follow_up),
+    if let (Some(input), Some(store)) = (&core.pending_input, &core.store) {
+        let lane = match input.lane {
+            Lane::Steering => &mut lanes.steering,
+            Lane::FollowUp => &mut lanes.follow_up,
+        };
+        lane.splice(0..0, input.rows.iter().map(|(_, row)| row.clone()));
+        lanes.picked = Some(crate::journal::PickedInput {
+            session_id: store.session_id().to_string(),
+            lane: input.lane,
+            entry_ids: input.rows.iter().map(|(id, _)| id.clone()).collect(),
+        });
     }
+    lanes
 }
 
 /// The lane's front item anchors the delivery; under queue mode "all" — or

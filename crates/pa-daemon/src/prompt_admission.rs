@@ -621,26 +621,23 @@ impl Worker {
             }
             (status, dropped_queued, abort_running)
         };
-        if dropped_queued {
-            self.checkpoint_queue(crate::worker::QueueCheckpoint::Settle {
-                operation: "queue_dropped",
-            });
-            // A cancelled idle admission has no turn-end event to refresh the roster.
-            self.push_roster_delta();
-        }
         if abort_running {
             self.engine.abort_in_flight_turn();
+        }
+        if dropped_queued {
+            // A cancelled idle admission has no turn-end event to refresh the roster.
+            self.push_roster_delta();
         }
         let status = match status {
             None => "unknown",
             Some(AdmissionStatus::Owned) => "owned",
             Some(AdmissionStatus::Waiting | AdmissionStatus::Cancelled) => "cancelled",
         };
-        response_success(
-            None,
-            "cancel_prompt_admission",
-            Some(json!({ "status": status })),
-        )
+        let data = Some(json!({ "status": status }));
+        if dropped_queued || abort_running {
+            return self.finish_cancellation("cancel_prompt_admission", "queue_dropped", data);
+        }
+        response_success(None, "cancel_prompt_admission", data)
     }
 }
 

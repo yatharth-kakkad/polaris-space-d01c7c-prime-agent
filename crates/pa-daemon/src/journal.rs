@@ -9,6 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::worker::{Lane, QueueLanes};
+
 pub(crate) const RECOVERY_JOURNAL_SUFFIX: &str = ".recovery.jsonl";
 
 /// The worker's orphan-process journal file suffix (TS
@@ -282,13 +284,53 @@ pub struct WorkerQueueSnapshotRecord {
 /// when they were recorded (a parked queue revives still parked).
 pub type QueueSnapshotLanes = (Vec<WorkerQueueItemRecord>, Vec<WorkerQueueItemRecord>, bool);
 
+/// Session entry IDs reserved for the picked prefix of one lane. These are
+/// worker-minted, not prompt text or the client's reusable cancellation ID.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PickedInput {
+    pub(crate) session_id: String,
+    pub(crate) lane: Lane,
+    pub(crate) entry_ids: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct StoredSnapshot {
+    #[serde(flatten)]
+    queue: WorkerQueueSnapshotRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picked_input: Option<PickedInput>,
+}
+
+impl StoredSnapshot {
+    fn new(
+        active_session_id: &str,
+        lanes: QueueLanes,
+        suspended: bool,
+        recovery_review_required: bool,
+    ) -> Self {
+        Self {
+            queue: WorkerQueueSnapshotRecord {
+                version: QUEUE_SNAPSHOT_VERSION,
+                r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
+                active_session_id: active_session_id.to_string(),
+                steering: lanes.steering,
+                follow_up: lanes.follow_up,
+                suspended,
+                recovery_review_required,
+                recorded_at: crate::util::now_iso(),
+            },
+            picked_input: lanes.picked,
+        }
+    }
+}
+
 /// Latest busy/operation per active session, plus the latest queue
 /// snapshot per session.
 pub struct WorkerRecoveryJournal {
     _write_owner: JournalWriteOwner,
     path: std::path::PathBuf,
     latest: HashMap<String, WorkerRecoveryRecord>,
-    queue_snapshots: HashMap<String, WorkerQueueSnapshotRecord>,
+    queue_snapshots: HashMap<String, StoredSnapshot>,
 }
 
 impl WorkerRecoveryJournal {
@@ -438,8 +480,11 @@ impl WorkerRecoveryJournal {
     ) -> Result<()> {
         self.record_queue_review(
             active_session_id,
-            steering,
-            follow_up,
+            QueueLanes {
+                steering: steering.to_vec(),
+                follow_up: follow_up.to_vec(),
+                picked: None,
+            },
             suspended,
             self.queue_review_required(active_session_id),
         )
@@ -448,27 +493,29 @@ impl WorkerRecoveryJournal {
     pub(crate) fn queue_review_required(&self, active_session_id: &str) -> bool {
         self.queue_snapshots
             .get(active_session_id)
-            .is_some_and(|row| row.recovery_review_required)
+            .is_some_and(|row| row.queue.recovery_review_required)
+    }
+
+    pub(crate) fn picked_input(&self, active_session_id: &str) -> Option<&PickedInput> {
+        self.queue_snapshots
+            .get(active_session_id)?
+            .picked_input
+            .as_ref()
     }
 
     pub(crate) fn record_queue_review(
         &mut self,
         active_session_id: &str,
-        steering: &[WorkerQueueItemRecord],
-        follow_up: &[WorkerQueueItemRecord],
+        lanes: QueueLanes,
         suspended: bool,
         recovery_review_required: bool,
     ) -> Result<()> {
-        let record = WorkerQueueSnapshotRecord {
-            version: QUEUE_SNAPSHOT_VERSION,
-            r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
-            active_session_id: active_session_id.to_string(),
-            steering: steering.to_vec(),
-            follow_up: follow_up.to_vec(),
+        let record = StoredSnapshot::new(
+            active_session_id,
+            lanes,
             suspended,
             recovery_review_required,
-            recorded_at: crate::util::now_iso(),
-        };
+        );
         append_record(&self.path, &serde_json::to_value(&record)?)?;
         self.queue_snapshots
             .insert(active_session_id.to_string(), record);
@@ -481,8 +528,8 @@ impl WorkerRecoveryJournal {
     ///
     /// # Errors
     ///
-    /// Returns an error when either record cannot be serialized, the
-    /// batched append fails, or the all-idle compaction fails.
+    /// Returns an error when either record cannot be serialized or the
+    /// batched append fails. All-idle compaction is post-commit maintenance.
     #[allow(clippy::too_many_arguments)]
     pub fn record_queue_checkpoint(
         &mut self,
@@ -501,8 +548,11 @@ impl WorkerRecoveryJournal {
             session_file,
             busy,
             operation,
-            steering,
-            follow_up,
+            QueueLanes {
+                steering: steering.to_vec(),
+                follow_up: follow_up.to_vec(),
+                picked: None,
+            },
             suspended,
             self.queue_review_required(active_session_id),
         )
@@ -517,21 +567,16 @@ impl WorkerRecoveryJournal {
         session_file: Option<&str>,
         busy: bool,
         operation: &str,
-        steering: &[WorkerQueueItemRecord],
-        follow_up: &[WorkerQueueItemRecord],
+        lanes: QueueLanes,
         suspended: bool,
         recovery_review_required: bool,
     ) -> Result<()> {
-        let snapshot = WorkerQueueSnapshotRecord {
-            version: QUEUE_SNAPSHOT_VERSION,
-            r#type: QUEUE_SNAPSHOT_RECORD_TYPE.to_string(),
-            active_session_id: active_session_id.to_string(),
-            steering: steering.to_vec(),
-            follow_up: follow_up.to_vec(),
+        let snapshot = StoredSnapshot::new(
+            active_session_id,
+            lanes,
             suspended,
             recovery_review_required,
-            recorded_at: crate::util::now_iso(),
-        };
+        );
         let verdict_unchanged = self.latest.get(active_session_id).is_some_and(|previous| {
             previous.busy == busy
                 && previous.operation == operation
@@ -559,10 +604,12 @@ impl WorkerRecoveryJournal {
             .insert(active_session_id.to_string(), snapshot);
         if let Some(record) = record {
             self.latest.insert(active_session_id.to_string(), record);
-            // TS parity (same post-insert check as `record`): the
-            // compaction fires on the all-idle map including the verdict.
+            // The append already committed the queue and its review state. A
+            // failed rewrite leaves that history intact, not a failed command.
             if self.latest.values().all(|entry| !entry.busy) {
-                self.compact(Finalize::Bare)?;
+                if let Err(error) = self.compact(Finalize::Bare) {
+                    eprintln!("pa-daemon: recovery journal compaction failed: {error:#}");
+                }
             }
         }
         Ok(())
@@ -573,9 +620,9 @@ impl WorkerRecoveryJournal {
     pub fn latest_queue_snapshot(&self, active_session_id: &str) -> Option<QueueSnapshotLanes> {
         self.queue_snapshots.get(active_session_id).map(|record| {
             (
-                record.steering.clone(),
-                record.follow_up.clone(),
-                record.suspended,
+                record.queue.steering.clone(),
+                record.queue.follow_up.clone(),
+                record.queue.suspended,
             )
         })
     }
@@ -593,7 +640,13 @@ impl WorkerRecoveryJournal {
     ) -> Result<Option<QueueSnapshotLanes>> {
         Ok(parse_queue_snapshot_records(path)?
             .remove(active_session_id)
-            .map(|record| (record.steering, record.follow_up, record.suspended)))
+            .map(|record| {
+                (
+                    record.queue.steering,
+                    record.queue.follow_up,
+                    record.queue.suspended,
+                )
+            }))
     }
 
     fn compact(&self, finalize: Finalize) -> Result<()> {
@@ -617,8 +670,8 @@ const QUEUE_SNAPSHOT_RECORD_TYPE: &str = "queue_snapshot";
 /// item records.
 const QUEUE_SNAPSHOT_VERSION: u32 = 2;
 
-fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQueueSnapshotRecord>> {
-    let mut latest: HashMap<String, WorkerQueueSnapshotRecord> = HashMap::new();
+fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, StoredSnapshot>> {
+    let mut latest = HashMap::new();
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(latest),
@@ -662,7 +715,42 @@ fn parse_queue_snapshot_records(path: &Path) -> Result<HashMap<String, WorkerQue
                 .unwrap_or_default()
                 .to_string(),
         };
-        latest.insert(active_session_id.to_string(), entry);
+        let picked_input: Option<PickedInput> = record
+            .get("picked_input")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .with_context(|| format!("invalid picked input in {}", path.display()))?;
+        if let Some(picked) = &picked_input {
+            // A skipped row would shift the IDs onto unrelated inputs. Fail
+            // closed rather than retire the wrong row from a damaged snapshot.
+            let lane = match picked.lane {
+                Lane::Steering => &entry.steering,
+                Lane::FollowUp => &entry.follow_up,
+            };
+            let mut unique = std::collections::HashSet::new();
+            anyhow::ensure!(
+                !picked.session_id.is_empty()
+                    && !picked.entry_ids.is_empty()
+                    && picked.entry_ids.len() <= lane.len()
+                    && lane[..picked.entry_ids.len()]
+                        .iter()
+                        .all(|row| row.custom_message.is_none())
+                    && record[picked.lane.as_str()].as_array().map(Vec::len) == Some(lane.len())
+                    && picked
+                        .entry_ids
+                        .iter()
+                        .all(|id| uuid::Uuid::parse_str(id).is_ok() && unique.insert(id)),
+                "invalid picked input prefix in {}",
+                path.display()
+            );
+        }
+        latest.insert(
+            active_session_id.to_string(),
+            StoredSnapshot {
+                queue: entry,
+                picked_input,
+            },
+        );
     }
     Ok(latest)
 }
@@ -727,8 +815,11 @@ mod tests {
         journal
             .record_queue_review(
                 "s1",
-                std::slice::from_ref(&row),
-                std::slice::from_ref(&row),
+                QueueLanes {
+                    steering: vec![row.clone()],
+                    follow_up: vec![row.clone()],
+                    picked: None,
+                },
                 /*suspended*/ true,
                 /*recovery_review_required*/ true,
             )

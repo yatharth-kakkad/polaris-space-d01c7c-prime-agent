@@ -60,6 +60,9 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         queued_input_suspended: false,
         abort_suspended_queue: false,
         recovery_review_required: false,
+        recovery_review_epoch: 0,
+        input_reopen_required: false,
+        pending_input: None,
         pending_next_turn: Vec::new(),
         active_action: None,
         inbox_wake_due: None,
@@ -158,6 +161,7 @@ fn positions_of(events: &[Value], frame_type: &str) -> Vec<usize> {
 struct GateProbeEngine {
     frames: Vec<EngineEvent>,
     before_delivery: Mutex<Option<Box<dyn Fn() + Send>>>,
+    user_acks: Mutex<Vec<bool>>,
     boundaries: Mutex<Vec<Option<String>>>,
     turns_done: std::sync::atomic::AtomicUsize,
     on_turn_done_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -188,7 +192,15 @@ impl SessionEngine for GateProbeEngine {
             if let Some(before_delivery) = self.before_delivery.lock().unwrap().as_ref() {
                 before_delivery();
             }
-            if !emit(queued_frame) {
+            let accepted = emit(queued_frame);
+            if matches!(frame, EngineEvent::UserMessage(_)) {
+                self.user_acks.lock().unwrap().push(accepted);
+                if !accepted {
+                    // The live engine settles a refused admission after joining its loop.
+                    emit(EngineEvent::DoneAborted);
+                }
+            }
+            if !accepted {
                 return;
             }
         }

@@ -1,6 +1,8 @@
 //! The once-runner: one model-turn attempt with its retry/failover
 //! selection and the wire-shape serializers for stream events, tool
 //! results, and agent messages.
+use tokio::sync::{mpsc, oneshot};
+
 use crate::engine::{session_wire_value, AssistantSnapshot};
 
 use super::{
@@ -77,7 +79,7 @@ impl AgentSessionEngine {
         aborted: &dyn Fn() -> bool,
         emit: &mut dyn FnMut(EngineEvent) -> bool,
     ) -> anyhow::Result<TurnOnce> {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<EngineEvent>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(EngineEvent, Option<oneshot::Sender<()>>)>();
         // Goal usage accounting at the message_end hook: each settled non-error
         // assistant message records its token delta, from the engine mirror.
         let goal_runtime = self.live_handles().map(|live| live.goal.clone());
@@ -108,7 +110,7 @@ impl AgentSessionEngine {
                     .expect("autonomous driver lock"),
             );
             agent
-                .subscribe(move |event, _signal| {
+                .subscribe(move |event, signal| {
                     let live = live.load(std::sync::atomic::Ordering::SeqCst);
                     let tx = tx.clone();
                     let pending_model_changes = pending_model_changes.clone();
@@ -179,6 +181,9 @@ impl AgentSessionEngine {
                                 }
                             }
                         }
+                        let forward = |event| {
+                            let _ = tx.send((event, None));
+                        };
                         match &event {
                             AgentEvent::MessageStart {
                                 message: agent_message,
@@ -190,7 +195,7 @@ impl AgentSessionEngine {
                                     )
                                 ) {
                                     if let Some(value) = session_wire_value(agent_message) {
-                                        let _ = tx.send(EngineEvent::AssistantUpdate {
+                                        forward(EngineEvent::AssistantUpdate {
                                             message: AssistantSnapshot::Wire(value),
                                             stream_event: Some(json!({ "type": "start" })),
                                         });
@@ -207,7 +212,7 @@ impl AgentSessionEngine {
                                         pa_agent::types::Message::Assistant(_)
                                     )
                                 ) {
-                                    let _ = tx.send(EngineEvent::AssistantUpdate {
+                                    forward(EngineEvent::AssistantUpdate {
                                         message: AssistantSnapshot::Loop(std::sync::Arc::clone(
                                             agent_message,
                                         )),
@@ -237,7 +242,7 @@ impl AgentSessionEngine {
                                             } else {
                                                 EngineEvent::AssistantMessage(value)
                                             };
-                                            let _ = tx.send(event);
+                                            forward(event);
                                             for (change_generation, change) in pending_model_changes
                                                 .lock()
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -247,7 +252,7 @@ impl AgentSessionEngine {
                                                     .load(std::sync::atomic::Ordering::SeqCst)
                                                     == change_generation
                                                 {
-                                                    let _ = tx.send(EngineEvent::ModelChange(change));
+                                                    forward(EngineEvent::ModelChange(change));
                                                 }
                                             }
                                         }
@@ -258,9 +263,19 @@ impl AgentSessionEngine {
                                     pa_agent::types::AgentMessage::Standard(
                                         pa_agent::types::Message::User(_),
                                     ) => {
-                                        if let Some(value) = session_wire_value(agent_message) {
-                                            let _ = tx.send(EngineEvent::UserMessage(value));
-                                        }
+                                        // The loop awaits this listener before starting the
+                                        // provider. Enqueueing alone does not confirm the write.
+                                        let value = session_wire_value(agent_message).ok_or_else(|| {
+                                            anyhow::anyhow!("Cannot serialize admitted user message")
+                                        })?;
+                                        let (ack, saved) = oneshot::channel();
+                                        tx.send((EngineEvent::UserMessage(value), Some(ack)))
+                                            .map_err(|_| pa_agent::abort::aborted_error())?;
+                                        // On cancellation the host joins the run before draining
+                                        // the tail. Never wait for that drain to release us.
+                                        pa_agent::abort::race_with_abort(saved, &signal)
+                                            .await?
+                                            .map_err(|_| pa_agent::abort::aborted_error())?;
                                     }
                                     _ => {}
                                 }
@@ -270,12 +285,12 @@ impl AgentSessionEngine {
                             // the terminal message plus tool results, `agent_end` the whole set.
                             AgentEvent::TurnStart => {
                                 if boundary_passed.load(std::sync::atomic::Ordering::SeqCst) {
-                                    let _ = tx.send(EngineEvent::TurnStart);
+                                    forward(EngineEvent::TurnStart);
                                 }
                             }
                             AgentEvent::AgentStart => {
                                 if boundary_passed.load(std::sync::atomic::Ordering::SeqCst) {
-                                    let _ = tx.send(EngineEvent::AgentStart);
+                                    forward(EngineEvent::AgentStart);
                                 }
                             }
                             AgentEvent::AgentEnd { messages, aborted } => {
@@ -284,7 +299,7 @@ impl AgentSessionEngine {
                                     .filter_map(session_wire_value)
                                     .collect::<Vec<Value>>();
                                 boundary_passed.store(true, std::sync::atomic::Ordering::SeqCst);
-                                let _ = tx.send(EngineEvent::AgentEnd {
+                                forward(EngineEvent::AgentEnd {
                                     messages,
                                     aborted: *aborted,
                                 });
@@ -304,7 +319,7 @@ impl AgentSessionEngine {
                                         .collect::<Vec<Value>>();
                                     boundary_passed
                                         .store(true, std::sync::atomic::Ordering::SeqCst);
-                                    let _ = tx.send(EngineEvent::TurnEnd {
+                                    forward(EngineEvent::TurnEnd {
                                         message,
                                         tool_results,
                                     });
@@ -315,7 +330,7 @@ impl AgentSessionEngine {
                                 tool_name,
                                 args,
                             } => {
-                                let _ = tx.send(EngineEvent::ToolExecutionStart {
+                                forward(EngineEvent::ToolExecutionStart {
                                     tool_call_id: tool_call_id.clone(),
                                     tool_name: tool_name.clone(),
                                     args: args.clone(),
@@ -327,7 +342,7 @@ impl AgentSessionEngine {
                                 partial_result,
                                 ..
                             } => {
-                                let _ = tx.send(EngineEvent::ToolExecutionUpdate {
+                                forward(EngineEvent::ToolExecutionUpdate {
                                     tool_call_id: tool_call_id.clone(),
                                     partial_result: tool_result_wire_value(partial_result),
                                 });
@@ -338,7 +353,7 @@ impl AgentSessionEngine {
                                 is_error,
                                 ..
                             } => {
-                                let _ = tx.send(EngineEvent::ToolExecutionEnd {
+                                forward(EngineEvent::ToolExecutionEnd {
                                     tool_call_id: tool_call_id.clone(),
                                     result: tool_result_wire_value(result),
                                     is_error: *is_error,
@@ -447,9 +462,11 @@ impl AgentSessionEngine {
                 }
                 event = rx.recv() => {
                     match event {
-                        Some(event) => {
+                        Some((event, ack)) => {
                             if !emit(event) {
                                 aborted_turn = true;
+                            } else if let Some(ack) = ack {
+                                let _ = ack.send(());
                             }
                         }
                         None => break,
@@ -461,7 +478,7 @@ impl AgentSessionEngine {
                         Ok(()) => {}
                         Err(error) => admission_error = Some(error),
                     }
-                    while let Ok(event) = rx.try_recv() {
+                    while let Ok((event, _)) = rx.try_recv() {
                         if !emit(event) {
                             aborted_turn = true;
                             break;
@@ -485,7 +502,7 @@ impl AgentSessionEngine {
         }
         // The settled run's tail still holds the aborted assistant row: drain
         // every queued event.
-        while let Ok(event) = rx.try_recv() {
+        while let Ok((event, _)) = rx.try_recv() {
             let _ = emit(event);
         }
         let () = subscription.unsubscribe().await;

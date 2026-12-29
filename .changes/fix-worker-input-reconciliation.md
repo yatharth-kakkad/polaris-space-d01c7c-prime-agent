@@ -1,0 +1,1 @@
+- Fixed duplicate prompts after worker recovery while keeping distinct pending messages, even when their text matches.
