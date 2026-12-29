@@ -1,0 +1,1 @@
+- Sped up multi-line patch matching and listed candidate line numbers when context is ambiguous.

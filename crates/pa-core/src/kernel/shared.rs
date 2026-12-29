@@ -37,7 +37,7 @@ pub const KERNEL_BUSY_INTERRUPT_INTERVAL_MS: u64 = 500;
 /// backgrounds promptly (< 1s) and the steer proceeds.
 pub const KERNEL_LEVEL_WAKE_SETTLE_MS: u64 = 750;
 pub const MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS: usize = 256;
-pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.";
+pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "This call did not run. An earlier attached Python request has not finished after interruption. No stop_cell ID can stop that request. Do not retry or guess IDs. Report the block to the user now and wait for confirmed kernel recovery.";
 /// The message when a state request or the runtime bootstrap cannot start
 /// because a backgrounded cell is still running (user cells run beside it).
 pub const KERNEL_BUSY_BACKGROUND_CELL_MESSAGE: &str = "The Python kernel is still running a backgrounded cell, so this request cannot start until it settles. Read the cell's completion notice when it arrives. The user can cancel backgrounded work; a cell that ignores the cancel's interrupt has its kernel retired.";

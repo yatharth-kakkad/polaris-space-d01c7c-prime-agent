@@ -1,0 +1,1 @@
+- Keep a final daemon response or shutdown reason visible when the peer closes immediately on macOS.

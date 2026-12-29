@@ -84,6 +84,23 @@ async fn await_process_gone(pid: i32) {
     }
 }
 
+// A readiness probe uses `python -c "... import rlm.repl ..."`. Its exit
+// says nothing about whether the kernel started or was torn down.
+fn runs_kernel(cmdline: &str) -> bool {
+    let args = cmdline.split('\0');
+    args.clone()
+        .zip(args.skip(1))
+        .any(|pair| pair == ("-m", "rlm.repl"))
+}
+
+#[test]
+fn the_readiness_probe_is_not_the_prewarmed_kernel() {
+    assert!(!runs_kernel(
+        "python\0-P\0-s\0-c\0import rlm.repl as _repl\0"
+    ));
+    assert!(runs_kernel("python\0-P\0-s\0-m\0rlm.repl\0"));
+}
+
 /// Every live `python -m rlm.repl` child of this process (the session-path
 /// test finds its kernel this way, without reaching into engine internals).
 fn own_kernel_processes() -> Vec<i32> {
@@ -111,7 +128,7 @@ fn own_kernel_processes() -> Vec<i32> {
             let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) else {
                 continue;
             };
-            if cmdline.contains("rlm.repl") {
+            if runs_kernel(&cmdline) {
                 found.push(pid as i32);
             }
         }

@@ -8,6 +8,8 @@ use super::{
     Starting, StderrLog, Write, KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_KERNEL_STDERR_CHARS,
     MAX_KERNEL_STDERR_LOG_BYTES, MAX_PROTOCOL_LINE_BYTES, READY_TIMEOUT_MS, REPL_PROTOCOL_VERSION,
 };
+use std::ffi::OsString;
+use std::path::Path;
 
 impl Inner {
     /// True when a teardown (or newer start) superseded the start that
@@ -209,7 +211,12 @@ impl Inner {
         }
 
         let cwd = self.options.cwd.clone();
-        let env = kernel_spawn_env(&self.options.env);
+        let env = kernel_spawn_env(
+            std::env::vars_os().collect(),
+            &self.options.env,
+            cwd.as_deref(),
+            &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+        );
         let mut command = tokio::process::Command::new(&python);
         command
             // `-m` otherwise prepends the project cwd to sys.path, allowing
@@ -626,11 +633,37 @@ impl Inner {
 /// the provisioner's env, with UTF-8 mode forced on Windows (`CPython` must
 /// read UTF-8 regardless of the active legacy code page, overriding any
 /// provisioner-provided `PYTHONUTF8`) and the owner pid the runtime journals
-/// its process groups under.
+/// its process groups under. The macOS Finder default also receives safe
+/// global tool directories before the provisioner's overrides are applied.
 fn kernel_spawn_env(
+    mut env: HashMap<OsString, OsString>,
     options_env: &HashMap<String, String>,
-) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
-    let mut env: HashMap<std::ffi::OsString, std::ffi::OsString> = std::env::vars_os().collect();
+    cwd: Option<&Path>,
+    macos_tool_dirs: &[&Path],
+) -> HashMap<OsString, OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        const FINDER_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+        if !options_env.contains_key("PATH")
+            && env
+                .get(std::ffi::OsStr::new("PATH"))
+                .is_some_and(|path| path.as_os_str() == std::ffi::OsStr::new(FINDER_PATH))
+        {
+            let project = cwd
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
+            let safe_dirs = macos_tool_dirs.iter().copied().filter(|path| {
+                path.is_dir() && crate::kernel::python_env::safe_path(path, project.as_deref())
+            });
+            if let Ok(path) = std::env::join_paths(
+                std::env::split_paths(FINDER_PATH).chain(safe_dirs.map(Path::to_path_buf)),
+            ) {
+                env.insert("PATH".into(), path);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (cwd, macos_tool_dirs);
     for (key, value) in options_env {
         #[cfg(windows)]
         env.retain(|name, _| !name.to_string_lossy().eq_ignore_ascii_case(key));
@@ -689,10 +722,124 @@ mod tests {
             ),
         ]);
 
-        let env = kernel_spawn_env(&options);
+        let env = kernel_spawn_env(std::env::vars_os().collect(), &options, Some(&project), &[]);
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONPATH")));
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONHOME")));
         assert!(!env.contains_key(std::ffi::OsStr::new("PYTHONUSERBASE")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kernel_finder_path_hands_off_only_safe_directories() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let cwd = project.join("nested");
+        let project_bin = project.join("bin");
+        let alias = root.path().join("alias");
+        let first = root.path().join("homebrew/bin");
+        let second = root.path().join("local/bin");
+        let missing = root.path().join("missing");
+        let file = root.path().join("file");
+        for dir in [&cwd, &project_bin, &project.join(".git"), &first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(&file, b"not a directory").unwrap();
+        symlink(&project_bin, &alias).unwrap();
+
+        let probe_name = format!("pa-kernel-path-probe-{}", std::process::id());
+        symlink("/usr/bin/true", first.join(&probe_name)).unwrap();
+
+        let inherited = HashMap::from([(
+            OsString::from("PATH"),
+            OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"),
+        )]);
+        let env = kernel_spawn_env(
+            inherited,
+            &HashMap::new(),
+            Some(&cwd),
+            &[
+                &first,
+                &project_bin,
+                &alias,
+                root.path(),
+                &missing,
+                &file,
+                &second,
+            ],
+        );
+        assert_eq!(
+            std::env::split_paths(env.get(std::ffi::OsStr::new("PATH")).unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                Path::new("/usr/bin").to_path_buf(),
+                Path::new("/bin").to_path_buf(),
+                Path::new("/usr/sbin").to_path_buf(),
+                Path::new("/sbin").to_path_buf(),
+                first,
+                second,
+            ]
+        );
+        let output = std::process::Command::new("/usr/bin/env")
+            .arg(&probe_name)
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(&env)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kernel_finder_path_preserves_custom_and_explicit_paths() {
+        const DEFAULT: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        let trusted = root.path().join("trusted");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&trusted).unwrap();
+
+        for inherited_path in ["", "/custom/bin", "/usr/bin:/bin:/usr/sbin:/sbin:"] {
+            let inherited =
+                HashMap::from([(OsString::from("PATH"), OsString::from(inherited_path))]);
+            let env = kernel_spawn_env(inherited, &HashMap::new(), Some(&cwd), &[&trusted]);
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("PATH"))
+                    .map(OsString::as_os_str),
+                Some(std::ffi::OsStr::new(inherited_path))
+            );
+        }
+        for override_path in [DEFAULT, "/explicit/bin"] {
+            let inherited = HashMap::from([(OsString::from("PATH"), OsString::from(DEFAULT))]);
+            let options = HashMap::from([("PATH".to_string(), override_path.to_string())]);
+            let env = kernel_spawn_env(inherited, &options, Some(&cwd), &[&trusted]);
+            assert_eq!(
+                env.get(std::ffi::OsStr::new("PATH"))
+                    .map(OsString::as_os_str),
+                Some(std::ffi::OsStr::new(override_path))
+            );
+        }
+        let env = kernel_spawn_env(HashMap::new(), &HashMap::new(), Some(&cwd), &[&trusted]);
+        assert!(!env.contains_key(std::ffi::OsStr::new("PATH")));
+
+        let inherited = HashMap::from([(OsString::from("PATH"), OsString::from(DEFAULT))]);
+        let env = kernel_spawn_env(
+            inherited,
+            &HashMap::new(),
+            Some(&root.path().join("missing-cwd")),
+            &[&trusted],
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("PATH"))
+                .map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new(DEFAULT))
+        );
     }
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -707,7 +854,12 @@ mod tests {
     fn kernel_spawn_env_forces_utf8_mode() {
         let mut options_env = HashMap::new();
         options_env.insert("pythonutf8".to_string(), "0".to_string());
-        let env = kernel_spawn_env(&options_env);
+        let env = kernel_spawn_env(
+            std::env::vars_os().collect(),
+            &options_env,
+            /*cwd*/ None,
+            &[],
+        );
         assert_eq!(
             env.get(std::ffi::OsStr::new("PYTHONUTF8"))
                 .and_then(|value| value.to_str()),

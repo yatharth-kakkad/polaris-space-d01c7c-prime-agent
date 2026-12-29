@@ -92,6 +92,15 @@ pub(crate) enum Admission {
     BesideDetached,
 }
 
+/// An interrupted, still-attached request outlasted its reuse window.
+/// The weak marker expires when the physical request clears, not when the
+/// caller receives the abort. It conveys neither a stop ID nor ownership.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{}", KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE)]
+pub(crate) struct AttachedKernelBusy {
+    pub(crate) blocker: std::sync::Weak<()>,
+}
+
 /// Fields of a settled execution shared with the stdout reader task.
 #[allow(clippy::struct_excessive_bools)] // independent settlement flags, not a state machine
 #[derive(Default)]
@@ -118,6 +127,7 @@ struct ExecBuffers {
     /// Only `stop_cell` can acknowledge a stop in its own foreground result.
     stop_ack: Option<oneshot::Receiver<()>>,
     done_fields: Option<Value>,
+    reuse_blocker: Option<Arc<()>>,
     settled: bool,
 }
 

@@ -54,6 +54,7 @@ _MATCH_TIERS: tuple[tuple[str, Callable[[str], str]], ...] = (
     (" ignoring leading/trailing whitespace", str.strip),
     (" after Unicode normalization", _normalize_unicode),
 )
+_MAX_REPORTED_MATCHES = 10
 
 _BEGIN_MARKER = "*** Begin Patch"
 _END_MARKER = "*** End Patch"
@@ -434,45 +435,71 @@ def _positions(
     *,
     normalize: Callable[[str], str],
 ) -> list[int]:
-    if len(pattern) > len(texts):
+    size = len(pattern)
+    if size > len(texts):
+        return []
+    limit = len(texts) - size
+    if start > limit:
         return []
     expected = [normalize(line) for line in pattern]
-    limit = len(texts) - len(pattern)
-    positions = []
-    for pos in range(start, limit + 1):
-        window = [normalize(line) for line in texts[pos : pos + len(pattern)]]
-        if window == expected:
-            positions.append(pos)
-    if eof_anchor:
-        positions = [pos for pos in positions if pos + len(pattern) == len(texts)]
+    if eof_anchor or start == limit:
+        matches = [normalize(line) for line in texts[limit:]] == expected
+        return [limit] if matches else []
+    if not expected:
+        return list(range(start, limit + 1))
+
+    # Callers use nonnegative cursors; preserve Python's slice behavior for
+    # negative starts too, before scanning forward from the beginning.
+    positions = [
+        pos for pos in range(start, 0)
+        if [normalize(line) for line in texts[pos : pos + size]] == expected
+    ]
+
+    # Prefix lengths let repeated and overlapping contexts match in one pass.
+    prefixes = [0] * size
+    matched = 0
+    for index in range(1, size):
+        while matched and expected[index] != expected[matched]:
+            matched = prefixes[matched - 1]
+        if expected[index] == expected[matched]:
+            matched += 1
+        prefixes[index] = matched
+    matched = 0
+    for index in range(max(start, 0), len(texts)):
+        line = normalize(texts[index])
+        while matched and line != expected[matched]:
+            matched = prefixes[matched - 1]
+        if line == expected[matched]:
+            matched += 1
+            if matched == size:
+                positions.append(index - size + 1)
+                matched = prefixes[matched - 1]
     return positions
 
 
 def _locate(
     file: _FileLines, pattern: list[str], start: int, eof_anchor: bool
 ) -> tuple[int, int, bool] | None:
-    for label, normalize in _MATCH_TIERS:
-        positions = _positions(file.texts, pattern, start, eof_anchor, normalize=normalize)
-        if len(positions) == 1:
-            return positions[0], len(pattern), False
-        if len(positions) > 1:
-            raise ValueError(
-                f"context matches {len(positions)} places{label}; add more surrounding "
-                "context lines to make the hunk unambiguous"
-            )
-    if pattern[-1] == "":
-        trimmed = pattern[:-1]
-        if not trimmed:
-            return None
+    for dropped in (False, True):
+        if dropped:
+            if pattern[-1] != "":
+                break
+            pattern = pattern[:-1]
+            if not pattern:
+                break
         for label, normalize in _MATCH_TIERS:
-            positions = _positions(file.texts, trimmed, start, eof_anchor, normalize=normalize)
+            positions = _positions(file.texts, pattern, start, eof_anchor, normalize=normalize)
             if len(positions) == 1:
-                return positions[0], len(trimmed), True
+                return positions[0], len(pattern), dropped
             if len(positions) > 1:
+                shown = ", ".join(str(pos + 1) for pos in positions[:_MAX_REPORTED_MATCHES])
+                if len(positions) > _MAX_REPORTED_MATCHES:
+                    shown += ", ..."
+                trailing = " after dropping the trailing empty line" if dropped else ""
                 raise ValueError(
-                    f"context matches {len(positions)} places{label} after dropping the "
-                    "trailing empty line; add more surrounding context lines to make "
-                    "the hunk unambiguous"
+                    f"context matches {len(positions)} places{label}{trailing} "
+                    f"(candidate lines {shown}); add more surrounding context lines "
+                    "to make the hunk unambiguous"
                 )
     return None
 
