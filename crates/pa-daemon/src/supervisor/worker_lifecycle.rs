@@ -15,6 +15,7 @@ use super::{
     Duration, EngineModelSelection, Map, Ordering, Path, ResidentWorker, Result, RouteAdmission,
     Supervisor, TempSync, TypedCreateRejection, Value, WorkerTransition, ROUTE_TIMEOUT_MS,
 };
+use crate::journal::WorkerRecoveryJournal;
 use crate::lease::is_process_alive;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use pa_types::platform::process::RecordedProcess;
@@ -27,47 +28,6 @@ type LiveSubscriptionMap = HashMap<PathBuf, Vec<Weak<super::subscribers::ClientS
 fn live_client_subscriptions() -> &'static StdMutex<LiveSubscriptionMap> {
     static MAP: OnceLock<StdMutex<LiveSubscriptionMap>> = OnceLock::new();
     MAP.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-/// Whether a worker recovery journal carries either interrupted in-flight work
-/// (`busy == true`) or parked queued lanes / an unacknowledged recovery review
-/// that must survive clean daemon shutdown and reconnect on the next open.
-pub(super) fn journal_has_retained_work(path: &Path) -> bool {
-    if crate::journal::WorkerRecoveryJournal::read_interrupted(path) {
-        return true;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let mut snapshots: HashMap<String, bool> = HashMap::new();
-    for line in content.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if record.get("type").and_then(Value::as_str) != Some("queue_snapshot") {
-            continue;
-        }
-        let Some(active_id) = record.get("active_session_id").and_then(Value::as_str) else {
-            continue;
-        };
-        let has_steering = record
-            .get("steering")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty());
-        let has_follow_up = record
-            .get("follow_up")
-            .and_then(Value::as_array)
-            .is_some_and(|items| !items.is_empty());
-        let review_required = record
-            .get("recovery_review_required")
-            .and_then(Value::as_bool)
-            == Some(true);
-        snapshots.insert(
-            active_id.to_string(),
-            has_steering || has_follow_up || review_required,
-        );
-    }
-    snapshots.into_values().any(std::convert::identity)
 }
 
 fn canonical_or_absolute(base_cwd: &Path, raw_path: &str) -> Option<PathBuf> {
@@ -222,7 +182,10 @@ impl Supervisor {
             if !same_file {
                 continue;
             }
-            if !journal_has_retained_work(Path::new(&desc.recovery_journal_path)) {
+            if !matches!(
+                WorkerRecoveryJournal::read_retained_work(Path::new(&desc.recovery_journal_path)),
+                Ok(true)
+            ) {
                 continue;
             }
             if desc.pid > 0
@@ -1238,7 +1201,15 @@ impl Supervisor {
                 self.reap_dead_worker_orphans(resident).await;
                 if keep_interrupted_work
                     && !no_session
-                    && journal_has_retained_work(Path::new(&recovery_journal_path))
+                    && WorkerRecoveryJournal::read_retained_work(Path::new(&recovery_journal_path))
+                        .unwrap_or_else(|error| {
+                            // An unreadable journal is not proof that it is safe to delete.
+                            self.log_line(&format!(
+                                "keeping session worker {} after journal read failure: {error:#}",
+                                resident.worker_id
+                            ));
+                            true
+                        })
                 {
                     // A shutdown-continued worker keeps descriptor and journal so
                     // the next boot can adopt the interrupted work. An in-memory
@@ -1632,6 +1603,21 @@ mod tests {
 
     #[tokio::test]
     async fn clean_shutdown_preserves_parked_review_journal_and_descriptor() {
+        assert_parked_review_survives(b"").await;
+    }
+
+    #[tokio::test]
+    async fn clean_shutdown_preserves_parked_review_before_torn_utf8_tail() {
+        // The next append stops after the first byte of a two-byte UTF-8 character.
+        assert_parked_review_survives(
+            b"{\"activeSessionId\":\"w-parked\",\"sessionId\":\"sess-\xc3",
+        )
+        .await;
+    }
+
+    async fn assert_parked_review_survives(tail: &[u8]) {
+        use std::io::Write;
+
         let dir = tempfile::tempdir().expect("temp dir");
         let supervisor = supervisor_in(dir.path());
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -1640,9 +1626,8 @@ mod tests {
         child.wait().unwrap();
 
         let journal_path = supervisor.descriptor_dir.join("w-parked.recovery.jsonl");
-        {
-            let mut journal =
-                crate::journal::WorkerRecoveryJournal::open(&journal_path).expect("open journal");
+        let parked = {
+            let mut journal = WorkerRecoveryJournal::open(&journal_path).expect("open journal");
             let item = crate::journal::WorkerQueueItemRecord {
                 message: "parked follow-up".to_string(),
                 priority: None,
@@ -1670,7 +1655,17 @@ mod tests {
                     /*recovery_review_required*/ true,
                 )
                 .expect("checkpoint parked review");
-        }
+            journal
+                .latest_queue_snapshot("w-parked")
+                .expect("parked lanes")
+        };
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal_path)
+            .unwrap()
+            .write_all(tail)
+            .unwrap();
+        let original = std::fs::read(&journal_path).unwrap();
         let session_file = dir.path().join("sess-parked.jsonl");
         std::fs::write(
             &session_file,
@@ -1703,10 +1698,10 @@ mod tests {
             ResidentWorker::new("w-parked".to_string(), descriptor, descriptor_path.clone());
 
         assert!(
-            !crate::journal::WorkerRecoveryJournal::read_interrupted(&journal_path),
+            !WorkerRecoveryJournal::read_interrupted(&journal_path),
             "parked work is not marked busy for automatic boot execution"
         );
-        assert!(journal_has_retained_work(&journal_path));
+        assert!(WorkerRecoveryJournal::read_retained_work(&journal_path).unwrap());
         assert!(
             !supervisor
                 .retire_worker_after_stop(&resident, /*keep_interrupted_work*/ true)
@@ -1725,6 +1720,11 @@ mod tests {
             .await
             .expect("next open finds dormant retained descriptor");
         assert_eq!(found.worker_id, "w-parked");
+        assert_eq!(std::fs::read(&journal_path).unwrap(), original);
+        let reopened = WorkerRecoveryJournal::open(Path::new(&found.recovery_journal_path))
+            .expect("reopen retained journal");
+        assert!(reopened.queue_review_required("w-parked"));
+        assert_eq!(reopened.latest_queue_snapshot("w-parked"), Some(parked));
     }
 
     #[tokio::test]
