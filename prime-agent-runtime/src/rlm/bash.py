@@ -811,6 +811,7 @@ class BashHandle:
     """
 
     _completion_intact = False
+    _rg_configured: bool | None = None
     _pending_probe: str | None = None
     _explicit_probe: tuple[str, str] | None = None
 
@@ -899,10 +900,13 @@ class BashHandle:
         try:
             self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
+                env = _child_env()
+                if not any(env.get(k) for k in ("BASH_ENV", "ENV", "BASH_FUNC_rg%%")):
+                    self._rg_configured = bool(env.get("RIPGREP_CONFIG_PATH"))
                 self._proc = subprocess.Popen(
                     [_shell(), "-c", script],
                     cwd=self._launch_cwd,
-                    env=_child_env(),
+                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -1794,6 +1798,7 @@ class BashHandle:
             self._activity_id,
             exit_code=result.exit_code if result is not None else None,
             output=result.output if result is not None and self._completion_intact else None,
+            result=result,
         )
         if delivered and result is not None:
             self._pending_probe = None
@@ -2612,7 +2617,8 @@ def bash(
             handle._explicit_probe = (probe.run_id, digest)
     else:
         handle._pending_probe = repl.record_launch(
-            handle._activity_id, handle._launch_command, generation, launch_cwd=handle._launch_cwd
+            handle._activity_id, handle._launch_command, generation,
+            launch_cwd=handle._launch_cwd, rg_configured=handle._rg_configured,
         )
     repl.emit(
         {

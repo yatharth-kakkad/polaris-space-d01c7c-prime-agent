@@ -2,6 +2,7 @@
 //! prompt/kill/close routing, settle watching with its notices, and the
 //! spawn-admission outbox types (`CreatedSessionIds`, `CreatedChild`).
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
+use pa_core::session_engine::rlm_notices::ChildCompletion;
 use pa_core::session_engine::semantic_edges::ChildCancelledReason;
 
 use super::run_state::{RunEvent, RunVerdict};
@@ -503,19 +504,19 @@ impl SupervisorChildSessionsInner {
     /// round trip observes the child's live note and tool count onto the record. Returns
     /// whether the child read busy.
     pub(super) async fn refresh_record(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        {
+        let (direct_observation, recheck_idle, session_file, generation, running, factory) = {
             let record = record.lock().await;
             if !record.run.prompt_admitted() {
                 return false;
             }
-        }
-        let (direct_observation, recheck_idle, session_file, running, factory) = {
-            let record = record.lock().await;
             (
                 Arc::clone(&record.direct_observation),
                 !record.run.funnel_fired()
                     || matches!(record.run.verdict(), Some(RunVerdict::Cancelled(_))),
                 record.session_file.clone().filter(|path| !path.is_empty()),
+                // Its allocation identifies the run across awaits; the flag
+                // itself only tracks observations for wait_any.
+                Arc::clone(&record.run.collected_settled),
                 record.run.is_running(),
                 record.factory,
             )
@@ -581,33 +582,58 @@ impl SupervisorChildSessionsInner {
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
+        let answer = raw_answer.as_deref().map(compact_rlm_text);
+        let answer_text = raw_answer
+            .as_deref()
+            .map(|text| cap_text(text, ANSWER_TEXT_MAX_CHARS));
         // How the run's final turn ended (#3366): a run whose last model
         // call failed (a provider error, after its retries if it had any)
         // settles `error` with that text instead of a `done` with no
         // answer. The worker persists every row before it reads idle,
         // so its durable file holds the final turn; the read stays off
         // the async workers.
-        let final_turn_error = match session_file.filter(|_| running) {
-            Some(path) => tokio::task::spawn_blocking(move || final_turn_error_from_file(&path))
-                .await
-                .ok()
-                .flatten(),
+        let final_turn = match session_file.filter(|_| running) {
+            Some(path) => tokio::task::spawn_blocking(move || {
+                final_turn_from_file(&path, raw_answer.as_deref())
+            })
+            .await
+            .ok()
+            .flatten(),
             None => None,
-        }
+        };
         // A provider error can carry a whole raw response body (a gateway's
         // HTML error page); the text reaches the parent's context.
-        .map(|error| compact_rlm_text(&error));
-        let answer = raw_answer.as_deref().map(compact_rlm_text);
-        let answer_text = raw_answer
-            .as_deref()
-            .map(|text| cap_text(text, ANSWER_TEXT_MAX_CHARS));
+        let (final_turn_error, complete_answer) = match final_turn {
+            Some(FinalTurn::Error(error)) => (Some(compact_rlm_text(&error)), false),
+            Some(FinalTurn::CompleteAnswer) => (None, true),
+            None => (None, false),
+        };
         let mut record = record.lock().await;
+        // A refused cancel restores Running with a fresh generation. Neither
+        // an older answer nor an idle read that skipped the final-turn check
+        // may settle it. Its own refresh will capture the new answer.
+        if !Arc::ptr_eq(&generation, &record.run.collected_settled)
+            || running != record.run.is_running()
+        {
+            return record.run.is_running();
+        }
         // The verdict is one-shot, the answer capture is not: a first
         // capture can miss (the settle raced the worker's answer hand-off),
         // so every refresh fills a row that has no answer yet, and a
         // settled preview is never overwritten with a later miss.
-        record.run.apply(RunEvent::IdleRead { final_turn_error });
+        let settled = record.run.apply(RunEvent::IdleRead { final_turn_error });
         if (!record.answer_captured || record.answer_preview.is_none()) && answer.is_some() {
+            // A late fill still serves collect, but cannot certify an earlier
+            // notice. Only the capture that won this run's verdict can do so.
+            if settled
+                && complete_answer
+                && !record.factory
+                && !record.refine_child
+                && !record.decision_child
+                && !record.replied_since_task
+            {
+                record.run.completion = Some(ChildCompletion::new(&record.rlm_child_id));
+            }
             record.answer_preview = answer;
             record.answer_text = answer_text;
             record.answer_captured = true;
@@ -826,23 +852,55 @@ impl SupervisorChildSessionsInner {
     /// A reply can be a progress update: it suppresses only the no-reply
     /// notice, never a later failure. Claim the notice under the record lock
     /// so the watcher, collect and delete paths cannot deliver it twice.
-    async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
-        let message = {
-            let mut record = record.lock().await;
-            if record.notice_delivered {
-                return;
-            }
-            // A refinement child's end reaches its parent engine even when
-            // it messaged the parent: its final message is the proposal.
-            let already_collected = !record.refine_child
-                && (record.settlement_collected()
-                    || record
-                        .active_collectors
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        > 0);
-            if already_collected {
-                record.notice_delivered = true;
-                return;
+    async fn deliver_settle_notice(&self, entry: &Arc<Mutex<ChildRecord>>) {
+        let (message, completion) = {
+            let mut record = entry.lock().await;
+            let completion = record.run.completion.clone();
+            loop {
+                if record.notice_delivered || record.retirement.closed_by_parent() {
+                    return;
+                }
+                // A refinement child's final message is the proposal, even
+                // when it already sent the parent a progress update.
+                if matches!(record.run.verdict(), Some(RunVerdict::Done))
+                    && record.replied_since_task
+                    && !record.refine_child
+                {
+                    return;
+                }
+                let Some(candidate) = &completion else { break };
+                if record
+                    .run
+                    .completion
+                    .as_ref()
+                    .is_none_or(|current| current.run_id() != candidate.run_id())
+                {
+                    return;
+                }
+                // A collector is a temporary hold, not a receipt. Register
+                // before reading the count: a cancelled collect drops its
+                // hold without needing the child lock.
+                let signal = record.run.notifier();
+                let released = signal.notified();
+                tokio::pin!(released);
+                released.as_mut().enable();
+                if candidate.delivered() {
+                    record.notice_delivered = true;
+                    return;
+                }
+                if record
+                    .active_collectors
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    break;
+                }
+                // wait_any observes the verdict, not the later quiescence
+                // funnel. Wake it before waiting for its delivery or drop.
+                self.settle_notify.notify_waiters();
+                drop(record);
+                released.await;
+                record = entry.lock().await;
             }
             let message = match record.run.verdict() {
                 Some(RunVerdict::Error(error)) => create_rlm_child_failure_message(
@@ -854,9 +912,6 @@ impl SupervisorChildSessionsInner {
                     now_ms(),
                 ),
                 Some(RunVerdict::Done) => {
-                    if record.replied_since_task && !record.refine_child {
-                        return;
-                    }
                     let notice = RlmChildTerminalNotice::CompletedWithoutReply {
                         child_id: record.rlm_child_id.clone(),
                         session_name: record.session_name.clone(),
@@ -867,9 +922,10 @@ impl SupervisorChildSessionsInner {
                 Some(RunVerdict::Cancelled(_)) | None => return,
             };
             record.notice_delivered = true;
-            message
+            (message, completion)
         };
-        self.deliver_terminal_notice(record, message).await;
+        self.deliver_terminal_notice(entry, message, completion)
+            .await;
     }
 
     /// Settle one child as failed (TS's thrown-run arm): the record
@@ -940,7 +996,8 @@ impl SupervisorChildSessionsInner {
         // the thrown-run arm): a child that committed requests before
         // failing still returns them; a zero-commit child records nothing.
         self.record_child_return(record).await;
-        self.deliver_terminal_notice(record, message).await;
+        self.deliver_terminal_notice(record, message, /*completion*/ None)
+            .await;
         self.fire_settle_hook(record).await;
         self.retire_refine_child_record(record).await;
         true
@@ -963,9 +1020,15 @@ impl SupervisorChildSessionsInner {
     pub(super) async fn deliver_terminal_notice(
         &self,
         record: &Arc<Mutex<ChildRecord>>,
-        message: CustomMessage,
+        mut message: CustomMessage,
+        completion: Option<ChildCompletion>,
     ) {
-        if record.lock().await.factory || self.deliver_refine_outcome(record).await {
+        if let Some(candidate) = &completion {
+            if candidate.delivered() {
+                return;
+            }
+            candidate.tag(&mut message);
+        } else if record.lock().await.factory || self.deliver_refine_outcome(record).await {
             return;
         }
         let Some(content) = custom_message_text(&message) else {
@@ -974,7 +1037,18 @@ impl SupervisorChildSessionsInner {
         };
         let wire = serde_json::to_value(pa_types::session::AgentMessage::Custom(message))
             .unwrap_or(Value::Null);
-        let nonce = crate::child_status_notices::mint();
+        let nonce = {
+            // Close marks each record before the worker opens its successor.
+            // Mint on the same side of that boundary even after a late await.
+            let row = record.lock().await;
+            if row.retirement.closed_by_parent() {
+                return;
+            }
+            match completion {
+                Some(completion) => crate::child_status_notices::mint_for(Some(completion)),
+                None => crate::child_status_notices::mint(),
+            }
+        };
         let command = DaemonCommand::FollowUp {
             id: None,
             active_session_id: self.parent_active_session_id.clone(),
@@ -1107,21 +1181,29 @@ pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> 
         .unwrap_or(false)
 }
 
-/// The error a child's final turn ended in, read from its durable session
-/// file (#3366), scanning back from the newest row. A failed
+#[derive(Debug, PartialEq, Eq)]
+enum FinalTurn {
+    Error(String),
+    CompleteAnswer,
+}
+
+/// Read the final turn from the durable session file (#3366). A failed
 /// `provider_retry_outcome` row (the retry episode's one durable outcome)
 /// answers its text, and an assistant row that stopped on `error` answers
-/// its error message. The scan answers `None` at the first other row that
-/// bounds the final turn: any other message row (a successful or aborted
-/// assistant reply, a tool result, a user prompt) or an `agent_message`
-/// row (a task delivered after an older failure). A missing file answers
-/// `None`. Non-message entries and other custom rows (notices, a recovered
-/// retry's outcome) are skipped.
-pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
+/// its error message. Only a clean final assistant stop matching the whole
+/// captured answer proves completion. Never look past another message or
+/// another model-facing input to certify a previous turn's text.
+fn final_turn_from_file(session_file: &str, answer: Option<&str>) -> Option<FinalTurn> {
+    use pa_types::ai::{AssistantContentBlock, StopReason};
     use pa_types::session::{AgentMessage, FileEntry};
     let content = std::fs::read_to_string(session_file).ok()?;
+    let mut candidate = answer
+        .filter(|text| !text.trim().is_empty() && text.chars().count() <= ANSWER_TEXT_MAX_CHARS);
     for line in content.lines().rev() {
         let Ok(entry) = serde_json::from_str::<FileEntry>(line.trim()) else {
+            // Keep looking for a terminal error, but an unreadable tail
+            // cannot attest to a successful final answer.
+            candidate = None;
             continue;
         };
         match entry {
@@ -1131,42 +1213,76 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
                 {
                     return None;
                 }
+                if payload.custom_type == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+                    || pa_types::inbox_notice::inbox_class_for_custom_type(&payload.custom_type)
+                        .is_some()
+                {
+                    // A fresh input may precede the next turn's first assistant
+                    // row. Keep error handling intact, but revoke success.
+                    candidate = None;
+                }
                 if payload.custom_type
                     != pa_core::session_engine::messages::PROVIDER_RETRY_OUTCOME_CUSTOM_TYPE
                 {
                     continue;
                 }
-                let failed = payload
+                let success = payload
                     .details
                     .as_ref()
                     .and_then(|details| details.get("success"))
-                    .and_then(Value::as_bool)
-                    == Some(false);
-                if !failed {
-                    continue;
+                    .and_then(Value::as_bool);
+                match success {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => {
+                        candidate = None;
+                        continue;
+                    }
                 }
                 // The outcome row always carries the exhausted-retry text.
                 if let pa_types::ai::UserContent::Text(text) = payload.content {
-                    return Some(text);
+                    return Some(FinalTurn::Error(text));
                 }
+                candidate = None;
             }
             FileEntry::Message {
                 message: AgentMessage::Assistant(assistant),
                 ..
             } => {
-                if assistant.stop_reason != pa_types::ai::StopReason::Error {
+                if assistant.stop_reason == StopReason::Error {
+                    let error = assistant
+                        .error_message
+                        .filter(|message| !message.trim().is_empty())
+                        .unwrap_or_else(|| "The final model call failed".to_string());
+                    return Some(FinalTurn::Error(format!("Error: {error}")));
+                }
+                if assistant.stop_reason != StopReason::Stop || assistant.error_message.is_some() {
                     return None;
                 }
-                let error = assistant
-                    .error_message
-                    .filter(|message| !message.trim().is_empty())
-                    .unwrap_or_else(|| "The final model call failed".to_string());
-                return Some(format!("Error: {error}"));
+                // Match message_text's space-separated text blocks without
+                // allocating another (possibly over-cap) answer.
+                let mut remaining = candidate?;
+                let mut first = true;
+                for block in assistant.content {
+                    match block {
+                        AssistantContentBlock::Text(text) => {
+                            if !first {
+                                remaining = remaining.strip_prefix(' ')?;
+                            }
+                            remaining = remaining.strip_prefix(text.text.as_str())?;
+                            first = false;
+                        }
+                        AssistantContentBlock::Thinking(_) => {}
+                        AssistantContentBlock::ToolCall(_) => return None,
+                    }
+                }
+                return remaining.is_empty().then_some(FinalTurn::CompleteAnswer);
             }
             FileEntry::Message { .. } => return None,
-            FileEntry::Header { .. }
+            FileEntry::Unknown { .. }
             | FileEntry::ToolStarted { .. }
-            | FileEntry::ToolProgress { .. }
+            | FileEntry::ToolProgress { .. } => candidate = None,
+            FileEntry::Header { .. }
             | FileEntry::ThinkingLevelChange { .. }
             | FileEntry::ServiceTierChange { .. }
             | FileEntry::ModelChange { .. }
@@ -1177,8 +1293,7 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
             | FileEntry::Label { .. }
             | FileEntry::SessionInfo { .. }
             | FileEntry::SessionState { .. }
-            | FileEntry::GitState { .. }
-            | FileEntry::Unknown { .. } => {}
+            | FileEntry::GitState { .. } => {}
         }
     }
     None
@@ -1419,16 +1534,58 @@ pub(super) mod exit_capture_tests {
         )
     }
 
-    fn final_turn_error_of(rows: &[String]) -> Option<String> {
+    fn final_turn_of(rows: &[String], answer: Option<&str>) -> Option<FinalTurn> {
         let file = std::env::temp_dir().join(format!(
             "pa-rlm-final-turn-{}.jsonl",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::write(&file, format!("{}\n{}\n", task_row(), rows.join("\n")))
             .expect("write the session file");
-        let error = final_turn_error_from_file(&file.to_string_lossy());
+        let turn = final_turn_from_file(&file.to_string_lossy(), answer);
         let _ = std::fs::remove_file(&file);
-        error
+        turn
+    }
+
+    fn final_turn_error_of(rows: &[String]) -> Option<String> {
+        match final_turn_of(rows, /*answer*/ None) {
+            Some(FinalTurn::Error(error)) => Some(error),
+            Some(FinalTurn::CompleteAnswer) | None => None,
+        }
+    }
+
+    #[test]
+    fn only_the_complete_final_row_can_certify_the_captured_answer() {
+        let first = "λ".repeat(ANSWER_TEXT_MAX_CHARS - 2);
+        let answer = format!("{first} …");
+        let mut row: Value = serde_json::from_str(&assistant_row("")).unwrap();
+        row["message"]["content"] = json!([
+            {"type":"text", "text":first},
+            {"type":"thinking", "thinking":"intermediate"},
+            {"type":"text", "text":"…"}
+        ]);
+        let complete = row.to_string();
+        row["message"]["content"] = json!([
+            {"type":"toolCall", "name":"edit", "id":"t1", "arguments":{}}
+        ]);
+        let read = |tail: String| final_turn_of(&[complete.clone(), tail], Some(&answer));
+        for custom in [
+            pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE,
+            pa_types::inbox_notice::ASYNC_BACKGROUND_CELL_COMPLETION_CUSTOM_TYPE,
+        ] {
+            let mut input: Value = serde_json::from_str(&task_row()).unwrap();
+            input["customType"] = json!(custom);
+            assert_eq!(read(input.to_string()), None, "{custom}");
+        }
+        assert_eq!(
+            [
+                read(retry_outcome_row(true)),
+                read(assistant_row("different answer")),
+                read(row.to_string()),
+                read(task_row()),
+                read(r#"{"type":"message","message":{}}"#.to_string()),
+            ],
+            [Some(FinalTurn::CompleteAnswer), None, None, None, None]
+        );
     }
 
     /// #3366: a run whose model calls all failed reads as failed, with the
@@ -1479,7 +1636,7 @@ pub(super) mod exit_capture_tests {
             ]
         );
         assert_eq!(
-            final_turn_error_from_file("/nonexistent/pa-rlm-final-turn.jsonl"),
+            final_turn_from_file("/nonexistent/pa-rlm-final-turn.jsonl", /*answer*/ None),
             None
         );
     }

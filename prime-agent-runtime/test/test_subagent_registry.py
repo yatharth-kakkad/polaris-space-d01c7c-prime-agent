@@ -564,6 +564,52 @@ if __name__ == "__main__":
     unittest.main()
 
 class RlmCollectTest(unittest.TestCase):
+    def test_collect_receipt_only_follows_full_decode(self) -> None:
+        from test_repl import ReplProcess, wait_for_host_request
+
+        kernel = ReplProcess(env={"RLM_SESSION_ID": "", "PRIME_AGENT_KERNEL_OWNER_PID": ""})
+        self.addCleanup(kernel.close)
+        kernel.ready()
+        good = {"rlm_child_id": "sub-child", "status": "done", "settled": True, "answer_text": "result"}
+        for cell, rows, expected in [("ok", [good], True), ("bad", [good, {}], False), ("wrong", [good], None)]:
+            kernel.send({"type": "execute", "id": cell, "collectReceipts": True,
+                         "code": "import rlm\nresult = await rlm.collect()"})
+            request = wait_for_host_request(kernel, [])
+            self.assertTrue(request["data"].get("acceptReceipt"))
+            token = "unrelated" if expected is None else request["id"]
+            kernel.send({"type": "host_reply", "id": request["id"], "data": {
+                "status": "ok", "result": {"results": rows, "collectReceipt": token},
+            }})
+            events = kernel.until_done(cell)
+            self.assertEqual(events[-1]["status"], "error" if expected is False else "ok")
+            self.assertEqual([e for e in events if e["event"] == "collect_receipt"], [] if expected is None else [{
+                "event": "collect_receipt", "id": cell, "requestId": request["id"], "delivered": expected,
+            }])
+
+    def test_cancellation_only_releases_a_wait_on_a_receipt_aware_host(self) -> None:
+        from test_repl import ReplProcess, wait_for_host_request
+
+        kernel = ReplProcess(env={"RLM_SESSION_ID": "", "PRIME_AGENT_KERNEL_OWNER_PID": ""})
+        self.addCleanup(kernel.close)
+        kernel.ready()
+        for cell, support in [("old", {}), ("wait", {"collectReceipts": True})]:
+            # The second host request synchronizes with cancellation of the first.
+            kernel.send({"type": "execute", "id": cell, **support, "code": (
+                "import asyncio, rlm\ntask = asyncio.create_task(rlm.collect(timeout_ms=10000))\n"
+                "await asyncio.sleep(0)\nawait rlm.host_request('gate')\n"
+                "task.cancel()\nawait asyncio.gather(task, return_exceptions=True)\nprint('released')"
+            )})
+            first = wait_for_host_request(kernel, [])
+            second = wait_for_host_request(kernel, [])
+            self.assertEqual((first["data"]["type"], second["data"]["type"]), ("rlm.collect", "gate"))
+            self.assertEqual(bool(first["data"].get("acceptReceipt")), bool(support))
+            kernel.send({"type": "host_reply", "id": second["id"], "data": {"status": "ok", "result": {}}})
+            events = kernel.until_done(cell)
+            self.assertEqual(events[-1]["status"], "ok")
+            self.assertEqual([e for e in events if e["event"] == "collect_receipt"], [{
+                "event": "collect_receipt", "id": cell, "requestId": first["id"], "delivered": False,
+            }] if support else [])
+
     def test_collect_all_children_returns_typed_results(self) -> None:
         host_request = AsyncMock(
             return_value={

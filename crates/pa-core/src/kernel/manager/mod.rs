@@ -126,6 +126,8 @@ struct ExecBuffers {
     ended_turn: bool,
     /// Only allocated for positive-timeout collects: outstanding waits and their deadline.
     collect_wait: Option<tokio::sync::watch::Sender<(usize, tokio::time::Instant)>>,
+    // Scoped to this execution, not to a global roster or a reusable worker.
+    collect_replies: HashMap<String, host_requests::CollectReply>,
     /// Only `stop_cell` can acknowledge a stop in its own foreground result.
     stop_ack: Option<oneshot::Receiver<()>>,
     done_fields: Option<Value>,
@@ -482,7 +484,11 @@ pub struct ReplKernelManager {
     pub(crate) inner: Arc<Inner>,
 }
 
+type CollectAction = Box<dyn FnOnce() + Send>;
+
 tokio::task_local! {
+    pub(crate) static COLLECT_RECEIPTS: std::cell::RefCell<Vec<CollectAction>>;
+
     /// The kernel that requested a pinned factory admission. A clean restore
     /// may resume a role before its provisioner publishes this manager.
     pub(crate) static FACTORY_SPAWN_ORIGIN: ReplKernelManager;

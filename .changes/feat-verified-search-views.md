@@ -1,0 +1,1 @@
+- Large, complete repository and web searches now show a short preview to the model with a link back to the exact output. The original stays in the transcript and searches do not count as passed tests.

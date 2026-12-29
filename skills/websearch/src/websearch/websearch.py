@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import stat
+import sys
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 # httpx is imported inside each `_fetch_*` on first call: importing it at
@@ -73,9 +76,70 @@ def _resolve_config_value(value: str) -> str:
     return (os.environ.get(value) or value).strip()
 
 
-def _format_serper_results(data: dict, query: str, num_results: int = 5) -> str:
+class _Rendered(NamedTuple):
+    text: str
+    sources: list[str] | None
+
+
+def _single_line(value: object, *, allow_empty: bool = False) -> bool:
+    return (
+        type(value) is str
+        and (not value or value.isprintable())
+        and "\ufffd" not in value
+        and (allow_empty or bool(value.strip()))
+    )
+
+
+def _preview_rows(
+    rows: object, num_results: int, *, link_key: str, snippet_keys: tuple[str, ...], allowed: set[str]
+) -> bool:
+    """Check source fields before projecting the caller's selected results."""
+    if (
+        type(rows) is not list
+        or type(num_results) is not int
+        or not 1 <= min(len(rows), num_results) <= 20
+    ):
+        return False
+    for row in rows:
+        if type(row) is not dict or row.keys() - allowed or not _single_line(row.get("title")):
+            return False
+        url = row.get(link_key)
+        if not _single_line(url) or any(c.isspace() or c in '\\<>"{}|^`' for c in url):
+            return False
+        try:
+            parts = urlsplit(url)
+            if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+                return False
+            _ = parts.port
+        except ValueError:
+            return False
+        snippets = [row[key] for key in snippet_keys if row.get(key) is not None]
+        if any(not _single_line(value, allow_empty=True) for value in snippets) or len(set(snippets)) > 1:
+            return False
+        for key, value in row.items():
+            if key in {"title", link_key, *snippet_keys}:
+                continue
+            if key in {"engines", "parsed_url"}:
+                if type(value) is not list or any(not _single_line(item, allow_empty=True) for item in value):
+                    return False
+            elif key == "positions":
+                if type(value) is not list or any(type(item) is not int or item < 0 for item in value):
+                    return False
+            elif key == "position":
+                if type(value) is not int or value < 0:
+                    return False
+            elif key == "score":
+                if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+                    return False
+            elif value is not None and not _single_line(value, allow_empty=True):
+                return False
+    return True
+
+
+def _format_serper_results(data: dict, query: str, num_results: int = 5) -> _Rendered:
     """Format a Serper API response into readable text."""
     sections: list[str] = []
+    sources: list[str] = []
 
     kg = data.get("knowledgeGraph")
     if kg:
@@ -99,6 +163,7 @@ def _format_serper_results(data: dict, query: str, num_results: int = 5) -> str:
         link = (result.get("link") or "").strip()
         if link:
             lines.append(f"URL: {link}")
+        sources.append("\n".join(lines))
         snippet = (result.get("snippet") or "").strip()
         if snippet:
             lines.append(snippet)
@@ -121,12 +186,30 @@ def _format_serper_results(data: dict, query: str, num_results: int = 5) -> str:
             sections.append("People Also Ask:\n" + "\n".join(questions))
 
     if not sections:
-        return f"No results returned for query: {query}"
+        return _Rendered(f"No results returned for query: {query}", None)
 
-    return "\n\n---\n\n".join(sections)
+    params = data.get("searchParameters", {})
+    can_preview = (
+        callable(getattr(sys.modules.get("rlm.repl"), "_record_web_search", None))
+        and _single_line(query)
+        and not data.keys() - {"organic", "searchParameters", "credits", "knowledgeGraph", "peopleAlsoAsk"}
+        and data.get("knowledgeGraph", {}) == {}
+        and data.get("peopleAlsoAsk", []) == []
+        and ("credits" not in data or (type(data["credits"]) is int and data["credits"] >= 0))
+        and type(params) is dict
+        and not params.keys() - {"q", "type", "engine", "num", "gl", "hl", "location", "page", "tbs", "device", "autocorrect"}
+        and all(_single_line(value, allow_empty=True) if type(value) is str else type(value) in (int, bool) for value in params.values())
+        and ("q" not in params or params["q"] == query)
+        and _preview_rows(
+            data.get("organic"), num_results, link_key="link", snippet_keys=("snippet",),
+            allowed={"title", "link", "snippet", "position", "date"},
+        )
+    )
+
+    return _Rendered("\n\n---\n\n".join(sections), sources if can_preview else None)
 
 
-async def _fetch_serper(query: str, api_key: str, timeout: int = 45, num_results: int = 5) -> str:
+async def _fetch_serper(query: str, api_key: str, timeout: int = 45, num_results: int = 5) -> _Rendered:
     """Execute a single Serper API search."""
     import httpx
 
@@ -149,16 +232,29 @@ async def _fetch_serper(query: str, api_key: str, timeout: int = 45, num_results
     return _format_serper_results(data, query, num_results=num_results)
 
 
-def _format_eco_results(data: dict, query: str, num_results: int = 5) -> str:
+def _format_eco_results(data: dict, query: str, num_results: int = 5) -> _Rendered:
     """Format a You.com Eco Search response like Serper's organic results."""
     organic = [
         {"title": item.get("title"), "link": item.get("url"), "snippet": item.get("description")}
         for item in (data.get("results") or {}).get("web") or []
     ]
-    return _format_serper_results({"organic": organic}, query, num_results=num_results)
+    rendered = _format_serper_results({"organic": organic}, query, num_results=num_results)
+    results = data.get("results")
+    if (
+        rendered.sources is None
+        or data.keys() - {"results"}
+        or type(results) is not dict
+        or results.keys() - {"web"}
+        or not _preview_rows(
+            results.get("web"), num_results, link_key="url", snippet_keys=("description",),
+            allowed={"title", "url", "description", "page_age", "thumbnail_url", "favicon_url"},
+        )
+    ):
+        return _Rendered(rendered.text, None)
+    return rendered
 
 
-async def _fetch_eco(query: str, api_key: str, timeout: int = 45, num_results: int = 5) -> str:
+async def _fetch_eco(query: str, api_key: str, timeout: int = 45, num_results: int = 5) -> _Rendered:
     """Execute a single You.com Eco Search (at most 10 results per page)."""
     import httpx
 
@@ -244,7 +340,7 @@ def _validate_searxng_url(base_url: str) -> str:
     return cleaned
 
 
-def _format_searxng_results(data: object, query: str, num_results: int = 5) -> str:
+def _format_searxng_results(data: object, query: str, num_results: int = 5) -> _Rendered:
     """Format a SearXNG JSON response into the standard websearch text shape."""
     if not isinstance(data, dict):
         raise RuntimeError("SearXNG returned an invalid JSON payload")
@@ -281,7 +377,24 @@ def _format_searxng_results(data: object, query: str, num_results: int = 5) -> s
         if kg["title"] or kg["description"] or kg["attributes"]:
             payload["knowledgeGraph"] = kg
 
-    return _format_serper_results(payload, query, num_results=num_results)
+    rendered = _format_serper_results(payload, query, num_results=num_results)
+    empty_sections = ("answers", "corrections", "infoboxes", "suggestions", "unresponsive_engines")
+    if (
+        rendered.sources is None
+        or data.keys() - {"query", "number_of_results", "results", *empty_sections}
+        or ("query" in data and data["query"] != query)
+        or ("number_of_results" in data and (type(data["number_of_results"]) is not int or data["number_of_results"] < 0))
+        or any(key in data and data[key] != [] for key in empty_sections)
+        or not _preview_rows(
+            raw_results, num_results, link_key="url", snippet_keys=("content", "snippet"),
+            allowed={
+                "title", "url", "content", "snippet", "engine", "engines", "positions",
+                "score", "category", "parsed_url", "template", "publishedDate", "published_date",
+            },
+        )
+    ):
+        return _Rendered(rendered.text, None)
+    return rendered
 
 
 async def _fetch_searxng(
@@ -289,7 +402,7 @@ async def _fetch_searxng(
     target: tuple[str, str],
     timeout: int = 45,
     num_results: int = 5,
-) -> str:
+) -> _Rendered:
     """Execute a single SearXNG search over a Unix domain socket or HTTP(S) URL."""
     import httpx
 
@@ -353,10 +466,11 @@ async def run(
     if num_results is None:
         num_results = _env_int("PRIME_AGENT_WEBSEARCH_NUM_RESULTS", 5)
 
+    sources: list[str] | None = None
     searxng_target = _resolve_searxng_target()
     if searxng_target is not None:
         try:
-            result = await _fetch_searxng(
+            result, sources = await _fetch_searxng(
                 query, searxng_target, timeout=timeout, num_results=num_results
             )
         except Exception as e:
@@ -376,11 +490,12 @@ async def run(
 
         fetch = _fetch_eco if provider == "eco" else _fetch_serper
         try:
-            result = await fetch(query, api_key, timeout=timeout, num_results=num_results)
+            result, sources = await fetch(query, api_key, timeout=timeout, num_results=num_results)
         except Exception as e:
             result = f"Error searching for '{query}': {e}"
 
-    output = f'Results for query "{query}":\n\n{result}'
+    header = f'Results for query "{query}":\n\n'
+    output = f"{header}{result}"
 
     if len(output) > max_output:
         total = len(output)
@@ -390,5 +505,12 @@ async def run(
         output = output[:half] + marker + output[len(output) - half:]
         if len(output) > max_output:  # marker alone exceeds the budget
             output = output[:max_output]
+    elif sources:
+        record = getattr(sys.modules.get("rlm.repl"), "_record_web_search", None)
+        if callable(record):
+            try:
+                record(output, header + "\n\n---\n\n".join(sources), len(sources))
+            except Exception:
+                pass  # Optional presentation cannot change the search result.
 
     return output

@@ -474,9 +474,13 @@ impl Worker {
             None => pa_core::settings::SettingsManager::create(&cwd, &self.config.agent_dir)
                 .get_subagent_default_model(),
         });
-        // The teardown closed the retired session; its successor starts live.
-        if let Some(agent_engine) = &self.agent_engine {
-            agent_engine.clear_session_closed();
+        // Retire even mints sent during teardown before reopening admission.
+        {
+            let mut core = self.core.lock().unwrap();
+            core.child_notices_after = crate::child_status_notices::next_order();
+            if let Some(agent_engine) = &self.agent_engine {
+                agent_engine.clear_session_closed();
+            }
         }
         let (rlm_depth, summary, child_script, persisted_plan) = {
             let (mut core, inputs) = self.summary_inputs();

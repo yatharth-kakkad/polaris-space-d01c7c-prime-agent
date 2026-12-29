@@ -1,0 +1,1 @@
+- A parent that collects a child’s full answer no longer needs a second turn for that run’s pending completion notice. Failed runs and explicit messages still get through.

@@ -1404,6 +1404,130 @@ async fn children_run_during_the_parent_turn_without_collect() {
     }
 }
 
+/// The parent and both children use the real agent engine: only a clean final
+/// assistant stop (not a synthetic scripted row) certifies a collected answer.
+#[test]
+fn collected_answer_does_not_wake_the_parent_but_an_uncollected_sibling_does() {
+    use pa_types::inbox_notice::{INBOX_NOTICE_CUSTOM_TYPE, RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let socket = dir.path().join("daemon.sock");
+    let agent_dir = dir.path().join("agent");
+    let sessions = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions).expect("sessions dir");
+    let child_script = dir.path().join("child.json");
+    let answer = format!(
+        "{} complete",
+        "x".repeat(pa_daemon::rlm_child_model::ANSWER_PREVIEW_MAX_CHARS)
+    );
+    std::fs::write(
+        &child_script,
+        json!({ "engine": "faux", "responses": [answer] }).to_string(),
+    )
+    .expect("write child script");
+
+    let collect = r#"
+kid = await rlm.spawn("answer the question", name="collected")
+row, = await rlm.collect(kid, timeout_ms=60000)
+assert row.settled and row.status == "done" and not row.replied_since_task
+print(row.answer_text)
+"#;
+    let cell = |code: &str| {
+        json!({ "content": [
+            { "type": "toolCall", "name": "python_repl", "arguments": { "code": code } }
+        ] })
+    };
+    let script = dir.path().join("parent.json");
+    std::fs::write(
+        &script,
+        json!({
+            "engine": "faux",
+            "responses": [
+                cell(collect),
+                "answer received",
+                cell("await rlm.spawn('answer the question', name='sibling')"),
+                "sibling dispatched",
+                "sibling notice received"
+            ]
+        })
+        .to_string(),
+    )
+    .expect("write parent script");
+
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let (mut client, _) = Client::connect(&socket);
+    let mut request = |command: &Value| {
+        let id = command["type"].as_str().expect("command type");
+        client.send_command(id, command);
+        let mut response = client.read_response_slow(id);
+        assert_eq!(response["success"], true, "{id} failed: {response}");
+        response["data"].take()
+    };
+    // Without an explicit kernel interpreter, bootstrap this checkout in a private venv.
+    let mut env = json!({
+        "PI_OFFLINE": "1",
+        "PRIME_AGENT_CODING_AGENT_DIR": agent_dir,
+        "PRIME_AGENT_KERNEL_VENV": dir.path().join("kernel-venv")
+    });
+    if let Ok(python) = std::env::var("PA_E2E_KERNEL_PYTHON") {
+        env["PRIME_AGENT_KERNEL_PYTHON"] = python.into();
+    }
+    let parent = request(&json!({
+        "type": "create", "name": "parent", "launchEnv": env,
+        "config": {
+            "cwd": dir.path(), "sessionDir": sessions,
+            "script": script, "childScript": child_script
+        }
+    }));
+    let id = parent["activeSessionId"].as_str().expect("parent id");
+    let mut run_turn = |message: &str| {
+        request(&json!({ "type": "prompt", "activeSessionId": id, "message": message }));
+        // The barrier waits for the watcher to settle and for any turn it queued.
+        request(&json!({
+            "type": "wait_for_idle", "activeSessionId": id, "waitForRlmQuiescence": true
+        }));
+        request(&json!({ "type": "get_messages", "activeSessionId": id }))["messages"]
+            .as_array()
+            .expect("parent messages")
+            .clone()
+    };
+
+    let first = run_turn("collect one child");
+    assert!(
+        first.iter().any(|row| {
+            row["role"] == "toolResult" && row["content"].to_string().contains(&answer)
+        }),
+        "collect did not return the full answer: {first:?}"
+    );
+    let replies: Vec<_> = first
+        .iter()
+        .filter(|row| row["role"] == "assistant")
+        .map(|row| row["content"][0]["text"].as_str())
+        .collect();
+    assert_eq!(replies, [None, Some("answer received")], "{first:?}");
+
+    // Launch the sibling only after the first barrier, so a legitimate wake
+    // cannot mask an extra model call for the already collected answer.
+    let all = run_turn("leave the sibling uncollected");
+    request(&json!({ "type": "kill", "activeSessionId": id }));
+    let notices: Vec<_> = all
+        .iter()
+        .filter(|row| {
+            row["customType"] == INBOX_NOTICE_CUSTOM_TYPE
+                || row["customType"] == RLM_CHILD_TERMINAL_NOTICE_CUSTOM_TYPE
+        })
+        .collect();
+    assert_eq!(notices.len(), 1, "{all:?}");
+    assert_eq!(notices[0]["details"]["count"], 1, "{notices:?}");
+    assert!(
+        notices[0]["content"]
+            .as_str()
+            .expect("inbox notice")
+            .contains("[child-exited: no-reply child:sibling]"),
+        "{notices:?}"
+    );
+}
+
 #[tokio::test]
 async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
     let dir = tempfile::TempDir::new().expect("temp dir");

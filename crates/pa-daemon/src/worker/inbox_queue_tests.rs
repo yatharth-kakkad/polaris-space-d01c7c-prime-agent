@@ -6,6 +6,8 @@ use super::queue::{refresh_inbox_wake_rows, INBOX_ARRIVAL_QUEUE_KEY, INBOX_REMIN
 use super::*;
 use pa_core::session_engine::inbox::SessionInbox;
 
+mod child_completion;
+
 fn worker_with_journal() -> Arc<Worker> {
     let dir = std::env::temp_dir().join(format!("pa-worker-inbox-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

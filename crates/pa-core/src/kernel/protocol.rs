@@ -185,7 +185,15 @@ impl Event {
 /// display or host-request surfaces available to user code.
 pub(crate) enum KernelEvent {
     Standard(Event),
-    VerifyExit { id: String, data: Value },
+    VerifyExit {
+        id: String,
+        data: Value,
+    },
+    CollectReceipt {
+        id: String,
+        request_id: String,
+        delivered: bool,
+    },
 }
 
 /// Parse one protocol line into an event, or explain why the frame is invalid.
@@ -201,6 +209,7 @@ pub fn parse_event(line: &str) -> Result<Event, String> {
     match parse_kernel_event(line)? {
         KernelEvent::Standard(event) => Ok(event),
         KernelEvent::VerifyExit { .. } => Err("private verification event".to_owned()),
+        KernelEvent::CollectReceipt { .. } => Err("private collection receipt".to_owned()),
     }
 }
 
@@ -257,6 +266,26 @@ pub(super) fn parse_kernel_event(line: &str) -> Result<KernelEvent, String> {
             Ok(Event::Result { id, text })
         }
         "display" => Ok(Event::Display { id: id("id"), data }),
+        "collect_receipt" => {
+            let id = id("id")
+                .filter(|id| !id.is_empty())
+                .ok_or("collection receipt without cell")?;
+            let request_id = obj
+                .get("requestId")
+                .and_then(Value::as_str)
+                .filter(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or("invalid collection request id")?
+                .to_owned();
+            let delivered = obj
+                .get("delivered")
+                .and_then(Value::as_bool)
+                .ok_or("invalid collection receipt")?;
+            return Ok(KernelEvent::CollectReceipt {
+                id,
+                request_id,
+                delivered,
+            });
+        }
         "verify_exit" => {
             let id = id("id")
                 .filter(|id| !id.is_empty())
