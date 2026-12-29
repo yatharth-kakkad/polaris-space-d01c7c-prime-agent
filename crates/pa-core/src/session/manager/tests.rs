@@ -131,6 +131,54 @@ fn open_repairs_and_resumes() {
 }
 
 #[test]
+fn reopen_preserves_rows_across_a_torn_utf8_append() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("torn.jsonl");
+    let header = serde_json::json!({
+        "type": "session", "version": CURRENT_SESSION_VERSION, "id": "original",
+        "timestamp": format_iso_now(), "cwd": "/w",
+    });
+    let assistant = serde_json::json!({
+        "type": "message", "id": "before", "parentId": null, "timestamp": format_iso_now(),
+        "message": {
+            "role": "assistant", "content": [], "api": "openai-completions",
+            "provider": "openai", "model": "test", "usage": pa_types::ai::Usage::default(),
+            "stopReason": "stop", "timestamp": 0,
+        },
+    });
+    let usage = pa_types::ai::Usage {
+        input: 1,
+        total_tokens: 1,
+        ..pa_types::ai::Usage::default()
+    };
+    let attribution = serde_json::json!({
+        "type": "child_usage_attributed", "id": "after", "parentId": "before",
+        "timestamp": format_iso_now(), "targetId": "before", "childUsage": usage,
+        "aggregateUsage": usage,
+    });
+    let expected = parse_session_entries(&format!("{header}\n{assistant}\n{attribution}\n"));
+    // A leading blank must not hide the header. With a damaged tail, repair
+    // must remove only that tail and preserve the interior bytes verbatim.
+    for (prefix, torn_tail) in [("\n", ""), ("", "{")] {
+        let mut history = format!("{prefix}{header}\n{assistant}\n").into_bytes();
+        history.extend_from_slice(b"{\"type\":\"session_info\",\"name\":\"\xf0\x9f");
+        std::fs::write(&file, &history).unwrap();
+        window::append_cached(
+            &file,
+            format!("{attribution}\n{torn_tail}").as_bytes(),
+            window::AppendOwnership::Unleased,
+        )
+        .unwrap();
+        history.extend_from_slice(format!("\n{attribution}\n").as_bytes());
+
+        let reopened = SessionManager::open(tmp.path(), tmp.path(), &file);
+        assert_eq!(reopened.get_session_id(), "original");
+        assert_eq!(reopened.get_all_entries(), expected);
+        assert_eq!(std::fs::read(&file).unwrap(), history);
+    }
+}
+
+#[test]
 fn flush_now_durability_without_assistant() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("sessions");

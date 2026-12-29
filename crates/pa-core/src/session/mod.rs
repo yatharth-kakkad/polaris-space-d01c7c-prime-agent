@@ -116,8 +116,12 @@ fn civil_days(year: i64, month: i64, day: i64) -> Option<i64> {
 /// Parse a session file body into entries; malformed lines are skipped.
 #[must_use]
 pub fn parse_session_entries(content: &str) -> Vec<FileEntry> {
+    parse_session_lines(content.trim().lines())
+}
+
+fn parse_session_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<FileEntry> {
     let mut entries = Vec::new();
-    for line in content.trim().lines() {
+    for line in lines {
         if line.trim().is_empty() {
             continue;
         }

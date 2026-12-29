@@ -128,7 +128,7 @@ pub fn repair_jsonl_damage(file_path: &Path) {
                 true
             };
             if keep {
-                output.write_all(String::from_utf8_lossy(content).as_bytes())?;
+                output.write_all(content)?;
                 output.write_all(b"\n")?;
             }
             line.clear();
@@ -155,10 +155,20 @@ pub fn load_entries_from_file(file_path: &Path, repair: bool) -> Vec<FileEntry> 
     if repair {
         repair_jsonl_damage(file_path);
     }
-    let Ok(content) = std::fs::read_to_string(file_path) else {
+    let Ok(content) = std::fs::read(file_path) else {
         return Vec::new();
     };
-    finalize_loaded_entries(parse_session_entries(&content))
+    let entries = if let Ok(text) = std::str::from_utf8(&content) {
+        parse_session_entries(text)
+    } else {
+        // A later append can leave a torn UTF-8 sequence on an interior line.
+        // Decode per row so only the malformed rows are skipped.
+        let lines = content
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok());
+        crate::session::parse_session_lines(lines)
+    };
+    finalize_loaded_entries(entries)
 }
 
 /// Finalize: entries need a valid header first; attributions fold in.
