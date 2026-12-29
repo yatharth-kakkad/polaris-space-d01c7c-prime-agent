@@ -1,4 +1,4 @@
-"""Conservative summaries of directly observed ripgrep output.
+"""Conservative summaries of directly observed repository and web searches.
 
 These helpers do not establish process identity, completion, freshness, or
 that output was displayed. The caller must establish those facts separately.
@@ -30,6 +30,29 @@ _UNSAFE_CATEGORIES = {"Cc", "Cf", "Cs", "Zl", "Zp"}
 
 def _safe(text: str) -> bool:
     return all(unicodedata.category(char) not in _UNSAFE_CATEGORIES for char in text)
+
+
+def web_preview_matches(text: str, preview: str, count: int) -> bool:
+    """Check an observed producer's source list against its exact formatted result."""
+    if text.startswith("websearch / "):
+        return text.count("\n## ") == count and preview == "".join(
+            line for line in text.splitlines(keepends=True) if not line.startswith("Snippet: ")
+        )
+    # The bundled skill prints unlabeled organic snippets. Keep the header,
+    # every numbered title, URL and delimiter. Nothing else can be omitted.
+    header, _, cards = text.partition("\n\n")
+    if not re.fullmatch(r'Results for query ".+":', header):
+        return False
+    sources = []
+    for index, card in enumerate(cards.split("\n\n---\n\n", count)):
+        lines = card.split("\n", 3)
+        if (
+            len(lines) not in (2, 3) or not lines[0].startswith(f"Result {index}: ")
+            or not lines[1].startswith(("URL: https://", "URL: http://"))
+        ):
+            return False
+        sources.append("\n".join(lines[:2]))
+    return len(sources) == count and preview == header + "\n\n" + "\n\n---\n\n".join(sources)
 
 
 def _literal_words(command: str) -> list[str] | None:

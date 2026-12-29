@@ -1539,6 +1539,24 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
             self.assertEqual(stream_text(events, "stdout"), "\n".join(matches[:-1]) + "\n")
             self.assertNotIn("searchOutcome", events[-1])
 
+    def test_search_bundled_web_preview_keeps_every_source_and_only_omits_snippets(self):
+        preview = 'Results for query "fixture":\n\nResult 0: A\nURL: https://example.org/'
+        text = preview + "\n" + "界" * 800
+        for case, raw, summary, eligible in [
+            ("clean", text, preview, True),
+            ("different_source", text, preview + "b", False),
+            ("extra_note", text + "\npartial service", preview, False),
+        ]:
+            with self.subTest(case=case):
+                code = (
+                    "from rlm.repl import _record_web_search\n"
+                    f"text = {raw!r}\n_record_web_search(text, {summary!r}, 1)\ntext"
+                )
+                events = self.repl.execute(case, code)
+                self.assertEqual(stream_text(events, "result"), repr(raw))
+                self.assertNotIn("check", events[-1])
+                self.assertEqual(events[-1].get("searchOutcome", {}).get("preview"), summary if eligible else None)
+
     def test_search_web_observation_requires_one_unmixed_display_in_the_same_cell(self):
         head = "websearch / SearXNG / live\n\n## A\nURL: https://example.org/\nEngines: brave\n"
         text = head + "Snippet: " + "界" * 800 + "\n\n"

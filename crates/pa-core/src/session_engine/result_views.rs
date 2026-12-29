@@ -150,23 +150,37 @@ fn search_metadata(details: &Value, text: &str) -> Option<String> {
             }
         }
         "web" => {
-            let mut lines = preview.lines().filter(|row| !row.is_empty());
             if outcome.as_object()?.len() != 6
                 || count > 20
                 || details.get("shellOutcomes").is_some()
                 || details.get("bashCommands").is_some()
-                || lines
-                    .next()?
-                    .strip_prefix("websearch / ")?
-                    .trim()
-                    .is_empty()
             {
                 return None;
             }
-            for _ in 0..count {
-                for prefix in ["## ", "URL: ", "Engines: "] {
-                    if lines.next()?.strip_prefix(prefix)?.trim().is_empty() {
+            let mut lines = preview.lines().filter(|row| !row.is_empty());
+            let header = lines.next()?;
+            if header.starts_with("Results for query \"") && header.ends_with("\":") {
+                for i in 0..count {
+                    if (i > 0 && lines.next()? != "---")
+                        || lines
+                            .next()?
+                            .strip_prefix(&format!("Result {i}: "))?
+                            .trim()
+                            .is_empty()
+                        || lines.next()?.strip_prefix("URL: ")?.trim().is_empty()
+                    {
                         return None;
+                    }
+                }
+            } else {
+                if header.strip_prefix("websearch / ")?.trim().is_empty() {
+                    return None;
+                }
+                for _ in 0..count {
+                    for prefix in ["## ", "URL: ", "Engines: "] {
+                        if lines.next()?.strip_prefix(prefix)?.trim().is_empty() {
+                            return None;
+                        }
                     }
                 }
             }

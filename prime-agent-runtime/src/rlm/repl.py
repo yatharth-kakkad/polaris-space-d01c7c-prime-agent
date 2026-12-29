@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import file_guard
-from ._search import rg_mode, rg_summary
+from ._search import rg_mode, rg_summary, web_preview_matches
 from .bash import BashResult, _BASH_COMMAND_MIME, _kill_live_handles, _rehydrate_persistent_shells
 from .factory import schedule_activity
 
@@ -255,12 +255,7 @@ class _CellExecution:
                 if commands or search.generation != generation:
                     return
                 preview, count = search.preview, search.count
-                if (
-                    search.output.count("\n## ") != count
-                    or preview != "".join(
-                        line for line in search.output.splitlines(keepends=True) if not line.startswith("Snippet: ")
-                    )
-                ):
+                if not web_preview_matches(search.output, preview, count):
                     return
                 source = {"kind": "web"}
             else:
@@ -508,7 +503,7 @@ def _record_web_search(text: str, preview: str, count: int) -> None:
         cell.commands or type(count) is not int or not 1 <= count <= 20
         or type(text) is not str or len(text) > _DEFAULT_MAX_OUTPUT_CHARS
         or type(preview) is not str or len(preview) > _SEARCH_PREVIEW_BYTES
-        or not text.startswith("websearch / ") or "\ufffd" in text or not text.replace("\n", "").isprintable()
+        or "\ufffd" in text or not text.replace("\n", "").isprintable()
     ):
         cell.search_veto = True
         return
