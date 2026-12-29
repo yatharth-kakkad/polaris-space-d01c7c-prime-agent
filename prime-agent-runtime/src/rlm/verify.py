@@ -260,6 +260,10 @@ async def run(
     if not isinstance(run_id, str) or not run_id:
         raise RuntimeError("Verification could not start without a host run ID.")
 
+    # A check may run entirely in Python, with no shell launch. This is
+    # discovery only: neither the verdict nor its watches authorize deletion.
+    from .cleanup import note_project
+    note_project(launch_cwd)
     probe = _Probe(run_id, cwd=launch_cwd)
     # Default to failure so cancellation propagates without leaving a successful receipt.
     shell = isinstance(active_check, str)

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import cleanup
 from .bash import (
     BashHandle,
     BashResult,
@@ -1484,6 +1485,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    cleanup = cleanup
     plan = plan
     query = staticmethod(query)
     map = staticmethod(map_queries)
@@ -1540,6 +1542,7 @@ __all__ = [
     "bash",
     "bash_watchdog",
     "board",
+    "cleanup",
     "delete_subagent",
     "emit",
     "end_turn",

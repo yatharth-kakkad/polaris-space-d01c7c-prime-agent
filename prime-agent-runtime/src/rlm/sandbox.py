@@ -416,6 +416,9 @@ def create(
             (work / rel).mkdir(parents=True, exist_ok=True)
         else:
             baseline = _copy_baseline(source, work)
+        # Tag the durable source, not a soon-to-disappear child checkout.
+        from .cleanup import note_project
+        note_project(str(repo or source))
         sb = Sandbox(
             sandbox_id=state.name, label=label, kind="git_worktree" if repo else "copy",
             source_dir=str(source), repo_root=str(repo) if repo else None,

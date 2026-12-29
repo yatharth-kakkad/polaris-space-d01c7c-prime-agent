@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
 
 from . import _winjob, file_guard
+from .cleanup import note_project
 from .inbox_lifecycle import NoticeLifecycle
 from .verify import _in_probe, _track_shell
 
@@ -2671,6 +2672,7 @@ def bash(
             }
         }
     )
+    note_project(handle._launch_cwd)
     return handle
 
 

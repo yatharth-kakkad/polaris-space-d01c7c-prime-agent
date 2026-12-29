@@ -1,0 +1,1 @@
+- Saved sessions on POSIX can tag projects and release private, disposable build output for native review and cleanup, or discard it when a task ends.
