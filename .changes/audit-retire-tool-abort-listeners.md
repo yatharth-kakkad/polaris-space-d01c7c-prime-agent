@@ -1,0 +1,1 @@
+- Fixed a memory leak in long sessions by releasing tool cancellation listeners when each run ends.

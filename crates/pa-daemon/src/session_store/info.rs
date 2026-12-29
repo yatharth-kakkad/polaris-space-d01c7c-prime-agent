@@ -450,7 +450,7 @@ pub(crate) fn read_session_info_from(
                 .map(|duration| duration.as_millis() as u64)
         })
     };
-    let info = state.build_info(path, stats_mtime_ms, Some(&torn_tail))?;
+    let info = state.build_info(path, stats_mtime_ms, std::str::from_utf8(&torn_tail).ok())?;
     // A concurrent append/replacement must never certify stale metadata;
     // records without message timestamps never certify either.
     let modified_ms = state.acc.last_activity_ms.unwrap_or(0);
@@ -479,15 +479,15 @@ impl SessionScanState {
         &mut self,
         reader: &mut std::io::BufReader<&mut fs::File>,
         size: u64,
-    ) -> Option<String> {
-        let mut line = String::new();
+    ) -> Option<Vec<u8>> {
+        let mut line = Vec::new();
         loop {
             line.clear();
-            let consumed = std::io::BufRead::read_line(reader, &mut line).ok()?;
+            let consumed = std::io::BufRead::read_until(reader, b'\n', &mut line).ok()?;
             if consumed == 0 {
                 break;
             }
-            let complete = line.ends_with('\n');
+            let complete = line.ends_with(b"\n");
             if !complete && (self.offset + consumed as u64) >= size {
                 // A torn trailing line: the cursor stays put so the completed
                 // line folds on the next scan.
@@ -496,14 +496,20 @@ impl SessionScanState {
             if complete {
                 line.pop();
             }
-            fold_scan_entry(&mut self.acc, &line)?;
+            // Repair can leave torn UTF-8 between good entries. Skip it only
+            // after the header, but count its original bytes for resume.
+            match std::str::from_utf8(&line) {
+                Ok(raw) => fold_scan_entry(&mut self.acc, raw)?,
+                Err(_) if self.acc.header.is_none() => return None,
+                Err(_) => {}
+            }
             self.offset += consumed as u64;
-            self.advance_tail(line.as_bytes());
+            self.advance_tail(&line);
             if !complete {
                 break;
             }
         }
-        Some(String::new())
+        Some(Vec::new())
     }
 
     /// Derive the listing row. A non-empty torn tail folds into a SNAPSHOT
@@ -701,6 +707,38 @@ pub fn find_most_recent_session_for_cwd(session_dir: &Path, cwd: &str) -> Option
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn roster_skips_invalid_utf8_and_resumes_a_split_character() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repaired.jsonl");
+        let header =
+            r#"{"type":"session","id":"s","timestamp":"2026-10-11T00:00:00.000Z","cwd":"/repo"}"#;
+        let before = r#"{"type":"message","id":"a","timestamp":"2026-10-11T00:00:01.000Z","message":{"role":"user","content":"before","timestamp":1}}"#;
+        let after = r#"{"type":"message","id":"b","timestamp":"2026-10-11T00:00:02.000Z","message":{"role":"assistant","timestamp":2}}"#;
+        let mut file = fs::File::create(&path).unwrap();
+        writeln!(file, "{header}\n{before}").unwrap();
+        file.write_all(b"{\"type\":\"message\",\"id\":\"bad\",\"timestamp\":\"\xff\"}\n")
+            .unwrap();
+        writeln!(file, "{after}").unwrap();
+        file.write_all(
+            b"{\"type\":\"session_info\",\"id\":\"n\",\"timestamp\":\"t\",\"name\":\"caf\xc3",
+        )
+        .unwrap();
+
+        let initial = read_session_info(&path).unwrap();
+        assert_eq!((initial.message_count, initial.name.as_deref()), (2, None));
+        file.write_all(b"\xa9\"}\n").unwrap();
+        assert_eq!(
+            list_sessions(dir.path()),
+            [SessionInfo {
+                name: Some("café".to_string()),
+                ..initial
+            }]
+        );
+    }
 
     #[test]
     fn cached_prefix_resume_subtracts_a_duplicate_attribution_once() {

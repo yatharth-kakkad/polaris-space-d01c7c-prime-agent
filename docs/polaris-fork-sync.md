@@ -1,6 +1,14 @@
-# Polaris Fork Sync and Release Operations
+# Polaris fork sync and release operations
 
-This fork (`yatharth-kakkad/prime-agent`) tracks canonical `PrimeIntellect-ai/prime-agent` releases while carrying a small, modular set of Polaris integration commits.
+## Polaris Space
+
+`yatharth-kakkad/polaris-space-d01c7c-prime-agent` integrates changes through pull requests against `main`. This is not a clean mirror. Do not create a `polaris` branch or reset `main` to follow the instructions below. The Space skips the scheduled sync before checkout. Manual dispatch still expects the legacy branch and is not the Space release process.
+
+Polaris checks [Space releases](https://github.com/yatharth-kakkad/polaris-space-d01c7c-prime-agent/releases) using `latest.json`. A `manifest.json` alone is not the updater feed.
+
+## Legacy fork only
+
+The rest of this guide describes `yatharth-kakkad/prime-agent`, where the `polaris` branch tracks canonical `PrimeIntellect-ai/prime-agent` releases with local integration commits.
 
 ## Branch model
 
@@ -69,7 +77,7 @@ gh pr create --repo PrimeIntellect-ai/prime-agent --base main
 
 Once the PR lands in an upstream release, the next automated rebase detects the equivalent patch and drops the duplicate commit from `polaris` cleanly.
 
-## How Polaris consumes fork releases
+## Legacy fork release format
 
 Each published release on `yatharth-kakkad/prime-agent` uses tag `<upstreamTag>-polaris.<n>` (for example `v0.10.8-polaris.1`, incrementing `<n>` if additional Polaris patches ship on the same upstream tag). Stable upstream tags publish as standard releases; explicit prerelease `upstream_ref` runs publish with `--prerelease`.
 
@@ -113,4 +121,4 @@ Each published release on `yatharth-kakkad/prime-agent` uses tag `<upstreamTag>-
 }
 ```
 
-Polaris's component updater and packaging flow (`prime-workspace` `integrations/components/` and `docs/component-updates.md`) can read `manifest.json` directly to verify `upstreamTag`, `upstreamCommit`, `forkCommit`, `archiveSha256`, `archiveBytes`, `executableSha256`, and `builtAt`, download the matching `prime-agent-<version>-darwin-arm64.tar.gz` asset, check its hash against `<archive>.archive-sha256` or `SHA256SUMS`, and verify `<extracted>/prime-agent --version` reports `<version>` from the packaged `package.json`.
+For a legacy build, use `manifest.json` to check the source commits and archive metadata. Compare the archive hash with `<archive>.archive-sha256` or `SHA256SUMS`, and verify that `<extracted>/prime-agent --version` agrees with the packaged `package.json`.

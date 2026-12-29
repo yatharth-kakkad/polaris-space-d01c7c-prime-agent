@@ -83,15 +83,13 @@ impl AgentTool for ToolDefinitionBridge {
         Box::pin(async move {
             let abort = crate::tools::tool_definition::AbortSignal::new();
             {
-                // Wire the loop's signal into the tool's cancellation token.
+                // A backgrounded cell can outlive this call. Forward aborts for
+                // the rest of the run without keeping its signal alive.
                 let abort = abort.clone();
-                let signal = signal.clone();
                 tokio::spawn(async move {
-                    // Park on the signal's watch channel: an abort fires the token
-                    // immediately, and an uninterrupted call leaves no wake-up work behind —
-                    // a completed tool call must not keep a 10 ms polling task alive.
-                    signal.aborted().await;
-                    abort.cancel();
+                    if signal.wait_for_abort_or_close().await {
+                        abort.cancel();
+                    }
                 });
             }
             // Streamed tool updates become `tool_execution_update` events — the same
@@ -177,6 +175,82 @@ mod tests {
                     Ok(ToolExecutionResult::text(format!("echo: {text}")))
                 })
             }),
+        }
+    }
+
+    fn observed_call(
+        mut definition: ToolDefinition,
+        signal: AbortSignal,
+    ) -> (
+        pa_agent::BoxFut<'static, anyhow::Result<AgentToolResult>>,
+        tokio::sync::mpsc::UnboundedReceiver<crate::AbortSignal>,
+    ) {
+        // Keep a copy of the tool token, as a backgrounded REPL cell would.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let execute = definition.execute;
+        definition.execute = Arc::new(move |id, params, token, update| {
+            tx.send(token.clone().unwrap()).unwrap();
+            execute(id, params, token, update)
+        });
+        let call = bridge_tool(definition).execute(
+            "call".to_string(),
+            serde_json::json!({ "text": "hi" }),
+            signal,
+            Arc::new(|_| {}),
+        );
+        (call, rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finished_runs_retire_tool_listeners_without_cancelling_background_work() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+        let controller = pa_agent::abort::AbortController::new();
+        let mut retained = Vec::new();
+        for is_error in [false, true] {
+            let (call, mut tokens) = observed_call(echo_definition(is_error), controller.signal());
+            assert_eq!(call.await.is_err(), is_error);
+            retained.push(tokens.try_recv().unwrap());
+        }
+        drop(controller);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while metrics.num_alive_tasks() != baseline {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tool listeners outlived the run");
+        assert!(retained.iter().all(|token| !token.is_cancelled()));
+    }
+
+    #[tokio::test]
+    async fn run_abort_reaches_both_a_returned_tool_and_the_pending_call() {
+        use pa_agent::abort::{is_abort_error, race_with_abort, AbortController};
+
+        let controller = AbortController::new();
+        let signal = controller.signal();
+        let (call, detached) = observed_call(echo_definition(/*is_error*/ false), signal.clone());
+        call.await.unwrap();
+        // Let the first listener park before the next tool starts.
+        tokio::task::yield_now().await;
+
+        let pending = ToolDefinition {
+            execute: Arc::new(|_, _, _, _| Box::pin(std::future::pending())),
+            ..echo_definition(/*is_error*/ false)
+        };
+        let (call, active) = observed_call(pending, signal.clone());
+        let mut race = Box::pin(race_with_abort(call, &signal));
+        assert!(futures::poll!(&mut race).is_pending());
+        controller.abort();
+        assert!(is_abort_error(&race.await.unwrap_err()));
+        drop(signal);
+        drop(controller);
+
+        for mut tokens in [detached, active] {
+            let token = tokens.try_recv().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled())
+                .await
+                .expect("both tools must receive the run abort");
         }
     }
 

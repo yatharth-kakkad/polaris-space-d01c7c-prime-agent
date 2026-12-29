@@ -1,0 +1,1 @@
+- Reopening a session now preserves valid history before and after a write interrupted in the middle of a UTF-8 character.

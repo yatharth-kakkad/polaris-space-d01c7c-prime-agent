@@ -1,9 +1,8 @@
-//! Equivalence tests for the streamed session reader: the line-by-line `SessionFile::open`
-//! must behave exactly like the whole-body `read_to_string` reader it replaced (the
-//! reference below is that old code, verbatim) — invariant-by-test, not by reasoning.
+//! Equivalence tests for the streamed session reader on valid UTF-8, plus the
+//! malformed-byte cases where the whole-body reader cannot retain valid rows.
 
 use super::{fold_child_usage_attributions, SessionEntry, SessionFile};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::io::Write;
 
 /// The pre-streaming reference reader: the `read_to_string` + `lines`
@@ -103,10 +102,8 @@ fn streamed_open_matches_the_whole_file_reader_on_unix_files_with_a_trailing_new
 }
 
 #[test]
-fn streamed_open_fails_on_invalid_utf8_like_the_whole_file_read() {
-    // The whole-body `read_to_string` failed on invalid UTF-8 anywhere in the file; the
-    // streamed read surfaces the same failure as an open error instead of silently
-    // skipping the row.
+fn streamed_open_rejects_invalid_utf8_in_the_last_record() {
+    // Even a newline-terminated malformed last record is not an interior row.
     let mut bytes = Vec::new();
     bytes.extend_from_slice(
         b"{\"type\":\"session\",\"id\":\"s\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\",\"version\":3}\n",
@@ -117,9 +114,75 @@ fn streamed_open_fails_on_invalid_utf8_like_the_whole_file_read() {
     let path = write_session("invalid-utf8", &bytes);
     assert!(
         SessionFile::open(&path).is_err(),
-        "invalid UTF-8 must fail the open, not skip the row"
+        "invalid UTF-8 at the tail must fail the open"
     );
     assert!(whole_file_reference(&path).is_err());
+}
+
+#[test]
+fn streamed_open_rejects_invalid_utf8_in_the_header() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        b"{\"type\":\"session\",\"id\":\"\xff\xfe\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\",\"version\":3}\n",
+    );
+    bytes.extend_from_slice(
+        b"{\"type\":\"message\",\"id\":\"a\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
+    );
+    let path = write_session("invalid-utf8-header", &bytes);
+    assert!(
+        SessionFile::open(&path).is_err(),
+        "invalid UTF-8 in the header must fail the open"
+    );
+    assert!(whole_file_reference(&path).is_err());
+}
+
+#[test]
+fn windowed_reopen_skips_torn_utf8_interior_after_tail_repair() {
+    // Match the core repair fixture: an assistant, an interior torn UTF-8 row,
+    // an attribution after it, and a separately torn final row.
+    let header = json!({
+        "type": "session", "version": 3, "id": "original", "timestamp": "t", "cwd": "/w",
+    });
+    let assistant = json!({
+        "type": "message", "id": "before", "parentId": null, "timestamp": "t",
+        "message": {
+            "role": "assistant", "content": [], "api": "openai-completions",
+            "provider": "openai", "model": "test", "usage": pa_types::ai::Usage::default(),
+            "stopReason": "stop", "timestamp": 0,
+        },
+    });
+    let usage = pa_types::ai::Usage {
+        input: 1,
+        total_tokens: 1,
+        ..pa_types::ai::Usage::default()
+    };
+    let attribution = json!({
+        "type": "child_usage_attributed", "id": "after", "parentId": "before",
+        "timestamp": "t", "targetId": "before", "childUsage": usage,
+        "aggregateUsage": usage,
+    });
+    let mut history = format!("{header}\n{assistant}\n \t\r\n\u{2003}\n").into_bytes();
+    history.extend_from_slice(b"{\"type\":\"session_info\",\"name\":\"\xf0\x9f\n");
+    history.extend_from_slice(format!("{attribution}\n").as_bytes());
+    let mut damaged = history.clone();
+    damaged.push(b'{');
+    let path = write_session("torn-interior", &damaged);
+
+    pa_core::session::manager::repair_jsonl_damage(&path);
+    assert_eq!(std::fs::read(&path).unwrap(), history);
+    assert!(whole_file_reference(&path).is_err());
+    let reopened = SessionFile::open_windowed(&path).expect("the repaired session reopens");
+    assert_eq!(reopened.session_id(), "original");
+    assert_eq!(reopened.skipped_lines, 1);
+    let mut expected_assistant = assistant;
+    expected_assistant["message"]["usage"] = json!(usage);
+    let entries: Vec<Value> = reopened
+        .entries()
+        .iter()
+        .map(|entry| serde_json::to_value(entry).unwrap())
+        .collect();
+    assert_eq!(entries, vec![expected_assistant, attribution]);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
 #[test]
