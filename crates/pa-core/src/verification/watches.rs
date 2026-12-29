@@ -7,7 +7,36 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{anyhow, ensure, Result};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use super::{normalize_path_str, runs, VerificationObligation};
+
+pub(super) fn contains(item: &VerificationObligation, path: &str) -> bool {
+    let cwd = item.rest.get(runs::WATCH_BASE).and_then(Value::as_str);
+    item.watch_files.iter().any(|w| paths_match(w, path, cwd))
+}
+
+pub(super) fn paths_match(watched: &str, mutated: &str, cwd: Option<&str>) -> bool {
+    let watched = normalize_path_str(watched);
+    let mutated = normalize_path_str(mutated);
+    if watched.is_empty() || mutated.is_empty() {
+        return false;
+    }
+    // Compare components without changing the persisted digest inputs. Path
+    // ignores repeated separators and internal `.` but keeps `..` across links.
+    let (w, m) = (Path::new(&watched), Path::new(&mutated));
+    if w.is_absolute() == m.is_absolute() {
+        return w == m;
+    }
+    let (absolute, relative) = if w.is_absolute() { (w, m) } else { (m, w) };
+    let Some(cwd) = cwd else {
+        // Passive and legacy watches have no locked base.
+        return absolute.ends_with(relative);
+    };
+    let resolved = Path::new(cwd).join(relative);
+    absolute == Path::new(&normalize_path_str(&resolved.to_string_lossy()))
+}
 
 /// Keep the original Python framing, but return the entire SHA-256 digest.
 pub(super) fn digest(cwd: &Path, files: &[String]) -> Result<Option<String>> {
@@ -62,6 +91,8 @@ pub(super) fn digest(cwd: &Path, files: &[String]) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::digest;
+    use crate::verification::parse_watch_files;
+    use serde_json::json;
 
     #[test]
     fn watches_sorted_names_missing_paths_and_file_bytes() {
@@ -83,8 +114,31 @@ mod tests {
     }
 
     #[test]
+    fn declared_watches_track_the_literal_relative_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for (raw, name) in [
+            (".//subject", "subject"),
+            ("././other", "other"),
+            #[cfg(unix)]
+            (" subject ", " subject "),
+            #[cfg(unix)]
+            (r"data\value", r"data\value"),
+        ] {
+            let files = parse_watch_files(Some(&json!([raw]))).unwrap();
+            let path = dir.path().join(name);
+            assert_eq!(dir.path().join(&files[0]), path);
+            let missing = digest(dir.path(), &files).unwrap();
+            std::fs::write(path, "ready").unwrap();
+            assert_ne!(digest(dir.path(), &files).unwrap(), missing);
+        }
+    }
+
+    #[test]
     fn unsupported_watches_are_not_missing_files() {
         let dir = tempfile::tempdir().unwrap();
+        for invalid in ["", "  ", ".", "./", "././"] {
+            assert!(parse_watch_files(Some(&json!(["subject", invalid]))).is_err());
+        }
         for path in [".", "bad\0name"] {
             assert!(digest(dir.path(), &[path.to_string()]).is_err());
         }

@@ -159,6 +159,8 @@ pub enum EngineEvent {
     /// `auto_retry_end`: the retry loop settled. `restored_model` is the
     /// `"provider/model-id"` primary restored after a failover switch.
     AutoRetryEnd {
+        /// Internal policy outcome for idle inbox reminders, not a wire field.
+        exhausted: bool,
         aborted: bool,
         success: bool,
         attempt: u32,

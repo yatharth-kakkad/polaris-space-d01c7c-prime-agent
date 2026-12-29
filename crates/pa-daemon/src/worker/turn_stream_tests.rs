@@ -432,6 +432,7 @@ async fn retry_cancellation_marker_comes_from_the_outcome_not_the_error_text() {
     for aborted in [false, true] {
         let events = gate_sighting_events(
             vec![EngineEvent::AutoRetryEnd {
+                exhausted: false,
                 aborted,
                 success: false,
                 attempt: 1,
@@ -455,6 +456,7 @@ async fn retry_cancellation_marker_comes_from_the_outcome_not_the_error_text() {
 #[tokio::test]
 async fn retry_cancellation_passes_the_armed_abort_gate_unless_rows_are_suppressed() {
     let cancelled = EngineEvent::AutoRetryEnd {
+        exhausted: false,
         aborted: true,
         success: false,
         attempt: 1,
@@ -632,6 +634,7 @@ async fn a_failed_runs_agent_end_follows_its_final_retry_end() {
                 messages: vec![failed],
             },
             EngineEvent::AutoRetryEnd {
+                exhausted: true,
                 aborted: false,
                 success: false,
                 attempt: 3,

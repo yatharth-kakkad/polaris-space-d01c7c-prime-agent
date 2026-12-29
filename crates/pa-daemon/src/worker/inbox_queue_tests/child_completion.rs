@@ -80,6 +80,76 @@ fn restore_inbox(worker: &Worker, dir: &std::path::Path) -> Arc<SessionInbox> {
 }
 
 #[tokio::test]
+async fn only_admitted_child_messages_count_as_replies_at_settlement() {
+    use pa_core::session_engine::inbox::{InboxReadFilter, MAX_INBOX_ITEMS};
+    use pa_core::session_engine::rlm_host::RlmSubagentHost;
+
+    let (worker, _, dir) = faux_worker_with_inbox();
+    worker.core.lock().unwrap().busy = true;
+    let engine = worker.agent_engine.as_ref().unwrap();
+    let children = engine.children.as_ref().unwrap();
+    for child in ["refused", "accepted"] {
+        children
+            .push_test_child(crate::rlm_children::RlmChildIdentity {
+                rlm_child_id: child.to_string(),
+                active_session_id: format!("live-{child}"),
+                session_id: Some(child.to_string()),
+                session_name: child.to_string(),
+            })
+            .await;
+    }
+    let inbox = Arc::new(SessionInbox::in_memory());
+    engine.set_inbox(Arc::clone(&inbox));
+    for index in 0..MAX_INBOX_ITEMS {
+        inbox.push(inbox_notice("agent-message", "pending"), index as u64);
+    }
+    let reply = |active: &str, durable: &str| {
+        json!({
+            "message": "result",
+            "sender": {
+                "activeSessionId": active, "sessionId": durable,
+                "parentActiveSessionId": "target-session",
+            },
+        })
+    };
+    let rejected = worker
+        .dispatch("worker_deliver_message", &reply("live-refused", "refused"))
+        .await;
+    assert!(!rejected.success, "{rejected:?}");
+    assert_eq!(
+        inbox.read(&InboxReadFilter::default()).len(),
+        MAX_INBOX_ITEMS
+    );
+
+    // Drain the otherwise idle engine runtime so a detached reply mark cannot
+    // race the assertion. The successful delivery must count at ACK already.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while engine.runtime.metrics().num_alive_tasks() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("engine tasks drained");
+    // An old active id cannot override the rebound child's durable id.
+    let admitted = worker
+        .dispatch("worker_deliver_message", &reply("live-refused", "accepted"))
+        .await;
+    assert!(admitted.success, "{admitted:?}");
+    assert_eq!(inbox.len(), 1);
+    children.settle_test_child("live-refused").await;
+    children.settle_test_child("live-accepted").await;
+    let entries = children.list_subagents().await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|row| row.replied_since_task)
+            .collect::<Vec<_>>(),
+        [Some(false), Some(true)]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn collection_retires_the_last_pending_wake_and_its_recovery_verdict() {
     for enabled in [true, false] {
         let (worker, inbox, dir) =

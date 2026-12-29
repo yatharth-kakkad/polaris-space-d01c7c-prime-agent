@@ -1,0 +1,1 @@
+- Fixed a race where an already-finished shell command could be reported as still running at the wait deadline.

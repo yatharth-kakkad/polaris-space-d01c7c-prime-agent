@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pa_agent::abort::AbortSignal;
 use pa_agent::types::{
-    AgentTool, AgentToolResult, AgentToolUpdateCallback,
+    AgentTool, AgentToolFailure, AgentToolResult, AgentToolUpdateCallback,
     ToolExecutionMode as LoopToolExecutionMode, ToolResultContent,
 };
 use pa_types::ai::{is_python_tool_name, PYTHON_TOOL_NAME};
@@ -23,10 +23,6 @@ impl ToolDefinitionBridge {
     pub fn new(definition: ToolDefinition) -> Self {
         Self { definition }
     }
-}
-
-fn convert_content(result: ToolExecutionResult) -> Vec<ToolResultContent> {
-    convert_content_blocks(result.content)
 }
 
 fn convert_content_blocks(
@@ -109,17 +105,22 @@ impl AgentTool for ToolDefinitionBridge {
                     });
                 }));
             let f = definition.execute.clone();
-            let result: ToolExecutionResult =
-                f(&tool_call_id, params, Some(abort), tool_on_update).await?;
-            let details = result.details.clone().unwrap_or(serde_json::Value::Null);
-            let is_error = result.is_error;
-            let terminate = result.terminate;
-            let _ = is_error;
-            Ok(AgentToolResult {
-                content: convert_content(result),
+            let ToolExecutionResult {
+                content,
                 details,
+                is_error,
                 terminate,
-            })
+            } = f(&tool_call_id, params, Some(abort), tool_on_update).await?;
+            let result = AgentToolResult {
+                content: convert_content_blocks(content),
+                details: details.unwrap_or(serde_json::Value::Null),
+                terminate,
+            };
+            if is_error {
+                Err(AgentToolFailure(result).into())
+            } else {
+                Ok(result)
+            }
         })
     }
 

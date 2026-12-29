@@ -1057,19 +1057,8 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
 /// the covered batch trims against the waiting set, an emptied batch
 /// drops the arrival row, and the reminder follows the live count.
 /// Shared by the kernel read's post-drain hook and the clear/pause sweep.
-pub(crate) fn refresh_inbox_wake_rows(
-    core: &Arc<Mutex<SessionCore>>,
-    arrivals: &pa_core::session_engine::inbox::InboxArrivals,
-    inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
-) -> bool {
-    let mut core_guard = core.lock().unwrap();
-    refresh_inbox_wake_rows_locked(&mut core_guard, arrivals, inbox)
-}
-
-/// [`refresh_inbox_wake_rows`] over an already locked core: the clear
-/// sweep holds the lock across its withdrawal so a concurrent delivery
-/// either lands before the clear (and leaves) or waits for it (and
-/// stays).
+/// Keep the core locked across the store check and withdrawal so an
+/// arrival is either part of this sweep or stays for the next one.
 pub(crate) fn refresh_inbox_wake_rows_locked(
     core_guard: &mut SessionCore,
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
@@ -1684,15 +1673,17 @@ pub(crate) fn withdraw_drained_inbox_notice(
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     engine: &dyn crate::engine::SessionEngine,
 ) -> bool {
-    let changed = refresh_inbox_wake_rows(core, arrivals, inbox);
-    // The idle-session progress note clears only once the lanes it
-    // reported on are final (the sweep may have emptied them; the
-    // clear re-checks the lanes under its own lock, so a racing
-    // admission's fresh row keeps the note).
-    {
-        let core_guard = core.lock().unwrap();
+    let changed = {
+        let mut core_guard = core.lock().unwrap();
+        // The post-drain callback can outlive the inbox it read. Never
+        // trim a replacement session's pending work against the old store.
+        if !engine.inbox_is_live(inbox) {
+            return false;
+        }
+        let changed = refresh_inbox_wake_rows_locked(&mut core_guard, arrivals, inbox);
         clear_withdrawn_progress_note(&core_guard, engine);
-    }
+        changed
+    };
     if changed {
         // The sweep refreshes the verdict so the swept rows cannot keep
         // busy=true promising a revive the withdrawal removed.

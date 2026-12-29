@@ -8,7 +8,7 @@ use std::sync::Arc;
 use pa_agent::agent::{Agent, AgentInitialState, AgentOptions};
 use pa_agent::stream::StreamFn;
 use pa_agent::types::{Model, ThinkingLevel};
-use pa_types::ai::PYTHON_TOOL_NAME;
+use pa_types::ai::{is_python_tool_name, PYTHON_TOOL_NAME};
 
 use crate::prompts::HostCapabilities;
 use crate::resources::{load_resources, ResourceLoaderOptions};
@@ -785,7 +785,7 @@ pub async fn create_session_for_client(
     let spin_detector = Arc::new(std::sync::Mutex::new(spin_detector));
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
-        let definition = crate::tools::ipython::create_ipython_tool_definition(
+        let mut definition = crate::tools::ipython::create_ipython_tool_definition(
             &cwd.to_string_lossy(),
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
@@ -793,6 +793,16 @@ pub async fn create_session_for_client(
                 Some(std::sync::Arc::clone(&spin_detector)),
             ),
         );
+        // Start events carry the requested name before dispatch. Only the
+        // built-in executor can vouch for the result, even for an exact name.
+        let activity = Arc::clone(&observer.activity);
+        let execute = definition.execute;
+        definition.execute = Arc::new(move |id, params, signal, update| {
+            if let Some(start) = activity.start().as_mut().filter(|s| s.call == id) {
+                start.builtin = true;
+            }
+            execute(id, params, signal, update)
+        });
         tools.push(Arc::new(
             crate::session_engine::tool_bridge::ToolDefinitionBridge::new(definition),
         ));
@@ -1206,7 +1216,7 @@ pub async fn create_session_for_client(
                         tool_call_id,
                         tool_name,
                         ..
-                    } if tool_name == PYTHON_TOOL_NAME => {
+                    } if is_python_tool_name(&tool_name) => {
                         let observer = observer.clone();
                         return Box::pin(async move {
                             observer.starting(tool_call_id).await;

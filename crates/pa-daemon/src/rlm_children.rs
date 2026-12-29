@@ -233,6 +233,21 @@ struct ChildRecord {
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+/// Serialize one message admission with the settle watcher's notice claim.
+/// Dropping this guard on refusal leaves the reply state untouched.
+pub(crate) struct ChildReplyAdmission<'a> {
+    record: tokio::sync::OwnedMutexGuard<ChildRecord>,
+    outcomes: &'a OutcomePublishQueue,
+}
+
+impl ChildReplyAdmission<'_> {
+    pub(crate) fn commit(mut self) {
+        self.record.replied_since_task = true;
+        drop(self.record);
+        self.outcomes.push();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PublishedChildOutcome {
     epoch: u64,
@@ -1164,35 +1179,48 @@ impl SupervisorChildSessions {
             .await;
     }
 
-    /// Record a child reply matched by `activeSessionId` or durable `sessionId`.
-    /// Only updates `replied_since_task`: `observe_live_state` remains the sole
-    /// writer of `record.active_session_id`.
+    /// Record an already accepted reply. Only `observe_live_state` may rebind
+    /// `record.active_session_id`.
     pub async fn mark_replied_with_session(
         &self,
         child_active_session_id: &str,
         child_session_id: Option<&str>,
     ) {
-        let durable_id = child_session_id.filter(|id| !id.is_empty());
-        let matched = {
-            let children = self.inner.children.lock().await;
-            let mut found = None;
-            for record in children.iter() {
-                let mut guard = record.lock().await;
-                let matches_active = !child_active_session_id.is_empty()
-                    && guard.active_session_id == child_active_session_id;
-                let matches_durable =
-                    durable_id.is_some_and(|sid| guard.session_id.as_deref() == Some(sid));
-                if matches_active || matches_durable {
-                    guard.replied_since_task = true;
-                    found = Some(Arc::clone(record));
-                    break;
-                }
-            }
-            found
-        };
-        if matched.is_some() {
-            self.inner.outcome_queue.push();
+        if let Some(reply) = self
+            .lock_child_reply(child_active_session_id, child_session_id)
+            .await
+        {
+            reply.commit();
         }
+    }
+
+    /// Release the registry before queue admission; only the matched record
+    /// stays locked. A durable identity survives a worker rebind and takes
+    /// precedence over a stale active id.
+    pub(crate) async fn lock_child_reply(
+        &self,
+        child_active_session_id: &str,
+        child_session_id: Option<&str>,
+    ) -> Option<ChildReplyAdmission<'_>> {
+        let durable_id = child_session_id.filter(|id| !id.is_empty());
+        let children = self.inner.children.lock().await;
+        for child in children.iter() {
+            let record = Arc::clone(child).lock_owned().await;
+            let matches = match (durable_id, record.session_id.as_deref()) {
+                (Some(sent), Some(registered)) => sent == registered,
+                (Some(_), None) | (None, _) => {
+                    !child_active_session_id.is_empty()
+                        && record.active_session_id == child_active_session_id
+                }
+            };
+            if matches {
+                return Some(ChildReplyAdmission {
+                    record,
+                    outcomes: &self.inner.outcome_queue,
+                });
+            }
+        }
+        None
     }
 
     /// Test seam: settle a pushed child record (the gate tests need a settled-only
