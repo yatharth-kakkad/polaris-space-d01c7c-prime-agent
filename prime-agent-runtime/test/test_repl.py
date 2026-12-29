@@ -3087,6 +3087,73 @@ class FinishRequestTest(unittest.TestCase):
         self.assertTrue(all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes), outcomes)
         self.assertEqual(repl._interrupted, {"a", "b"})
 
+    def test_nested_interrupt_cannot_drop_the_outer_target(self):
+        repl = self.repl_module
+
+        class ReenteringCell(asyncio.Future):
+            reentered = False
+
+            def done(self):
+                if not self.reentered:
+                    self.reentered = True
+                    # Interrupt the running cell B while the outer handler is
+                    # checking A. The nested KeyboardInterrupt unwinds both.
+                    repl._sigint_targets.add("b")
+                    repl._sigint_handler(signal.SIGINT, None)
+                return super().done()
+
+        async def main() -> None:
+            a = ReenteringCell()
+            repl._active.update({"a": a, "b": asyncio.current_task()})
+            repl._sigint_targets.add("a")
+            with mock.patch.object(repl, "_loop", asyncio.get_running_loop()), self.assertRaises(KeyboardInterrupt):
+                repl._sigint_handler(signal.SIGINT, None)
+            self.assertTrue(a.cancelled())
+            self.assertFalse(repl._sigint_targets)
+
+        asyncio.run(main())
+
+    def test_interrupting_another_cell_does_not_cancel_cleanup(self):
+        repl = self.repl_module
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            cleaning = asyncio.Event()
+            cleanup = loop.create_future()
+
+            async def cell_a() -> None:
+                try:
+                    started.set()
+                    await asyncio.Event().wait()
+                finally:
+                    cleaning.set()
+                    await cleanup
+
+            a = loop.create_task(cell_a())
+            b = loop.create_task(asyncio.Event().wait())
+            repl._active.update({"a": a, "b": b})
+            repl._inflight.update(repl._active)
+            with mock.patch.object(repl, "_loop", loop), mock.patch.object(signal, "pthread_kill", create=True) as send:
+                send.side_effect = lambda _, sig: loop.call_soon(repl._sigint_handler, sig, None)
+                try:
+                    await started.wait()
+                    repl._request_interrupt("a")
+                    await cleaning.wait()
+                    repl._request_interrupt("b")
+                    await asyncio.wait({b})
+                    self.assertTrue(b.cancelled())
+                    self.assertFalse(cleanup.cancelled())
+
+                    # Only another explicit interrupt for A should break its cleanup.
+                    repl._request_interrupt("a")
+                    await asyncio.wait({a})
+                    self.assertTrue(cleanup.cancelled())
+                finally:
+                    cleanup.cancel()
+
+        asyncio.run(asyncio.wait_for(main(), 2))
+
     def test_parked_any_survives_while_another_request_is_inflight(self):
         repl = self.repl_module
         repl._inflight.update({"a", "b"})
@@ -3399,7 +3466,7 @@ class FinishRequestTest(unittest.TestCase):
         deadline = time.monotonic() + 5
         while not repl._handoff_interrupted and time.monotonic() < deadline:
             time.sleep(0.01)
-        self.assertEqual(repl._sigint_targets, {"handoff"})
+        self.assertFalse(repl._sigint_targets)
         self.assertFalse(repl._pending_interrupts["any"])
         self.assertTrue(repl._consume_handoff_interrupt("handoff"))
         self.assertFalse(repl._handoff_interrupted)

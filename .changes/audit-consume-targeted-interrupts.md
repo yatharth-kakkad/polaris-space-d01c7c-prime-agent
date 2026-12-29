@@ -1,0 +1,1 @@
+- Fixed a bug where stopping one Python cell could cancel cleanup in another cell that was already stopping.
