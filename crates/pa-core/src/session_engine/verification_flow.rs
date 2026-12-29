@@ -9,29 +9,38 @@ use crate::kernel::shared::{host_handler, FileActivityCallback, HostRequestHandl
 use crate::session::manager::SessionManager;
 use crate::verification::{self, runs::Runs, VerificationDriver};
 use pa_agent::types::{AfterToolCallContext, AfterToolCallResult, ToolResultContent};
-use pa_types::ai::PYTHON_TOOL_NAME;
+use pa_types::ai::{is_python_tool_name, PYTHON_TOOL_NAME};
 use pa_types::verification::PersistedVerificationState;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex, PoisonError,
+    Arc, Mutex, MutexGuard, PoisonError,
 };
 
 #[derive(Default)]
 pub(super) struct Activity {
     pub runs: Runs,
-    writes: Mutex<HashSet<String>>,
+    // Keep each path's last (batch, position): the bounded passive watch
+    // list takes the most recent edits, not the lexicographically last.
+    writes: Mutex<HashMap<String, (u64, usize)>>,
     epoch: AtomicU64,
     // Python is sequential. A detached cell has already returned its tool
     // result and can subsequently report failures only.
     start: Mutex<Option<Started>>,
 }
 
-struct Started {
-    call: String,
+impl Activity {
+    pub(super) fn start(&self) -> MutexGuard<'_, Option<Started>> {
+        self.start.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub(super) struct Started {
+    pub(super) call: String,
+    pub(super) builtin: bool,
     epoch: u64,
-    branch: uuid::Uuid,
+    pub(super) branch: uuid::Uuid,
 }
 
 #[derive(Clone)]
@@ -56,9 +65,11 @@ impl Observer {
                         .writes
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    this.activity.epoch.fetch_add(1, Ordering::Release);
+                    let batch = this.activity.epoch.fetch_add(1, Ordering::Release);
                     let first = pending.is_empty();
-                    pending.extend(change.paths.iter().cloned());
+                    for (position, path) in change.paths.iter().enumerate() {
+                        pending.insert(path.clone(), (batch, position));
+                    }
                     first
                 };
                 if first {
@@ -112,8 +123,9 @@ impl Observer {
             if changes.is_empty() {
                 return Ok(());
             }
-            changes.sort_unstable();
-            let update = d.observe_file_writes(&changes, Some(&mut s))?;
+            changes.sort_unstable_by_key(|(_, order)| *order);
+            let paths: Vec<_> = changes.into_iter().map(|(path, _)| path).collect();
+            let update = d.observe_file_writes(&paths, Some(&mut s))?;
             self.flag.store(d.has_attention_items(), Ordering::Relaxed);
             update
         };
@@ -144,10 +156,9 @@ impl Observer {
             // calls can only bind when a branch is immediately available.
             let branch = owner
                 .activity
-                .start
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .start()
                 .as_ref()
+                .filter(|s| s.builtin)
                 .map(|s| s.branch)
                 .or_else(|| owner.driver.try_lock().ok().map(|d| d.binding))?;
             Some(host_handler(move |payload| {
@@ -202,12 +213,9 @@ impl Observer {
     pub async fn starting(&self, call: String) {
         let branch = self.driver.lock().await.binding;
         let epoch = self.activity.epoch.load(Ordering::Acquire);
-        *self
-            .activity
-            .start
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Started {
+        *self.activity.start() = Some(Started {
             call,
+            builtin: false,
             epoch,
             branch,
         });
@@ -217,15 +225,14 @@ impl Observer {
         &self,
         ctx: &AfterToolCallContext,
     ) -> anyhow::Result<Option<AfterToolCallResult>> {
-        if ctx.tool_call.name != PYTHON_TOOL_NAME {
+        if !is_python_tool_name(&ctx.tool_call.name) {
             return Ok(None);
         }
         let Some(start) = self
             .activity
-            .start
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .start()
             .take_if(|s| s.call == ctx.tool_call.id)
+            .filter(|s| s.builtin)
         else {
             return Ok(None);
         };
@@ -259,7 +266,7 @@ impl Observer {
                 clean.then_some(start.epoch),
             )
             .await?;
-        if let Some(scope) = scope {
+        if let Some(scope) = scope.filter(|_| ctx.tool_call.name == PYTHON_TOOL_NAME) {
             let mut details = data.clone();
             result_views::stamp(&scope, &ctx.tool_call.id, &mut details);
             if details.get("verifiedResult").is_some() {

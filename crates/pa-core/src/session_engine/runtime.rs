@@ -405,7 +405,17 @@ impl SessionRuntime {
                                 }
                             }
                         }
-                        if matches!(request_type, "verify_get" | "verify.get") {
+                        let clearing = matches!(request_type, "verify_clear" | "verify.clear");
+                        let clear_call = if clearing {
+                            observer.activity.start().as_ref()
+                                .filter(|s| s.builtin)
+                                .map(|s| s.call.clone())
+                        } else {
+                            None
+                        };
+                        // Clearing is allowed only for resolved checks. Recheck the
+                        // watched bytes first, including edits made by subprocesses.
+                        if clearing || matches!(request_type, "verify_get" | "verify.get") {
                             observer.refresh().await?;
                         } else {
                             observer.flush().await?;
@@ -417,12 +427,22 @@ impl SessionRuntime {
                         } else {
                             let mut driver = driver.lock().await;
                             let mut session = session.lock().await;
+                            let old_binding = driver.binding;
                             let out = crate::verification::handle_verification_host_request(
                                 request_type,
                                 &payload.data,
                                 &mut driver,
                                 &mut session,
                             )?;
+                            // A clear rotates the ledger inside a running tool. Advance only
+                            // that foreground receipt, never a detached callback or run ticket.
+                            if let Some(call) = clear_call {
+                                if let Some(start) = observer.activity.start().as_mut().filter(|s| {
+                                    s.builtin && s.call == call && s.branch == old_binding
+                                }) {
+                                    start.branch = driver.binding;
+                                }
+                            }
                             flag.store(driver.has_attention_items(), Ordering::Relaxed);
                             out
                         };

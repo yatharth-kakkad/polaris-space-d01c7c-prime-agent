@@ -153,6 +153,21 @@ def _set_completion_notices_wired(wired: bool) -> None:
     _completion_notices_wired = wired
 
 
+def _has_live_opaque_shell() -> bool:
+    """Check this launch directory without consuming results or completion notices."""
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return True  # Cannot establish a clean launch scope.
+    with _live_lock:
+        # A foreground result can precede the last background job. Reattached
+        # persistent shells have no recorded launch directory.
+        return any(
+            getattr(handle, "_launch_cwd", None) == cwd and not handle._reaped and handle._pending_probe is None
+            for handle in _activity_handles.values()
+        )
+
+
 def _other_running_bash_count(exclude: "BashHandle | None" = None) -> int:
     """Count other running bash/persistent handles."""
     with _live_lock:
@@ -1310,6 +1325,7 @@ class BashHandle:
         # Reaping must disarm kill() before the final output drains. Conversely,
         # `cmd &` can publish a result while the group is still live.
         self._released = True
+        self._observe_result()
         return not (self._reaped and self._done.is_set())
 
     def output(self) -> str:
@@ -1758,7 +1774,9 @@ class BashHandle:
             except ValueError:
                 pass
 
-    def _observe_result(self, result: BashResult | None = None) -> None:
+    def _observe_result(
+        self, result: BashResult | None = None, *, awaiter: asyncio.Task[Any] | None = None
+    ) -> None:
         """Reads and snapshots can veto a check; only a terminal await can supply an exit."""
         from . import repl
 
@@ -1794,6 +1812,16 @@ class BashHandle:
                 })
                 self._explicit_probe = None
             return
+        # A wrapper can stop waiting after entry. Unlike notice suppression,
+        # success requires the cell to still be joined at the terminal await.
+        # Reaping may already have cleared the handle's weak task reference.
+        if result is not None and result.exit_code == 0:
+            context = _current_cell_completion_context()
+            if (
+                context is None or context[0] is not self._creating_cell_finished
+                or not _creating_cell_waits_for(context[1], awaiter)
+            ):
+                result = None
         delivered = repl.record_check(
             self._activity_id,
             exit_code=result.exit_code if result is not None else None,
@@ -2173,7 +2201,7 @@ class BashHandle:
             if completed:
                 self._note_result_consumed()
             self._end_await()
-        self._observe_result(result)
+        self._observe_result(result, awaiter=current_task)
         if degraded:
             snapshot = self._degrade_snapshot()
             self._mark_awaited_snapshot()
@@ -2603,11 +2631,22 @@ def bash(
 
     generation = file_guard.write_generation()
     file_guard.flush_activity(writes_only=True)
-    if persistent:
-        handle: BashHandle = _spawn_persistent(command, stall_timeout_s=effective_stall_arg)
-    else:
-        _install_shutdown_hook()
-        handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
+    # An earlier cell's writer can already be gone by the time the new
+    # process returns from spawn. Sample before letting it run.
+    prior_overlap = not _in_probe.get() and repl._is_test_command(command) and _has_live_opaque_shell()
+    try:
+        if persistent:
+            handle: BashHandle = _spawn_persistent(command, stall_timeout_s=effective_stall_arg)
+        else:
+            _install_shutdown_hook()
+            handle = BashHandle(command, stall_timeout_s=effective_stall_arg)
+    except BaseException:
+        # No handle will reach _track_shell if the callable catches this error.
+        if probe := _in_probe.get():
+            probe.failed = True
+        else:
+            repl.record_check(None)
+        raise
     _track_shell(handle._activity_id, None)
     if probe := _in_probe.get():
         if probe.cwd and probe.cwd != handle._launch_cwd:
@@ -2618,7 +2657,7 @@ def bash(
     else:
         handle._pending_probe = repl.record_launch(
             handle._activity_id, handle._launch_command, generation,
-            launch_cwd=handle._launch_cwd, rg_configured=handle._rg_configured,
+            launch_cwd=handle._launch_cwd, prior_overlap=prior_overlap, rg_configured=handle._rg_configured,
         )
     repl.emit(
         {

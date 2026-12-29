@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import dis
 import hashlib
 import inspect
 import json
@@ -105,11 +106,12 @@ def _normalize_watch(watch: str | Sequence[str] | None) -> list[str]:
     for item in items:
         if not isinstance(item, str):
             raise TypeError("watch entries must be path strings.")
-        norm = item.strip().replace("\\", "/")
-        if norm.startswith("./"):
-            norm = norm[2:]
-        if norm and norm not in out:
-            out.append(norm)
+        if not item.strip() or not Path(item).parts:
+            raise ValueError("A watch must name a file, not a blank path or the current directory.")
+        # Let the host normalize its own paths. Stripping './' from './/file'
+        # would turn a relative watch into an absolute one.
+        if item not in out:
+            out.append(item)
     return out
 
 
@@ -227,8 +229,13 @@ async def run(
 ) -> dict[str, Any]:
     """Run the registered command or callable against the active host contract.
 
-    Generate model inputs separately. A callable may return None after assertions.
-    A callable must await its child tasks and finish every command successfully before it returns.
+    Generate model inputs separately. A callable may return a boolean, or return
+    None after a direct assertion, a local raise-on-failure check or a completed shell.
+    A delegated assertion returning None is not enough; return the predicate's
+    boolean result from the callback instead. Assertions removed by Python's
+    optimization do not count. This structural check cannot prove an assertion
+    ran or was meaningful.
+    A callable must await its child tasks and finish every command successfully.
     """
     from . import bash as rlm_bash
     from . import file_guard, host_request
@@ -271,14 +278,32 @@ async def run(
             observation = f"exit {res.exit_code}{(': ' + tail) if tail else ''}"
             outcome["exitCode"] = res.exit_code
         else:
+            owner = asyncio.current_task()
+            cancellations = owner.cancelling() if owner is not None else 0
             result = active_check()
             if inspect.isawaitable(result):
                 result = await result
+            # A callback can suppress CancelledError during cleanup. Do not
+            # certify a still-cancelled run before the next suspension point.
+            if owner is not None and owner.cancelling() > cancellations:
+                raise asyncio.CancelledError
             if result is not None and not isinstance(result, bool):
                 raise TypeError("Verification requires a boolean or a local assertion, not a model response or other data.")
+            if result is None and not probe.launched:
+                # A partial forwards to its function; other wrappers may not.
+                fn = active_check
+                while isinstance(fn, partial):
+                    fn = fn.func
+                # CPython emits a raise for an assert as well as explicit
+                # exception checks. A missing predicate is not a passing result.
+                if not any(op.opname == "RAISE_VARARGS" and op.arg for op in dis.get_instructions(fn)):
+                    raise TypeError(
+                        "A None check needs a local assertion, a raise on failure, or a completed shell. "
+                        "Return a boolean for delegated checks; Python -O removes asserts."
+                    )
             # A child can be suspended before its first bash() call. Check its
             # inherited marker, not unrelated concurrent tasks on the REPL loop.
-            for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            for task in asyncio.all_tasks() - {owner}:
                 if hasattr(task, "get_context"):
                     contexts = (task.get_context(),)
                 else:

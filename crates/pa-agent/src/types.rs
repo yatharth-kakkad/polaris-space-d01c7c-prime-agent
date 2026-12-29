@@ -503,6 +503,12 @@ impl AgentToolResult {
     }
 }
 
+/// A failed call with a complete result. Return this from [`AgentTool::execute`]
+/// via `Err` to preserve the tool's content, details, and termination hint.
+#[derive(Debug, thiserror::Error)]
+#[error("Tool execution failed")]
+pub struct AgentToolFailure(pub AgentToolResult);
+
 /// Callback used by tools to publish partial execution updates.
 pub type AgentToolUpdateCallback = Arc<dyn Fn(AgentToolResult) + Send + Sync>;
 
@@ -548,7 +554,7 @@ pub trait AgentTool: Send + Sync {
         false
     }
     /// Execute the tool call. Return `Err` on failure instead of encoding
-    /// errors in `content`, like a `throw` in the TS reference.
+    /// errors in `content`. Use [`AgentToolFailure`] for a structured failure.
     fn execute(
         self: Arc<Self>,
         tool_call_id: String,

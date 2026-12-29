@@ -1,0 +1,1 @@
+- Fixed checks that could show a pass despite changed files, failed commands, or unfinished work, and kept Python tool errors visible.
