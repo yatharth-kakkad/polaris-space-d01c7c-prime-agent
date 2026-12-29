@@ -102,6 +102,24 @@ fn streamed_open_matches_the_whole_file_reader_on_unix_files_with_a_trailing_new
 }
 
 #[test]
+fn streamed_open_rejects_invalid_utf8_in_the_last_record() {
+    // Even a newline-terminated malformed last record is not an interior row.
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        b"{\"type\":\"session\",\"id\":\"s\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/tmp\",\"version\":3}\n",
+    );
+    bytes.extend_from_slice(
+        b"{\"type\":\"message\",\"id\":\"a\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":\"\xff\xfe\"}}\n",
+    );
+    let path = write_session("invalid-utf8", &bytes);
+    assert!(
+        SessionFile::open(&path).is_err(),
+        "invalid UTF-8 at the tail must fail the open"
+    );
+    assert!(whole_file_reference(&path).is_err());
+}
+
+#[test]
 fn streamed_open_rejects_invalid_utf8_in_the_header() {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(
