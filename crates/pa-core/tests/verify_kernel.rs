@@ -437,11 +437,11 @@ impl Kernel {
         cells: &[(&str, &str, &str)],
         gate: Option<&str>,
     ) -> SessionVerificationState {
-        let calls: Vec<_> = cells
+        let tool_inputs: Vec<_> = cells
             .iter()
             .map(|&(id, code, stdout)| (id, "python_repl", code, stdout))
             .collect();
-        self.run_tools(&calls, gate).await
+        self.run_tools(&tool_inputs, gate).await
     }
 
     async fn run_tools(
