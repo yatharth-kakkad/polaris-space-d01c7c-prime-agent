@@ -467,10 +467,9 @@ print(web_actual, end="")"#,
     cell(
         "search_web_cap",
         &format!(
-            r#"capped = web_actual[:-2] + "x" * ({} - len(web_actual)) + "\n\n"
+            r#"capped = web_actual[:-2] + "x" * ({DEFAULT_MAX_OUTPUT_CHARS} - len(web_actual)) + "\n\n"
 web_record(capped, web_preview, web_count)
-print(capped, end="")"#,
-            DEFAULT_MAX_OUTPUT_CHARS
+print(capped, end="")"#
         ),
     );
     cell("search_web_untyped", r#"print(web_actual, end="")"#);
@@ -606,10 +605,10 @@ print(bad_web, end="")"#,
         let lf_reference = result_reference(visible(request, "search_repo_lf")).to_owned();
 
         let repo_repr = format!("'{}'", repo_output.replace('\n', "\\n"));
-        let repr_row = stored_row(&entries, "search_repo_repr");
-        assert_eq!(repr_row.content.len(), 1);
-        assert_eq!(repr_row.content[0].text(), Some(repo_repr.as_str()));
-        assert_eq!(repr_row.details.as_ref().unwrap()["result"], repo_repr);
+        let returned_row = stored_row(&entries, "search_repo_repr");
+        assert_eq!(returned_row.content.len(), 1);
+        assert_eq!(returned_row.content[0].text(), Some(repo_repr.as_str()));
+        assert_eq!(returned_row.details.as_ref().unwrap()["result"], repo_repr);
         assert_eq!(
             search_preview(
                 &entries,
@@ -621,7 +620,7 @@ print(bad_web, end="")"#,
             ),
             repo_preview
         );
-        let repr_reference = result_reference(visible(request, "search_repo_repr")).to_owned();
+        let returned_reference = result_reference(visible(request, "search_repo_repr")).to_owned();
 
         let json_output = stored(&entries, "search_repo_json").to_owned();
         assert!(json_output.len() >= 2_048 && json_output.chars().count() < 12_288);
@@ -688,7 +687,7 @@ print(bad_web, end="")"#,
         Some((
             repo_reference,
             lf_reference,
-            repr_reference,
+            returned_reference,
             json_reference,
             json_output,
         ))
@@ -724,7 +723,7 @@ print(bad_web, end="")"#,
             r#"print(await rlm.results.read("{web_reference}", start={web_start}, limit=41), end="")"#
         ),
     );
-    if let Some((repo_reference, lf_reference, repr_reference, json_reference, _)) =
+    if let Some((repo_reference, lf_reference, returned_reference, json_reference, _)) =
         &repo_references
     {
         let repo_start = repo_output.chars().position(|ch| ch == '東').unwrap() - 1;
@@ -744,7 +743,7 @@ print(bad_web, end="")"#,
         );
         cell(
             "search_repo_repr_read",
-            &format!(r#"print(await rlm.results.read("{repr_reference}"), end="")"#),
+            &format!(r#"print(await rlm.results.read("{returned_reference}"), end="")"#),
         );
         cell(
             "search_repo_json_read",
