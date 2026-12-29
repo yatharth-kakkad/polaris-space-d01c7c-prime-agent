@@ -39,8 +39,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import file_guard
+from ._search import rg_mode, rg_summary
+from .bash import BashResult, _BASH_COMMAND_MIME, _kill_live_handles, _rehydrate_persistent_shells
 from .factory import schedule_activity
-from .bash import _kill_live_handles, _rehydrate_persistent_shells
 
 PROTOCOL_VERSION = 3
 
@@ -65,6 +66,13 @@ _PAYLOAD_CAP = 16 * 1024 * 1024
 # active cap, the full stream (up to `_LAST_OUT_CAP`) is saved in `_last_out` / `_last_err`.
 _DEFAULT_MAX_OUTPUT_CHARS = 12_288
 _LAST_OUT_CAP = 2 * 1024 * 1024
+_SEARCH_MIN_BYTES = 2_048
+_SEARCH_PREVIEW_BYTES = 8_192
+_SEARCH_MARKER_BYTES = 200
+_BASH_RESULT_REPR = BashResult.__repr__
+_ACTIVITY_MIMES = {
+    _BASH_COMMAND_MIME, "application/vnd.prime-agent.bash-activity+json", file_guard.FILE_ACTIVITY_DISPLAY_MIME,
+}
 
 # Names the session bootstrap re-creates on every start; never snapshotted.
 _ALWAYS_SKIP = {"rlm", "mcp", "bash", "asyncio", "In", "Out", "get_ipython", "exit", "quit", "open"}
@@ -158,6 +166,14 @@ class _Command:
     output_digest: str | None = None
 
 
+@dataclass(frozen=True)
+class _WebSearch:
+    output: str
+    preview: str
+    count: int
+    generation: int
+
+
 class _CellExecution:
     def __init__(self, *, capture_output: bool = True) -> None:
         self.finished = asyncio.Event()
@@ -178,8 +194,27 @@ class _CellExecution:
         self.assertion_failed = False
         self.assertion_can_verify = False
         self.external_verdict = False
+        self.rg_mode: str | None = None
+        self.search: BashResult | _WebSearch | None = None
+        self.search_veto = False
 
-    def add_evidence(self, done: dict[str, Any], generation: int | None) -> None:
+    def owns_search(self) -> bool:
+        # Detached tasks and to_thread inherit the context, not ownership.
+        return (
+            self._capture_output and not self.search_veto and self.owner is not None
+            and threading.current_thread() is threading.main_thread() and asyncio.current_task() is self.owner
+        )
+
+    def record_search(self, search: BashResult | _WebSearch) -> None:
+        if (
+            not self.owns_search() or self.search is not None or self.stdout_chars or self.stderr_chars
+            or len(search.output) > _DEFAULT_MAX_OUTPUT_CHARS
+        ):
+            self.search_veto = True
+        else:
+            self.search = search
+
+    def add_evidence(self, done: dict[str, Any], generation: int | None, *, search_render: str | None = None) -> None:
         commands = list(self.commands.values())
         if commands:
             done["commands"] = [
@@ -205,6 +240,43 @@ class _CellExecution:
         passed = ok and not failed and not incomplete
         if self.runner_digest is not None and (passed or failed):
             done["check"] = {"passed": passed, "probe": self.runner_digest.hexdigest()}
+
+        # Presentation only. Never promote a search to a check or mix it with one.
+        search = self.search
+        if (
+            search is not None and search_render is not None and not self.search_veto and passed
+            and not self.assertion and self.runner_digest is None and not self.external_verdict
+        ):
+            raw = search.output.encode()
+            if len(raw) < _SEARCH_MIN_BYTES:
+                return
+            digest = hashlib.sha256(raw).hexdigest()
+            if isinstance(search, _WebSearch):
+                if commands or search.generation != generation:
+                    return
+                preview, count = search.preview, search.count
+                if (
+                    search.output.count("\n## ") != count
+                    or preview != "".join(
+                        line for line in search.output.splitlines(keepends=True) if not line.startswith("Snippet: ")
+                    )
+                ):
+                    return
+                source = {"kind": "web"}
+            else:
+                if not self.rg_mode or len(commands) != 1 or commands[0].runner or commands[0].output_digest != digest:
+                    return
+                summary = rg_summary(self.rg_mode, search.output)
+                if summary is None:
+                    return
+                count, files, preview = summary
+                source = {"kind": "repo", "files": files}
+            size = len(preview.encode())
+            if 0 < size <= _SEARCH_PREVIEW_BYTES and size + _SEARCH_MARKER_BYTES < len(raw):
+                done["searchOutcome"] = {
+                    **source, "complete": True, "count": count, "preview": preview, "outputDigest": digest,
+                    "renderDigest": hashlib.sha256(search_render.encode()).hexdigest(),
+                }
 
         # An external verdict cannot supply success. It cannot erase a
         # directly observed failed assertion in the same cell either.
@@ -233,6 +305,15 @@ class _CellExecution:
         if not self._capture_output or not text:
             return
         with self._out_lock:
+            if self.search is not None and not self.search_veto:
+                # One original str write, optionally followed by print's LF. In
+                # particular, print(output[:-1]) can match the bytes by accident.
+                output = self.search.output
+                if not self.owns_search() or stream != "stdout" or not (
+                    (not self.stdout_chars and text is output)
+                    or (self.stdout_chars == len(output) and type(text) is str and text == "\n")
+                ):
+                    self.search_veto = True
             if stream == "stdout":
                 self.stdout_chars += len(text)
                 remaining = _LAST_OUT_CAP - self.stdout_buffered
@@ -260,6 +341,7 @@ class _CellExecution:
     def clear_captured_output(self) -> None:
         with self._out_lock:
             self._capture_output = False
+            self.search = None
             self.stdout_chunks.clear()
             self.stdout_buffered = 0
             self.stderr_chunks.clear()
@@ -407,6 +489,8 @@ def emit(data: dict[str, Any]) -> None:
     if not isinstance(data, dict) or not data or not all(isinstance(k, str) for k in data):
         raise TypeError("emit() requires a non-empty dict keyed by MIME type strings")
     _check_payload("display", data)
+    if (cell := _current_cell_execution.get()) and not data.keys() <= _ACTIVITY_MIMES:
+        cell.search_veto = True
     _send({"event": "display", "id": _current_cell.get(), "data": data})
 
 
@@ -415,7 +499,25 @@ def is_active() -> bool:
     return _protocol_fd >= 0
 
 
-def record_launch(activity_id: str, command: str, generation: int, *, launch_cwd: str) -> str | None:
+def _record_web_search(text: str, preview: str, count: int) -> None:
+    """Observe a producer's complete result, not a claim inferred from arbitrary stdout."""
+    cell = _current_cell_execution.get()
+    if cell is None or cell.finished.is_set():
+        return
+    if (
+        cell.commands or type(count) is not int or not 1 <= count <= 20
+        or type(text) is not str or len(text) > _DEFAULT_MAX_OUTPUT_CHARS
+        or type(preview) is not str or len(preview) > _SEARCH_PREVIEW_BYTES
+        or not text.startswith("websearch / ") or "\ufffd" in text or not text.replace("\n", "").isprintable()
+    ):
+        cell.search_veto = True
+        return
+    cell.record_search(_WebSearch(text, preview, count, file_guard.write_generation()))
+
+
+def record_launch(
+    activity_id: str, command: str, generation: int, *, launch_cwd: str, rg_configured: bool | None = None
+) -> str | None:
     """Register a shell and return its probe for late failure reporting if it is a test."""
     stripped = command.strip(" \t")
     runner = bool(_TEST_COMMAND.fullmatch(stripped) and not _DRY_RUN.search(stripped))
@@ -429,6 +531,8 @@ def record_launch(activity_id: str, command: str, generation: int, *, launch_cwd
     if len(cell.commands) >= _MAX_COMMANDS:
         cell.commands_clipped = True
     else:
+        if rg_configured is not None and not runner and not cell.commands and cell.owns_search():
+            cell.rg_mode = rg_mode(command, configured=rg_configured)
         cell.commands[activity_id] = _Command(probe, runner, generation)
         if runner:
             if cell.runner_digest is None:
@@ -439,7 +543,9 @@ def record_launch(activity_id: str, command: str, generation: int, *, launch_cwd
     return probe if runner else None
 
 
-def record_check(activity_id: str, *, exit_code: int | None = None, output: str | None = None) -> bool:
+def record_check(
+    activity_id: str, *, exit_code: int | None = None, output: str | None = None, result: BashResult | None = None
+) -> bool:
     """Only a terminal await in the launching cell supplies an exit."""
     cell = _current_cell_execution.get()
     if cell is None or cell.finished.is_set():
@@ -452,6 +558,14 @@ def record_check(activity_id: str, *, exit_code: int | None = None, output: str 
         cmd.exit_code = exit_code
         if output is not None:
             cmd.output_digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
+    if cell.rg_mode is not None:
+        if (
+            len(cell.commands) == 1 and exit_code == 0 and type(result) is BashResult
+            and type(output) is str and output is result.output
+        ):
+            cell.record_search(result)
+        else:
+            cell.search_veto = True
     return True
 
 
@@ -1167,6 +1281,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
         status, value, error = await _run_guarded(task, cell_id)
         task = None
         result_text: str | None = None
+        search_render: str | None = None
         try:
             if _consume_handoff_interrupt(cell_id) and status == "ok":
                 # SIGINT landed between the task's completion and the finishing
@@ -1176,6 +1291,12 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                 try:
                     ns["_"] = value
                     result_text = repr(value)
+                    search = execution.search
+                    if search is not None and not execution.stdout_chars and (
+                        value is search.output
+                        or (type(search) is BashResult and value is search and BashResult.__repr__ is _BASH_RESULT_REPR)
+                    ):
+                        search_render = result_text
                 except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
                     status, error = "error", _error_event(cell_id, exc)
             value = None
@@ -1186,6 +1307,10 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                 stdout_chars, stdout_full, stderr_chars, stderr_full = (
                     execution.snapshot_captured_output()
                 )
+                if execution.search is not None and result_text is None and stdout_chars:
+                    search_render = stdout_full
+                if search_render is not None and len(search_render) > min(max_output_chars, _DEFAULT_MAX_OUTPUT_CHARS):
+                    search_render = None
                 if stdout_chars > max_output_chars:
                     ns["_last_out"] = stdout_full
                 if stderr_chars > max_output_chars:
@@ -1205,7 +1330,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
         except Exception:
             pass
         done = {"event": "done", "id": cell_id, "status": status}
-        execution.add_evidence(done, generation)
+        execution.add_evidence(done, generation, search_render=search_render)
         _send(done)
     finally:
         if suppress_token is not None:

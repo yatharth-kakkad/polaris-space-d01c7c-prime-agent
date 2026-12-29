@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
@@ -1472,6 +1473,106 @@ await default_factory_executor().run_machine(MachineFile("tools", "", "1", "", s
             [(cmd["exitCode"], "outputDigest" in cmd) for cmd in events[-1]["commands"]],
             [(0, False), (0, False)],
         )
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("rg"), "requires the POSIX output fence and rg")
+    def test_search_binds_only_the_direct_complete_rg_result(self):
+        command = "rg --no-config -n -H needle search.txt"
+        rows = [f"needle {i} {'x' * 64}" for i in range(32)]
+        matches = [f"search.txt:{i}:{row}" for i, row in enumerate(rows, 1)]
+        text = "\n".join(matches) + "\n"
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "search.txt"), "w", encoding="utf-8") as f:
+                f.write("\n".join(rows) + "\n")
+            self.repl.execute("setup", f"import asyncio, os\nfrom rlm import bash\nos.chdir({folder!r})")
+            launch = f"r = await bash({command!r})\n"
+            for case, expression, expected in [
+                ("stdout", "print(r.output, end='')", text),
+                ("print", "print(r.output)", text + "\n"),
+                ("output", "r.output", repr(text)),
+                ("bash", "r", None),
+            ]:
+                with self.subTest(case=case):
+                    events = self.repl.execute(case, launch + expression)
+                    rendered = stream_text(events, "stdout" if case in ("stdout", "print") else "result")
+                    if expected is None:
+                        self.assertTrue(rendered.startswith(f"BashResult(exit_code=0, output={text!r}, duration="))
+                    else:
+                        self.assertEqual(rendered, expected)
+                    done = events[-1]
+                    self.assertEqual(done["commands"], [{
+                        "probe": hashlib.sha256(f"{os.path.realpath(folder)}\0{command}".encode()).hexdigest(),
+                        "runner": False, "exitCode": 0, "fresh": True, "outputDigest": digest,
+                    }])
+                    self.assertNotIn("check", done)
+                    self.assertEqual(done["searchOutcome"], {
+                        "kind": "repo", "complete": True, "count": len(rows), "files": 1,
+                        "preview": "\n".join(matches[:3]), "outputDigest": digest,
+                        "renderDigest": hashlib.sha256(rendered.encode()).hexdigest(),
+                    })
+
+            for case, code in [
+                ("prior", "prior = r\n" + launch + "prior"),
+                ("partial", launch + "print(r.output[:-1])"),  # print restores the missing LF
+                ("stale", launch + "with open('write', 'w') as f: f.write('x')\nprint(r.output)"),
+                ("multiple", launch + "other = await bash('true')\nprint(r.output)"),
+                ("detached", f"async def run(): return await bash({command!r})\n"
+                             "r = await asyncio.create_task(run())\nprint(r.output)"),
+            ]:
+                with self.subTest(case=case):
+                    done = self.repl.execute(case, code)[-1]
+                    self.assertEqual(done["status"], "ok")
+                    self.assertNotIn("searchOutcome", done)
+
+            # Change the parent environment after Popen gets its copy. The
+            # child still sees a config that silently limits the result set.
+            with open(os.path.join(folder, "rg-config"), "w", encoding="utf-8") as f:
+                f.write("--max-count=31\n")
+            events = self.repl.execute("config", (
+                "import sys\n"
+                "def clear_config(event, args):\n"
+                "    if event == 'subprocess.Popen': os.environ.pop('RIPGREP_CONFIG_PATH', None)\n"
+                "sys.addaudithook(clear_config)\n"
+                "os.environ['RIPGREP_CONFIG_PATH'] = 'rg-config'\n"
+                "print((await bash('rg -n -H needle search.txt')).output, end='')"
+            ))
+            self.assertEqual(stream_text(events, "stdout"), "\n".join(matches[:-1]) + "\n")
+            self.assertNotIn("searchOutcome", events[-1])
+
+    def test_search_web_observation_requires_one_unmixed_display_in_the_same_cell(self):
+        head = "websearch / SearXNG / live\n\n## A\nURL: https://example.org/\nEngines: brave\n"
+        text = head + "Snippet: " + "界" * 800 + "\n\n"
+        preview = head + "\n"
+        setup = self.repl.execute("setup", (
+            "import sys\nfrom rlm.repl import _record_web_search, emit\n"
+            f"text = {text!r}\npreview = {preview!r}"
+        ))
+        self.assertEqual(setup[-1]["status"], "ok")
+        record = "_record_web_search(text, preview, 1)\n"
+        for stream, expression, rendered in [("stdout", "print(text)", text + "\n"), ("result", "text", repr(text))]:
+            events = self.repl.execute(stream, record + expression)
+            self.assertEqual(stream_text(events, stream), rendered)
+            self.assertEqual(events[-1], {
+                "event": "done", "id": stream, "status": "ok", "searchOutcome": {
+                    "kind": "web", "complete": True, "count": 1, "preview": preview,
+                    "outputDigest": hashlib.sha256(text.encode()).hexdigest(),
+                    "renderDigest": hashlib.sha256(rendered.encode()).hexdigest(),
+                },
+            })
+        for case, code in [
+            ("replay", "print(text)"),
+            ("repeated", record * 2 + "text"),
+            ("stderr", record + "print('note', file=sys.stderr)\ntext"),
+            ("display", record + "emit({'text/plain': 'extra'})\ntext"),
+            ("mixed", record + "print(text)\ntext"),
+            ("lookalike", record + "type('Proxy', (), {'__repr__': lambda self: repr(text)})()"),
+        ]:
+            with self.subTest(case=case):
+                done = self.repl.execute(case, code)[-1]
+                self.assertEqual(done["status"], "ok")
+                self.assertNotIn("searchOutcome", done)
+        self.repl.send({"type": "execute", "id": "capped", "code": record + "text", "max_output_chars": 100})
+        self.assertNotIn("searchOutcome", self.repl.until_done("capped")[-1])
 
     def test_verification_rejects_vacuous_assertion_successes(self):
         vacuous = [
