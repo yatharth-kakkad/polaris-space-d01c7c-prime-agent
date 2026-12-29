@@ -13,6 +13,7 @@ use futures::Stream;
 use serde_json::Map;
 
 pub use crate::types::{AssistantContent, AssistantMessage, AssistantMessageEvent, StopReason};
+use crate::utils_inner::diagnostics::create_assistant_message_diagnostic;
 
 /// Provider-side helpers over the shared [`AssistantMessageEvent`] wire enum.
 pub trait AssistantMessageEventExt {
@@ -123,24 +124,64 @@ fn into_terminal_message(event: AssistantMessageEvent) -> Option<AssistantMessag
 struct SharedState {
     done: bool,
     events_discarded: bool,
+    // Only the identity from Start, never a growing partial or a tool preview.
+    api: String,
+    provider: String,
+    model: String,
     queue: VecDeque<AssistantMessageEvent>,
     waker: Option<Waker>,
     resolved: Option<AssistantMessage>,
-    waiters: Vec<tokio::sync::oneshot::Sender<AssistantMessage>>,
+    // result(self) consumes the only reader.
+    waiter: Option<tokio::sync::oneshot::Sender<AssistantMessage>>,
 }
 
 impl SharedState {
     /// Push a terminal event's message as the final result. First writer wins.
     fn resolve(&mut self, message: AssistantMessage) {
-        if self.resolved.is_none() {
-            self.resolved = Some(message);
-            let waiters = std::mem::take(&mut self.waiters);
-            for sender in waiters {
-                if let Some(message) = &self.resolved {
-                    let _ = sender.send(message.clone());
-                }
+        self.resolved.get_or_insert(message);
+    }
+
+    // Both send and wake can synchronously re-enter the stream.
+    fn notify(mut state: std::sync::MutexGuard<'_, Self>) {
+        let waker = state.waker.take();
+        let Self {
+            resolved, waiter, ..
+        } = &mut *state;
+        let delivery = resolved
+            .as_ref()
+            .and_then(|message| waiter.take().map(|tx| (tx, message.clone())));
+        drop(state);
+        if let Some((tx, message)) = delivery {
+            let _ = tx.send(message);
+        }
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn push(&mut self, event: AssistantMessageEvent) {
+        if self.done {
+            return;
+        }
+        if let AssistantMessageEvent::Start { partial } = &event {
+            self.api.clone_from(&partial.api);
+            self.provider.clone_from(&partial.provider);
+            self.model.clone_from(&partial.model);
+        }
+        if self.events_discarded {
+            if let Some(message) = into_terminal_message(event) {
+                self.done = true;
+                self.resolve(message);
+            }
+            return;
+        }
+        if event.is_terminal() {
+            self.done = true;
+            if let Some(message) = event.terminal_message() {
+                self.resolve(message);
             }
         }
+        self.queue.push_back(event);
     }
 }
 
@@ -151,30 +192,15 @@ struct Shared {
 
 impl Shared {
     fn push(&self, event: AssistantMessageEvent) {
-        if !self.wants_events.load(Ordering::Acquire) && !event.is_terminal() {
+        if !self.wants_events.load(Ordering::Acquire)
+            && !event.is_terminal()
+            && !matches!(event, AssistantMessageEvent::Start { .. })
+        {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        if state.done {
-            return;
-        }
-        if state.events_discarded {
-            if let Some(message) = into_terminal_message(event) {
-                state.done = true;
-                state.resolve(message);
-            }
-            return;
-        }
-        if event.is_terminal() {
-            state.done = true;
-            if let Some(message) = event.terminal_message() {
-                state.resolve(message);
-            }
-        }
-        state.queue.push_back(event);
-        if let Some(waker) = state.waker.take() {
-            waker.wake();
-        }
+        state.push(event);
+        SharedState::notify(state);
     }
 
     fn end(&self, result: Option<AssistantMessage>) {
@@ -183,9 +209,7 @@ impl Shared {
         if let Some(result) = result {
             state.resolve(result);
         }
-        if let Some(waker) = state.waker.take() {
-            waker.wake();
-        }
+        SharedState::notify(state);
     }
 
     fn discard_events(&self) {
@@ -193,7 +217,9 @@ impl Shared {
         if let Ok(mut state) = self.state.lock() {
             state.events_discarded = true;
             state.queue = VecDeque::new();
-            state.waker = None;
+            let waker = state.waker.take();
+            drop(state);
+            drop(waker);
         }
     }
 
@@ -202,32 +228,67 @@ impl Shared {
     }
 }
 
+// Only writer clones own this guard. The reader and result future can keep
+// Shared alive without masking the loss of the last producer.
+struct Producer {
+    shared: Arc<Shared>,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        // This guard can run while a producer task is unwinding.
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.done {
+            return;
+        }
+        let mut error = initial_assistant_message(&state.api, &state.provider, &state.model);
+        error.stop_reason = StopReason::Error;
+        error.error_message =
+            Some("Assistant message producer exited without a terminal event".into());
+        // This is a local lifecycle failure, not a retryable provider failure.
+        error.diagnostics = Some(vec![create_assistant_message_diagnostic(
+            "agent_lifecycle_failure",
+            /*error*/ None,
+            /*details*/ None,
+        )]);
+        state.push(AssistantMessageEvent::Error {
+            reason: crate::types::ErrorStopReason::Error,
+            error,
+        });
+        SharedState::notify(state);
+    }
+}
+
 #[derive(Clone)]
 pub struct AssistantMessageEventWriter {
-    shared: Arc<Shared>,
+    inner: Arc<Producer>,
 }
 
 impl AssistantMessageEventWriter {
     /// Queue an event; events pushed after the stream terminated are
     /// dropped.
     pub fn push(&self, event: AssistantMessageEvent) {
-        self.shared.push(event);
+        self.inner.shared.push(event);
     }
 
     /// Queue a non-terminal event only while an event reader remains active,
     /// avoiding partial `AssistantMessage` snapshot clones in result-only mode.
     pub(crate) fn push_partial(&self, build: impl FnOnce() -> AssistantMessageEvent) {
-        if self.shared.wants_events.load(Ordering::Acquire) {
-            self.shared.push(build());
+        if self.inner.shared.wants_events.load(Ordering::Acquire) {
+            self.inner.shared.push(build());
         }
     }
 
     pub fn end(&self, result: Option<AssistantMessage>) {
-        self.shared.end(result);
+        self.inner.shared.end(result);
     }
 
     pub fn is_done(&self) -> bool {
-        self.shared.state.lock().unwrap().done
+        self.inner.shared.state.lock().unwrap().done
     }
 }
 
@@ -244,7 +305,8 @@ impl Drop for AssistantMessageEventStream {
 }
 
 impl AssistantMessageEventStream {
-    /// Create a linked writer/stream pair.
+    /// Create a linked writer/stream pair. Losing the last writer without
+    /// a terminal event or explicit end reports a terminal error.
     #[must_use]
     pub fn new() -> (AssistantMessageEventWriter, Self) {
         let shared = Arc::new(Shared {
@@ -253,7 +315,9 @@ impl AssistantMessageEventStream {
         });
         (
             AssistantMessageEventWriter {
-                shared: Arc::clone(&shared),
+                inner: Arc::new(Producer {
+                    shared: Arc::clone(&shared),
+                }),
             },
             Self { shared },
         )
@@ -281,6 +345,8 @@ impl AssistantMessageEventStream {
         &mut self,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<AssistantMessageEvent>> {
+        // Cloning or dropping a task waker can run arbitrary code too.
+        let waker = cx.waker().clone();
         let mut state = self.shared.state.lock().unwrap();
         if let Some(event) = state.queue.pop_front() {
             return Poll::Ready(Some(event));
@@ -288,18 +354,20 @@ impl AssistantMessageEventStream {
         if state.done {
             return Poll::Ready(None);
         }
-        state.waker = Some(cx.waker().clone());
+        let previous = state.waker.replace(waker);
+        drop(state);
+        drop(previous);
         Poll::Pending
     }
 
     /// Await the final assistant message carried by the terminal event.
     ///
+    /// An explicit `end(None)` without a terminal leaves the result pending
+    /// unless a writer later provides `end(Some(message))`.
+    ///
     /// # Panics
     ///
     /// Panics if the shared-state `Mutex` is poisoned.
-    ///
-    /// A stream terminated without a resolved message (`end(None)`) never resolves: this future
-    /// hangs.
     pub fn result(self) -> impl Future<Output = AssistantMessage> + Send {
         let shared = Arc::clone(&self.shared);
         drop(self);
@@ -313,7 +381,7 @@ impl AssistantMessageEventStream {
                 if let Some(message) = &state.resolved {
                     return message.clone();
                 }
-                state.waiters.push(tx);
+                state.waiter = Some(tx);
             }
             if let Ok(message) = rx.await {
                 message
@@ -328,6 +396,7 @@ impl AssistantMessageEventStream {
 }
 
 impl Default for AssistantMessageEventStream {
+    /// A writerless stream reports the same error as a dropped producer.
     fn default() -> Self {
         Self::new().1
     }
@@ -347,7 +416,6 @@ pub fn create_assistant_message_event_stream(
 }
 
 /// Initial assistant message shape shared by every provider.
-#[allow(dead_code)] // provider constructors use this once each port lands
 pub fn initial_assistant_message(api: &str, provider: &str, model_id: &str) -> AssistantMessage {
     // Epoch millis fit u64 for ~584 million years; the u128 duration's millis are the wire's u64 convention.
     #[allow(clippy::cast_possible_truncation)]
@@ -379,7 +447,31 @@ pub fn empty_content() -> Vec<AssistantContent> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AssistantContent, DoneStopReason, TextContent, Usage};
+    use crate::types::{AssistantContent, DoneStopReason, ErrorStopReason, TextContent, Usage};
+    use std::task::Wake;
+
+    struct WakeFlag {
+        shared: std::sync::Weak<Shared>,
+        woken_unlocked: AtomicBool,
+    }
+
+    impl WakeFlag {
+        fn new(stream: &AssistantMessageEventStream) -> Arc<Self> {
+            Arc::new(Self {
+                shared: Arc::downgrade(&stream.shared),
+                woken_unlocked: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            // A synchronous executor can immediately poll the stream again.
+            let shared = self.shared.upgrade().unwrap();
+            self.woken_unlocked
+                .store(shared.state.try_lock().is_ok(), Ordering::Relaxed);
+        }
+    }
 
     fn sample_message(text: &str) -> AssistantMessage {
         AssistantMessage {
@@ -429,6 +521,106 @@ mod tests {
         assert_eq!(final_message.content.len(), 1);
     }
 
+    #[test]
+    fn replacing_and_discarding_pending_wakers_releases_them_outside_the_lock() {
+        struct DropProbe(std::sync::Weak<Shared>, Arc<AtomicBool>);
+
+        impl Wake for DropProbe {
+            fn wake(self: Arc<Self>) {
+                panic!("superseded waker should not be woken");
+            }
+        }
+
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let shared = self.0.upgrade().unwrap();
+                self.1
+                    .store(shared.state.try_lock().is_ok(), Ordering::Relaxed);
+            }
+        }
+
+        let (_writer, mut stream) = AssistantMessageEventStream::new();
+        let replaced = Arc::new(AtomicBool::new(false));
+        let discarded = Arc::new(AtomicBool::new(false));
+        for flag in [&replaced, &discarded] {
+            let waker = Waker::from(Arc::new(DropProbe(
+                Arc::downgrade(&stream.shared),
+                Arc::clone(flag),
+            )));
+            let mut cx = TaskContext::from_waker(&waker);
+            assert!(stream.poll_next_event(&mut cx).is_pending());
+        }
+        drop(stream);
+        assert!(replaced.load(Ordering::Relaxed));
+        assert!(discarded.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn orphaned_event_stream_wakes_the_reader_with_a_terminal_error() {
+        let (writer, mut stream) = AssistantMessageEventStream::new();
+        let flag = WakeFlag::new(&stream);
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = TaskContext::from_waker(&waker);
+        let last = writer.clone();
+        let partial = sample_message("unfinished");
+        writer.push(AssistantMessageEvent::Start {
+            partial: partial.clone(),
+        });
+        drop(writer);
+        assert!(matches!(
+            stream.poll_next_event(&mut cx),
+            Poll::Ready(Some(AssistantMessageEvent::Start { .. }))
+        ));
+        assert!(stream.poll_next_event(&mut cx).is_pending());
+        drop(last);
+        assert!(flag.woken_unlocked.load(Ordering::Relaxed));
+        let Poll::Ready(Some(AssistantMessageEvent::Error {
+            reason: ErrorStopReason::Error,
+            error,
+        })) = stream.poll_next_event(&mut cx)
+        else {
+            panic!("expected a terminal error");
+        };
+        assert_eq!(error.stop_reason, StopReason::Error);
+        assert_eq!(error.model, partial.model);
+        assert!(error.content.is_empty());
+        assert!(error.error_message.is_some());
+        assert!(error.diagnostics.as_ref().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.type_ == "agent_lifecycle_failure")
+        }));
+        assert_eq!(stream.poll_next_event(&mut cx), Poll::Ready(None));
+        assert_eq!(
+            std::pin::pin!(stream.result()).poll(&mut cx),
+            Poll::Ready(error)
+        );
+    }
+
+    #[test]
+    fn orphaned_event_stream_wakes_result_only_unless_explicitly_ended() {
+        let (writer, stream) = AssistantMessageEventStream::new();
+        let flag = WakeFlag::new(&stream);
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = TaskContext::from_waker(&waker);
+        let mut result = std::pin::pin!(stream.result());
+        assert!(result.as_mut().poll(&mut cx).is_pending());
+        drop(writer);
+        assert!(flag.woken_unlocked.load(Ordering::Relaxed));
+        assert!(matches!(
+            result.poll(&mut cx),
+            Poll::Ready(AssistantMessage {
+                stop_reason: StopReason::Error,
+                ..
+            })
+        ));
+
+        let (writer, stream) = AssistantMessageEventStream::new();
+        writer.end(None);
+        drop(writer);
+        assert!(std::pin::pin!(stream.result()).poll(&mut cx).is_pending());
+    }
+
     #[tokio::test]
     async fn drops_events_after_done() {
         let (writer, mut stream) = AssistantMessageEventStream::new();
@@ -451,11 +643,12 @@ mod tests {
         writer.push_partial(|| AssistantMessageEvent::Start {
             partial: sample_message(""),
         });
-        assert_eq!(writer.shared.state.lock().unwrap().queue.len(), 1);
+        let state = &writer.inner.shared.state;
+        assert_eq!(state.lock().unwrap().queue.len(), 1);
 
         let result_future = stream.result();
         assert!(
-            writer.shared.state.lock().unwrap().queue.is_empty(),
+            state.lock().unwrap().queue.is_empty(),
             "entering result-only mode clears already-queued partials"
         );
 
@@ -476,14 +669,16 @@ mod tests {
             });
         }
         assert_eq!(built_snapshots, 0);
-        assert!(writer.shared.state.lock().unwrap().queue.is_empty());
+        assert!(state.lock().unwrap().queue.is_empty());
 
         let expected = sample_message("final");
         writer.push(AssistantMessageEvent::Done {
             reason: DoneStopReason::Stop,
             message: expected.clone(),
         });
-        assert!(writer.shared.state.lock().unwrap().queue.is_empty());
+        assert!(state.lock().unwrap().queue.is_empty());
+        writer.end(None);
+        drop(writer);
         assert_eq!(result_future.await, expected);
     }
 }

@@ -4,8 +4,9 @@
 //! still return `Err`, which the loop treats as a run failure.
 
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::{mpsc, Notify};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
+use tokio::sync::Notify;
 
 use crate::types::{AssistantMessage, Model, StopReason, ThinkingLevel, ToolCall};
 
@@ -212,24 +213,60 @@ pub type StreamFn = Arc<
         + Sync,
 >;
 
-struct SharedStreamState {
-    result: std::sync::Mutex<Option<AssistantMessage>>,
-    notify: Notify,
-    closed: std::sync::Mutex<bool>,
+#[derive(Default)]
+struct StreamState {
+    queue: VecDeque<AssistantMessageEvent>,
+    result: Option<AssistantMessage>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<StreamState>,
+    // next_event and result borrow the sole reader exclusively. A single
+    // permit covers any number of updates between checking state and awaiting.
+    ready: Notify,
+}
+
+impl Shared {
+    fn end(&self, result: Option<AssistantMessage>) {
+        // The last producer can disappear during unwinding.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        if state.result.is_none() {
+            state.result = result;
+        }
+        drop(state);
+        self.ready.notify_one();
+    }
+}
+
+// Only handles keep the producer alive. They must not retain a dropped
+// reader's queue or keep appending to it.
+struct Producer {
+    shared: Weak<Shared>,
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.end(/*result*/ None);
+        }
+    }
 }
 
 /// Producer handle of an [`AssistantMessageEventStream`].
 #[derive(Clone)]
 pub struct AssistantMessageEventStreamHandle {
-    tx: mpsc::UnboundedSender<AssistantMessageEvent>,
-    shared: Arc<SharedStreamState>,
+    producer: Arc<Producer>,
 }
 
 /// Consumer side of the event stream; implements [`ModelStream`].
 pub struct AssistantMessageEventStream {
-    rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
-    shared: Arc<SharedStreamState>,
-    closed: bool,
+    shared: Arc<Shared>,
 }
 
 #[must_use]
@@ -237,22 +274,13 @@ pub fn event_stream() -> (
     AssistantMessageEventStreamHandle,
     AssistantMessageEventStream,
 ) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let shared = Arc::new(SharedStreamState {
-        result: std::sync::Mutex::new(None),
-        notify: Notify::new(),
-        closed: std::sync::Mutex::new(false),
+    let shared = Arc::new(Shared::default());
+    let producer = Arc::new(Producer {
+        shared: Arc::downgrade(&shared),
     });
     (
-        AssistantMessageEventStreamHandle {
-            tx,
-            shared: shared.clone(),
-        },
-        AssistantMessageEventStream {
-            rx,
-            shared,
-            closed: false,
-        },
+        AssistantMessageEventStreamHandle { producer },
+        AssistantMessageEventStream { shared },
     )
 }
 
@@ -262,73 +290,46 @@ impl AssistantMessageEventStreamHandle {
     ///
     /// # Panics
     ///
-    /// Panics if the `closed` or `result` mutex is poisoned.
+    /// Panics if the stream state mutex is poisoned.
     pub fn push(&self, event: AssistantMessageEvent) {
-        if *self.shared.closed.lock().unwrap() {
+        let Some(shared) = self.producer.shared.upgrade() else {
+            return;
+        };
+        let mut state = shared.state.lock().unwrap();
+        if state.closed || state.result.is_some() {
             return;
         }
-        if let Some(message) = event.terminal_message() {
-            let mut result = self.shared.result.lock().unwrap();
-            if result.is_none() {
-                *result = Some(message.clone());
-                self.shared.notify.notify_waiters();
-            }
-        }
-        let _ = self.tx.send(event);
+        // Publish the event and its verdict together before any synchronous
+        // wake can call end() or re-poll the reader.
+        state.result = event.terminal_message().cloned();
+        state.queue.push_back(event);
+        drop(state);
+        shared.ready.notify_one();
     }
 
     /// End the stream, optionally resolving `result()`. Already-queued
     /// events are still yielded by the consumer before iteration finishes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `closed` or `result` mutex is poisoned.
     pub fn end(&self, result: Option<AssistantMessage>) {
-        *self.shared.closed.lock().unwrap() = true;
-        if let Some(message) = result {
-            let mut result_slot = self.shared.result.lock().unwrap();
-            if result_slot.is_none() {
-                *result_slot = Some(message);
-            }
+        if let Some(shared) = self.producer.shared.upgrade() {
+            shared.end(result);
         }
-        self.shared.notify.notify_waiters();
-    }
-}
-
-impl AssistantMessageEventStream {
-    /// Drain any already-queued events, returning `None` once the queue is
-    /// empty and the stream was ended/closed.
-    fn try_next(&mut self) -> Option<AssistantMessageEvent> {
-        if *self.shared.closed.lock().unwrap() {
-            return self.rx.try_recv().ok();
-        }
-        None
     }
 }
 
 impl ModelStream for AssistantMessageEventStream {
     fn next_event(&mut self) -> crate::BoxFut<'_, Option<AssistantMessageEvent>> {
         Box::pin(async {
-            if self.closed {
-                return self.try_next();
-            }
             loop {
-                if *self.shared.closed.lock().unwrap() {
-                    self.closed = true;
-                    return self.try_next();
-                }
-                let notified = self.shared.notify.notified();
-                tokio::select! {
-                    event = self.rx.recv() => return event,
-                    () = notified => {
-                        if *self.shared.closed.lock().unwrap() {
-                            self.closed = true;
-                            return self.try_next();
-                        }
-                        // A terminal event resolved `result()` early (its push
-                        // notifies waiters); keep waiting for channel events.
+                {
+                    let mut state = self.shared.state.lock().unwrap();
+                    if let Some(event) = state.queue.pop_front() {
+                        return Some(event);
+                    }
+                    if state.closed {
+                        return None;
                     }
                 }
+                self.shared.ready.notified().await;
             }
         })
     }
@@ -336,29 +337,103 @@ impl ModelStream for AssistantMessageEventStream {
     fn result(&mut self) -> crate::BoxFut<'_, anyhow::Result<AssistantMessage>> {
         Box::pin(async {
             loop {
-                if let Some(message) = self.shared.result.lock().unwrap().clone() {
-                    return Ok(message);
+                {
+                    let state = self.shared.state.lock().unwrap();
+                    if let Some(message) = &state.result {
+                        return Ok(message.clone());
+                    }
+                    if state.closed {
+                        anyhow::bail!(
+                            "Assistant message event stream ended without a terminal done/error event"
+                        );
+                    }
                 }
-                if *self.shared.closed.lock().unwrap() {
-                    // Stream ended without a terminal event; unlike TS (which
-                    // hangs forever), surface an error.
-                    return Err(anyhow::anyhow!(
-                        "Assistant message event stream ended without a terminal done/error event"
-                    ));
-                }
-                let notified = self.shared.notify.notified();
-                if let Some(message) = self.shared.result.lock().unwrap().clone() {
-                    return Ok(message);
-                }
-                notified.await;
+                self.shared.ready.notified().await;
             }
         })
     }
 
     fn close(&mut self) {
-        self.closed = true;
-        self.rx.close();
-        *self.shared.closed.lock().unwrap() = true;
-        self.shared.notify.notify_waiters();
+        self.shared.end(/*result*/ None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[test]
+    fn accepted_terminal_precedes_reentrant_end() {
+        struct EndOnWake {
+            handle: AssistantMessageEventStreamHandle,
+            task: std::sync::Mutex<Option<crate::BoxFut<'static, ()>>>,
+        }
+
+        impl Wake for EndOnWake {
+            fn wake(self: Arc<Self>) {
+                let Some(mut task) = self.task.lock().unwrap().take() else {
+                    return;
+                };
+                self.handle.end(/*result*/ None);
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(task.as_mut().poll(&mut cx).is_ready());
+            }
+        }
+
+        let (handle, mut stream) = event_stream();
+        let executor = Arc::new(EndOnWake {
+            handle: handle.clone(),
+            task: std::sync::Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&executor));
+        let mut task: crate::BoxFut<'static, ()> = Box::pin(async move {
+            let Some(AssistantMessageEvent::Done { message, .. }) = stream.next_event().await
+            else {
+                panic!("accepted terminal must arrive before EOF");
+            };
+            assert!(stream.next_event().await.is_none());
+            assert_eq!(stream.result().await.unwrap(), message);
+        });
+        assert!(task
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        *executor.task.lock().unwrap() = Some(task);
+        handle.push(AssistantMessageEvent::Done {
+            reason: StopReason::Stop,
+            message: serde_json::from_value(serde_json::json!({
+                "content": [], "usage": {}, "stopReason": "stop", "timestamp": 0,
+            }))
+            .unwrap(),
+        });
+        assert!(executor.task.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn orphaned_event_stream_fails_without_a_terminal() {
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let mut cx = Context::from_waker(&waker);
+        let (handle, mut stream) = event_stream();
+        let last = handle.clone();
+        drop(handle);
+        let mut result = stream.result();
+        assert!(result.as_mut().poll(&mut cx).is_pending());
+        drop(last);
+        assert!(flag.0.load(Ordering::Relaxed), "result waiter not woken");
+        assert!(matches!(result.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        drop(result);
+        assert!(matches!(
+            stream.next_event().as_mut().poll(&mut cx),
+            Poll::Ready(None)
+        ));
     }
 }
