@@ -419,23 +419,22 @@ async fn run_stream(
                         // A transport terminator is not a successful Responses terminal.
                         break 'body Value::Null;
                     }
-                    let event = match parse_json_with_repair(data) {
-                        Ok(event) => event,
-                        Err(_) => {
-                            let preview = parse_streaming_json(Some(data));
-                            if matches!(
-                                preview["type"].as_str(),
-                                Some(
-                                    "response.completed"
-                                        | "response.incomplete"
-                                        | "response.output_item.done"
-                                        | "response.function_call_arguments.done"
-                                )
-                            ) {
-                                return Err(malformed("malformed_response"));
-                            }
-                            preview
+                    let event = if let Ok(event) = parse_json_with_repair(data) {
+                        event
+                    } else {
+                        let preview = parse_streaming_json(Some(data));
+                        if matches!(
+                            preview["type"].as_str(),
+                            Some(
+                                "response.completed"
+                                    | "response.incomplete"
+                                    | "response.output_item.done"
+                                    | "response.function_call_arguments.done"
+                            )
+                        ) {
+                            return Err(malformed("malformed_response"));
                         }
+                        preview
                     };
                     // An output index routes a frame; it cannot override a call's identity.
                     let index = event.get("output_index");
