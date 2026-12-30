@@ -1,0 +1,1 @@
+- Fixed scratch outputs losing their original path when the disk fills while saving the cleanup receipt.
