@@ -126,6 +126,10 @@ fn create_session_launch_env(
 }
 
 impl RlmSubagentHost for SupervisorChildSessions {
+    fn max_depth(&self) -> Option<u32> {
+        Some(self.rlm_max_depth())
+    }
+
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
@@ -240,18 +244,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     &model,
                 );
                 let thinking = clamped_thinking.as_deref();
-                // The child's effort: the spawn override, else the parent's
-                // resolved effort stepped down one rung. Subagent spawns
-                // only — a refine child never spawns (its engine refuses),
-                // so the layer's fan-out instructions would only mislead it.
-                let subagent_effort = matches!(request.kind, RlmSpawnKind::Subagent | RlmSpawnKind::PinnedFactory)
-                    .then(|| {
-                        pa_types::ai::inherited_subagent_effort(
-                            request.subagent_effort,
-                            identity.subagent_effort,
-                        )
-                    })
-                    .flatten();
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
                 // Every spawned child — a decision child included —
                 // presents the subagent runtime identity; the decision
@@ -283,7 +275,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         identity.rlm_depth + 1,
                         &model,
                         thinking,
-                        subagent_effort,
                         request.kind,
                         &cwd.to_string_lossy(),
                         &child_dir,
@@ -575,9 +566,6 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     0,
                     &model,
                     thinking,
-                    // A depth-0 resident session resolves its own effort:
-                    // no inheritance, only the settings default.
-                    None,
                     &cwd.to_string_lossy(),
                     &sessions_dir,
                     None,
@@ -1463,7 +1451,6 @@ mod tests {
                 name: Some("worker-session-override".to_string()),
                 model: None,
                 thinking: None,
-                subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,
@@ -1484,7 +1471,6 @@ mod tests {
                 name: Some("worker-tier-routed".to_string()),
                 model: None,
                 thinking: None,
-                subagent_effort: None,
                 kind: RlmSpawnKind::Subagent,
                 cwd: None,
                 spawned_by_request_id: None,

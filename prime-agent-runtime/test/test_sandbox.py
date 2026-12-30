@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -22,7 +23,7 @@ class SandboxTest(unittest.TestCase):
         self.enterContext(patch.object(tempfile, "gettempdir", return_value=str(self.root)))
         self.source = self.root / "project with spaces"
         self.source.mkdir()
-        self.pid_dir = self.root / "pa-sandboxes" / f"pid-{os.getpid()}"
+        self.pid_dir = self.root / "pa-sandboxes" / f"owner-{os.getpid()}"
         self.addCleanup(sandbox.cleanup_all)
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
@@ -90,6 +91,44 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
         self.assertEqual(set((self.source / ".git/objects").rglob("*")), objects)
         self.assertFalse(self.pid_dir.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
+    def test_spawn_baseline_includes_tracked_edits_after_the_name_scan(self) -> None:
+        first = self.source / "first"
+        late = self.source / "another file"
+        first.write_text("head\n")
+        late.write_bytes(b"\0head")
+        self.init_repo()
+        first.write_text("local\n")
+        module = sys.modules["rlm.sandbox"]
+        git = module._git
+
+        async def snapshot():
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+            release = threading.Event()
+
+            def gated_git(cwd, *args, **kwargs):
+                if cwd == self.source and args[0] == "diff" and "--binary" in args:
+                    loop.call_soon_threadsafe(ready.set)
+                    if not release.wait(timeout=5):
+                        raise AssertionError("snapshot blocked the event loop")
+                return git(cwd, *args, **kwargs)
+
+            with patch.object(module, "_git", gated_git):
+                task = asyncio.create_task(module._create_for_spawn(str(self.source), label="worker"))
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=5)
+                    late.write_bytes(b"\0concurrent")
+                finally:
+                    release.set()
+                return await task
+
+        with asyncio.run(snapshot()) as sb:
+            work = Path(sb.sandbox_dir)
+            self.assertEqual((work / first.name).read_text(), "local\n")
+            self.assertEqual((work / late.name).read_bytes(), b"\0concurrent")
+            self.assertEqual(sb.diff(), {"diff_stat": "", "patch": "", "changed_files": []})
 
     @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
     def test_head_baseline_and_candidate_are_isolated_and_cleaned_on_error(self) -> None:
@@ -267,6 +306,36 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(self.pid_dir.exists())
 
     @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
+    def test_locked_worktree_survives_cleanup_and_can_be_retried_by_child_id(self) -> None:
+        (self.source / "value").write_text("original")
+        self.init_repo()
+        sb = sandbox.create(self.source, label="worker")
+        sandbox.attach_child("child", sb.sandbox_id)
+        work = Path(sb.sandbox_dir)
+        (work / "value").write_text("child edit")
+        self.git("worktree", "lock", str(work))
+        try:
+            with self.assertRaises(RuntimeError):
+                sandbox.cleanup_child("child")
+            self.assertEqual((work / "value").read_text(), "child edit")
+            self.assertEqual(sandbox.list(), [sb])
+        finally:
+            self.git("worktree", "unlock", str(work))
+        sandbox.cleanup_child("child")
+        self.assertFalse(work.exists())
+
+    def exited_sandbox(self, *, crash: bool, setup: str = "") -> Path:
+        script = ("import os, sys; from pathlib import Path; from rlm.sandbox import sandbox; "
+                  "sb = sandbox.create(sys.argv[1]); work = Path(sb.sandbox_dir); print(work, flush=True)\n"
+                  f"{setup}\n")
+        env = {**os.environ, "TMPDIR": str(self.root), "TMP": str(self.root), "TEMP": str(self.root),
+               "PYTHONPATH": str(Path(rlm.__file__).resolve().parents[1])}
+        return Path(subprocess.check_output(
+            [sys.executable, "-c", script + ("os._exit(0)" if crash else ""), str(self.source)],
+            env=env, text=True,
+        ).strip())
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
     def test_normal_exit_and_orphan_sweep_release_git_metadata(self) -> None:
         (self.source / "value").write_text("v\n")
         self.init_repo()
@@ -275,22 +344,56 @@ class SandboxTest(unittest.TestCase):
         self.git("worktree", "add", "--quiet", "--detach", str(offline), "HEAD")
         shutil.rmtree(offline)
         before = self.git("worktree", "list", "--porcelain")
-        script = ("import os, sys; from rlm.sandbox import sandbox; "
-                  "sb = sandbox.create(sys.argv[1]); print(sb.sandbox_dir, flush=True)")
-        env = {**os.environ, "TMPDIR": str(self.root),
-               "PYTHONPATH": str(Path(rlm.__file__).resolve().parents[1])}
         for crash in (False, True):
             with self.subTest(crash=crash):
-                cmd = script + ("; os._exit(0)" if crash else "")
-                work = Path(subprocess.check_output(
-                    [sys.executable, "-c", cmd, str(self.source)], env=env, text=True
-                ).strip())
+                work = self.exited_sandbox(crash=crash)
                 self.assertEqual(work.exists(), crash)
                 self.assertEqual(sandbox.sweep_orphans(), int(crash))
                 self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
                 self.assertFalse(work.parent.parent.exists())
                 self.assertFalse((self.root / "pa-sandboxes").exists())
 
+    @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
+    def test_automatic_cleanup_preserves_child_claims_and_local_work(self) -> None:
+        (self.source / "value").write_text("v\n")
+        (self.source / ".gitignore").write_text("ignored\n")
+        self.init_repo()
+        for setup in ("sandbox.attach_child('worker', sb.sandbox_id)", "(work / 'value').write_text('edit')"):
+            with self.subTest(setup=setup):
+                work = self.exited_sandbox(crash=False, setup=setup)
+                self.assertTrue(work.is_dir())
+                self.assertEqual(sandbox.sweep_orphans(), 0)
+                self.assertTrue(work.is_dir())
+
+        for change in ("untracked", "ignored", "branch", "commit"):
+            with self.subTest(change=change):
+                work = self.exited_sandbox(crash=True)
+                if change == "branch":
+                    self.git("checkout", "-qb", "saved", cwd=work)
+                elif change == "commit":
+                    self.git("-c", "user.name=Test", "-c", "user.email=test@example.org",
+                             "commit", "-qm", "detached work", "--allow-empty", cwd=work)
+                else:
+                    (work / change).write_text("keep")
+                before = self.git("worktree", "list", "--porcelain")
+                self.assertEqual(sandbox.sweep_orphans(), 0)
+                self.assertTrue(work.is_dir())
+                self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "requires Git worktrees and symlinks")
+    def test_orphan_sweep_leaves_replaced_workspace_and_unknown_siblings_alone(self) -> None:
+        (self.source / "value").write_text("v\n")
+        self.init_repo()
+        work = self.exited_sandbox(crash=True)
+        saved = work.with_name("saved")
+        work.rename(saved)
+        work.symlink_to(self.source, target_is_directory=True)
+        sibling = work.parent.parent / "notes"
+        sibling.write_text("keep")
+        self.assertEqual(sandbox.sweep_orphans(), 0)
+        self.assertTrue(work.is_symlink())
+        self.assertEqual((saved / "value").read_text(), "v\n")
+        self.assertEqual(sibling.read_text(), "keep")
 
     def test_spawn_isolate_creates_worktree_applies_by_handle_and_cleans_on_delete(self) -> None:
         import asyncio

@@ -18,10 +18,9 @@ use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
     find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_root_session_name,
-    normalize_requested_rlm_session_name, normalize_requested_rlm_subagent_effort,
-    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
-    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
-    MAX_RLM_MODEL_SEARCH_LIMIT,
+    normalize_requested_rlm_session_name, normalize_requested_rlm_subagent_model,
+    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
+    RlmModelInfo, SpawnRefused, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -184,9 +183,6 @@ pub struct RlmSpawnRequest {
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
-    /// Explicit delegation effort for the child; `None` inherits the
-    /// parent's effort stepped down one rung.
-    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The child kind the spawn selects: the default subagent or a
     /// dedicated child engine. One enum field, not a bool per kind.
     pub kind: RlmSpawnKind,
@@ -264,6 +260,11 @@ pub fn on_collect_delivery(action: impl FnOnce() + Send + 'static) {
 /// host answer with the no-children behavior: empty rosters, explicit
 /// spawn failures, no selector matches.
 pub trait RlmSubagentHost: Send + Sync {
+    /// The live bound checked by spawn, read locally without I/O. Hosts that
+    /// do not supply one leave prompt guidance to the configured default.
+    fn max_depth(&self) -> Option<u32> {
+        None
+    }
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle>;
     fn create_session(
         &self,
@@ -411,18 +412,20 @@ pub const DEFAULT_RLM_MAX_DEPTH: u32 = 2;
 /// The spawn refusal at the recursion bound.
 #[must_use]
 pub fn rlm_depth_limit_error(depth: u32, max_depth: u32) -> anyhow::Error {
-    anyhow::anyhow!(
+    SpawnRefused(format!(
         "RLM recursion depth limit reached (RLM_DEPTH={depth}, RLM_MAX_DEPTH={max_depth})"
-    )
+    ))
+    .into()
 }
 
 /// The spawn-name refusal: one source keeps the reservation check and the
 /// availability check byte-identical across hosts.
 #[must_use]
 pub fn spawn_name_unavailable_error(name: &str, depth: u32) -> anyhow::Error {
-    anyhow::anyhow!(
+    SpawnRefused(format!(
         "Agent name \"{name}\" is unavailable: an agent of that name already exists at depth {depth} under this parent"
-    )
+    ))
+    .into()
 }
 
 /// The `rlm.create_session` refusal for daemonless sessions (the
@@ -510,11 +513,25 @@ pub fn resolve_rlm_max_depth(
     persisted_rlm_max_depth(session_file)
         .map(|depth| (depth, "chat"))
         .or_else(|| inherited.map(|depth| (u64::from(depth), "inherited")))
-        .or_else(|| {
-            crate::settings::SettingsManager::create(cwd, agent_dir)
-                .get_rlm_max_depth()
-                .map(|depth| (depth, "global"))
+        .unwrap_or_else(|| {
+            configured_rlm_max_depth(&crate::settings::SettingsManager::create(cwd, agent_dir))
         })
+}
+
+/// The host has already resolved chat and inherited bounds. Previews and
+/// embeddings without that information use the same defaults as admission.
+pub(crate) fn session_rlm_max_depth(
+    settings: &crate::settings::SettingsManager,
+    host: Option<&dyn RlmSubagentHost>,
+) -> u64 {
+    host.and_then(RlmSubagentHost::max_depth)
+        .map_or_else(|| configured_rlm_max_depth(settings).0, u64::from)
+}
+
+fn configured_rlm_max_depth(settings: &crate::settings::SettingsManager) -> (u64, &'static str) {
+    settings
+        .get_rlm_max_depth()
+        .map(|depth| (depth, "global"))
         .or_else(|| {
             std::env::var("RLM_MAX_DEPTH")
                 .ok()
@@ -624,6 +641,8 @@ pub struct RlmHostBridge {
     /// The spawn anchor [`register_run`] reads the in-flight turn from
     /// (`None` until the engine built the session's agent).
     pub(crate) semantic_spawn: std::sync::OnceLock<SemanticSpawnAnchor>,
+    /// Count accepted assignments, including a batch that settles in one cell.
+    pub(crate) admissions: std::sync::atomic::AtomicU64,
 }
 
 impl RlmHostBridge {
@@ -643,6 +662,7 @@ impl RlmHostBridge {
             note_emit,
             host,
             semantic_spawn: std::sync::OnceLock::new(),
+            admissions: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -780,9 +800,17 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     }
                     None => None,
                 };
-                let mut request = spawn_request_from_payload(prompt, data).await?;
+                let mut request = spawn_request_from_payload(prompt, data)
+                    .await
+                    .map_err(|error| SpawnRefused(format!("{error:#}")))?;
                 request.spawned_by_request_id = spawned_by_request_id;
+                let ordinary = request.kind == RlmSpawnKind::Subagent && request.factory.is_none();
                 let handle = bridge.host.spawn(request).await?;
+                if ordinary {
+                    bridge
+                        .admissions
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 serde_json::to_value(&handle).map_err(anyhow::Error::new)
             })
         }),
@@ -808,7 +836,6 @@ async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Resul
             "factory",
             "factoryContract",
             "kind",
-            "subagentEffort",
         ],
     )?;
     let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
@@ -871,9 +898,6 @@ async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Resul
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
-    let subagent_effort = optional_string_kwarg(&kwargs, "subagentEffort", OPERATION)?;
-    let subagent_effort = normalize_requested_rlm_subagent_effort(subagent_effort, OPERATION)?
-        .and_then(pa_types::ai::subagent_effort_from_str);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
@@ -896,7 +920,6 @@ async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Resul
         name,
         model,
         thinking,
-        subagent_effort,
         kind,
         cwd,
         spawned_by_request_id: None,
@@ -1609,7 +1632,6 @@ mod tests {
                 "prompt": "ship the lane",
                 "kwargs": {
                     "name": "worker", "model": null, "thinking": "High", "cwd": "lanes/a",
-                    "subagentEffort": "Low",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
                     "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
                 }
@@ -1632,10 +1654,6 @@ mod tests {
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
         assert_eq!(requests[0].model, None);
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
-        assert_eq!(
-            requests[0].subagent_effort,
-            Some(pa_types::ai::SubagentEffort::Low)
-        );
         assert_eq!(requests[0].kind, RlmSpawnKind::Subagent);
         assert_eq!(requests[0].cwd.as_deref(), Some("lanes/a"));
         assert_eq!(
@@ -1651,18 +1669,6 @@ mod tests {
         );
         drop(requests);
 
-        // An unknown effort is refused loudly, not silently dropped.
-        let error = call(
-            &wiring,
-            "rlm.run",
-            json!({ "prompt": "p", "kwargs": { "subagentEffort": "turbo" } }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "rlm.spawn subagentEffort must be one of: off, low, medium, high"
-        );
         let response = call(
             &wiring,
             "rlm.run",

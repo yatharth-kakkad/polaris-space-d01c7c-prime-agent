@@ -18,6 +18,51 @@ fn document(storage: &dyn SettingsStorage) -> Value {
 }
 
 #[test]
+fn retired_delegation_setting_loads_without_rewriting_local_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("project");
+    let agent_dir = dir.path().join("agent");
+    let global_path = agent_dir.join("settings.json");
+    let project_path = cwd.join(super::CONFIG_DIR_NAME).join("settings.json");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(project_path.parent().unwrap()).unwrap();
+    let global = r#"{"defaultSubagentEffort":"high","defaultThinkingLevel":"low","rlmMaxDepth":4}"#;
+    let project = r#"{"defaultSubagentEffort":42,"defaultProvider":42}"#;
+    std::fs::write(&global_path, global).unwrap();
+    std::fs::write(&project_path, project).unwrap();
+
+    let mut manager = SettingsManager::create(&cwd, &agent_dir);
+    assert!(manager.errors().is_empty(), "{:?}", manager.errors());
+    assert_eq!(
+        manager.get_default_thinking_level(),
+        Some(super::ThinkingLevelSetting::Low)
+    );
+    assert_eq!(manager.get_rlm_max_depth(), Some(4));
+    assert_eq!(
+        manager.global_settings().extra.get("defaultSubagentEffort"),
+        Some(&json!("high"))
+    );
+    assert_eq!(
+        manager.settings().extra.get("defaultSubagentEffort"),
+        Some(&json!(42))
+    );
+    assert_eq!(std::fs::read_to_string(&global_path).unwrap(), global);
+    assert_eq!(std::fs::read_to_string(&project_path).unwrap(), project);
+
+    manager.set_theme("dark".into()).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(&global_path).unwrap()).unwrap(),
+        json!({
+            "defaultSubagentEffort": "high",
+            "defaultThinkingLevel": "low",
+            "rlmMaxDepth": 4,
+            "theme": "dark"
+        })
+    );
+    assert_eq!(std::fs::read_to_string(project_path).unwrap(), project);
+}
+
+#[test]
 fn project_trace_settings_can_only_opt_out_after_global_consent() {
     for (global, project, expected) in [
         (None, Some(true), (false, false)),

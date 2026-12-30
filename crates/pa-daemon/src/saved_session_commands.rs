@@ -1086,7 +1086,6 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
-                subagent_effort: None,
             })
             .unwrap();
         // The delete goes through a final-component symlink: the capture
@@ -1133,7 +1132,6 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
-                subagent_effort: None,
             })
             .unwrap();
         let capture = capture_saved_session_delete(&fifo.to_string_lossy(), None);

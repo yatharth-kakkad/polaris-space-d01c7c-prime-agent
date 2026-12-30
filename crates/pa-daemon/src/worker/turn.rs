@@ -78,7 +78,7 @@ impl TurnRunner {
                 .as_deref()
                 .is_none_or(crate::agent_inbox::allow_inline_delivery);
             let mut inbox_hold = None;
-            let item: Option<(Lane, Vec<QueuedItem>)> = {
+            let item = {
                 let mut core = self.core.lock().unwrap();
                 if core.shutdown_requested {
                     // A stopping runner starts nothing either.
@@ -102,21 +102,15 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    Some((
-                        Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
-                    ))
+                    Some(self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline))
                 } else if core.follow_up.front().is_some() {
-                    Some((
-                        Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
-                    ))
+                    Some(self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline))
                 } else {
                     core.busy = false;
                     None
                 }
             };
-            if let Some((lane, items)) = item {
+            if let Some((lane, items, child_inbox)) = item {
                 // The live queue loses the picked rows immediately. Recovery retains
                 // them separately until their user entries reach the session file.
                 let visible_index = items.iter().position(|item| item.queue_visible);
@@ -137,7 +131,7 @@ impl TurnRunner {
                     let _ = self.emit_action_update(&snapshot);
                 }
                 self.push_roster_delta();
-                self.run_turn(engine, lane, items).await;
+                self.run_picked_turn(engine, lane, items, child_inbox).await;
                 // Refine replies that parked during the turn apply at
                 // this park boundary, before any queued turn starts: the
                 // next turn must see the applied harness.
@@ -239,14 +233,15 @@ impl TurnRunner {
         lane: Lane,
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
         allow_inline: bool,
-    ) -> Vec<QueuedItem> {
+    ) -> (Lane, Vec<QueuedItem>, bool) {
         let mut items = gather_delivery_batch(core, lane, inbox);
+        let mut child_inbox = false;
         if let Some(inbox) = inbox {
             for item in items
                 .iter_mut()
                 .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
             {
-                deliver_inbox_arrival_row_for_route_locked(
+                child_inbox = deliver_inbox_arrival_row_for_route_locked(
                     core,
                     item,
                     &self.inbox_arrivals,
@@ -283,7 +278,7 @@ impl TurnRunner {
         core.retry_abort_requested = false;
         core.run_cut_at_tool_boundary = false;
         core.running_tool_calls.clear();
-        items
+        (lane, items, child_inbox)
     }
 
     /// Release a parked parent-owned child's kernel; the engine owns the
@@ -493,13 +488,26 @@ impl TurnRunner {
         frame
     }
 
+    /// Stream fixtures that bypass pickup have no verified inbox batch.
+    #[cfg(test)]
+    pub(super) async fn run_turn(
+        &self,
+        engine: Arc<dyn SessionEngine>,
+        lane: Lane,
+        items: Vec<QueuedItem>,
+    ) {
+        self.run_picked_turn(engine, lane, items, /*child_inbox*/ false)
+            .await;
+    }
+
     /// One delivery: the first item anchors the turn and the rest ride
     /// as co-delivered user rows of the same run.
-    pub(super) async fn run_turn(
+    async fn run_picked_turn(
         &self,
         engine: std::sync::Arc<dyn SessionEngine>,
         lane: Lane,
         mut items: Vec<QueuedItem>,
+        child_inbox: bool,
     ) {
         let Some((first, batched)) = items.split_first() else {
             return;
@@ -511,14 +519,38 @@ impl TurnRunner {
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
 
-        let (prompt_index, checkpoint_pickup) = {
-            let core = self.core.lock().unwrap();
+        let user_prompt = first.policy != super::TurnPolicy::Injected
+            && first.custom_message.is_none()
+            && first.message != crate::update_restore::UPDATE_RESTART_CONTINUATION_PROMPT;
+        let (prompt_index, checkpoint_pickup, mut work_started_at) = {
+            let mut core = self.core.lock().unwrap();
             let index = core
                 .store
                 .as_ref()
                 .map_or(0, crate::session_store::SessionFile::message_count)
                 / 2;
-            (index, core.pending_input.is_some())
+            // A queued steer can split one answer across deliveries. A fresh
+            // direct prompt or ordinary follow-up must not inherit that clock.
+            let start = core.handoff_started_at.take().filter(|_| {
+                // A child's reply is a new delivery on the wire, but can
+                // complete the work handed off by the parent's tool call.
+                if let Some(row) = first.custom_message.as_ref().filter(|row| {
+                    row["customType"] == pa_types::inbox_notice::AGENT_MESSAGE_CUSTOM_TYPE
+                }) {
+                    return first.agent_message.is_some()
+                        && super::queue::reply_from_own_child(
+                            &core,
+                            row["details"].get("fromRelationship"),
+                            row["details"].get("from"),
+                        );
+                }
+                agent_start["continuation"] == true
+                    || child_inbox
+                    || (user_prompt
+                        && lane == Lane::Steering
+                        && first.policy == super::TurnPolicy::Queued)
+            });
+            (index, core.pending_input.is_some(), start)
         };
         let request = PromptRequest {
             batch: batched
@@ -870,6 +902,12 @@ impl TurnRunner {
                     // The ACK gates provider dispatch for every user row, including
                     // continuations after the picked batch exhausted its reservations.
                     EngineEvent::UserMessage(message) => {
+                        // The first admitted prompt anchors the whole delivery,
+                        // including batched inputs, tool steps and provider retries.
+                        if user_prompt && accepted_rows == 0 && work_started_at.is_none() {
+                            work_started_at =
+                                crate::types::message_timestamp_ms(message).filter(|ms| *ms > 0);
+                        }
                         let reserved_id = core
                             .pending_input
                             .as_ref()
@@ -896,7 +934,13 @@ impl TurnRunner {
                     EngineEvent::AssistantMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
-                            let _ = store.persist_entry("message", json!({ "message": message }));
+                            let mut fields = json!({ "message": message });
+                            if let Some(start) = work_started_at
+                                .filter(|_| crate::types::is_assistant_text_stop(message))
+                            {
+                                fields["workStartedAt"] = start.into();
+                            }
+                            let _ = store.persist_entry("message", fields);
                         }
                     }
                     // The in-flight tool-call set, updated under the same core lock
@@ -1052,8 +1096,11 @@ impl TurnRunner {
                     EngineEvent::Done(result) => {
                         match result {
                             Ok(()) => {
-                                let answered =
-                                    answered && !core.turn_cancelled && !core.abort_requested;
+                                let completed = !core.turn_cancelled && !core.abort_requested;
+                                if last_turn_ran_tools && completed {
+                                    core.handoff_started_at = work_started_at;
+                                }
+                                let answered = answered && completed;
                                 core.turn_end = Some(if answered {
                                     super::DeliveryEnd::Answer
                                 } else {
@@ -1301,6 +1348,12 @@ impl TurnRunner {
                         });
                         if aborted {
                             frame["aborted"] = json!(true);
+                        } else if let Some(start) = work_started_at.filter(|_| {
+                            messages
+                                .last()
+                                .is_some_and(crate::types::is_assistant_text_stop)
+                        }) {
+                            frame["workStartedAt"] = start.into();
                         }
                         vec![frame]
                     }

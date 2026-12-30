@@ -168,7 +168,6 @@ fn spawn_req(name: &str, model: Option<&str>) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: model.map(str::to_string),
         thinking: None,
-        subagent_effort: None,
         kind: RlmSpawnKind::Subagent,
         cwd: None,
         spawned_by_request_id: None,

@@ -358,18 +358,6 @@ impl AgentSessionEngine {
         self.resolve_model()
     }
 
-    /// The session's resolved delegation effort (the create flag, a
-    /// spawn's stepped-down inheritance, or the settings default): the
-    /// prompt layer's input and the spawn step-down seed.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the subagent-effort lock is poisoned.
-    #[must_use]
-    pub fn subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
-        *self.subagent_effort.read().expect("subagent effort lock")
-    }
-
     /// Current session-level subagent model override (`"auto"`, `"inherit"`, or
     /// `"provider/model-id"`), if set.
     #[must_use]
@@ -413,9 +401,7 @@ impl AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
     }
 
-    /// Whether this session runs as a refinement child: the fixed-prompt
-    /// lane that refuses spawns, so its identity must never resolve a
-    /// delegation-effort layer.
+    /// Whether this session runs as a refinement child, which refuses spawns.
     #[must_use]
     pub fn refine_child(&self) -> bool {
         self.refine_child.load(std::sync::atomic::Ordering::Relaxed)

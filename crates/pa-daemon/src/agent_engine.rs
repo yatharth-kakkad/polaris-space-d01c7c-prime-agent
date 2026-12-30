@@ -206,10 +206,6 @@ pub struct AgentSessionEngine {
     /// The resolved effective thinking level, computed once at create so
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
-    /// The session's resolved delegation effort (the create flag or the
-    /// settings default): the prompt layer's input and the spawn
-    /// step-down seed. `None` is a session without the knob.
-    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
     /// Session-level subagent model override (`provider/model-id`), seeded from
     /// settings `subagentDefaultModel` and mutated by `rlm.session.set_model`.
     pub(crate) subagent_model: std::sync::RwLock<Option<String>>,

@@ -6,11 +6,13 @@ import asyncio
 import sys
 import types
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import AsyncExitStack, nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import cleanup
 from .bash import (
     BashHandle,
     BashResult,
@@ -35,7 +37,7 @@ from .factory import (
 from .board import board
 from .plan import plan
 from .query import map_queries, query
-from .sandbox import sandbox
+from .sandbox import Sandbox as _Sandbox, _cleanup_spawn, _create_for_spawn, sandbox
 from .verify import verify
 from .skills import skills
 from .harness import HarnessEntry, HarnessScope, HarnessState, RefinementEvent, get_harness_state
@@ -242,12 +244,21 @@ def _create_session_handle_from_payload(payload: Any) -> RLMCreateSessionHandle:
     )
 
 
+class _SpawnRefused(RuntimeError):
+    """A negative admission reply, not a transport failure or invalid handle."""
+
+
 def _parse_host_reply(request_type: str, reply: dict[str, Any]) -> dict[str, Any]:
     status = reply.get("status")
     if status == "ok":
         return reply["result"]
     if status == "error":
-        raise RuntimeError(str(reply.get("error") or f"host request {request_type} failed"))
+        error = reply.get("error")
+        # The supervisor may have admitted the child before the host lost its reply.
+        if (request_type == "rlm.run" and reply.get("admitted") is False
+                and isinstance(error, str) and error.strip() and "result" not in reply):
+            raise _SpawnRefused(error)
+        raise RuntimeError(str(error or f"host request {request_type} failed"))
     raise RuntimeError(f"host request {request_type} returned unexpected status: {status!r}")
 
 
@@ -406,13 +417,18 @@ def _validate_subagent_name(name: str, *, operation: str, index: int | None = No
     )
 
 
+def _sandbox_source(cwd: str | None) -> str:
+    # Capture the caller's cwd before another cell can change it. Leave strict
+    # resolution (including symlinks and ..) to the snapshot worker.
+    return str(Path(cwd or ".").expanduser().absolute())
+
+
 async def spawn(
     prompt: str,
     *,
     name: str,
     model: str | None = None,
     thinking: str | None = None,
-    subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
     isolate: bool = False,
@@ -423,9 +439,6 @@ async def spawn(
     words and be at most 64 characters after trimming, and be unique among siblings.
     Omit ``model``. The host uses session settings; ``handle.model`` reports its selection.
     ``thinking`` defaults to the parent level, subject to the selected model's support.
-    ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
-    effort; when omitted the child inherits the parent's effort stepped down one rung
-    (high -> medium -> low -> off).
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
     ``isolate=True`` uses a temporary Git worktree or a directory copy. It isolates
@@ -440,41 +453,27 @@ async def spawn(
     if not isinstance(prompt, str):
         raise TypeError(f"prompt must be str, got {type(prompt).__name__}")
     _validate_subagent_name(name, operation="rlm.spawn")
-    sb = None
-    effective_cwd = cwd
-    if isolate:
-        from . import sandbox as _sandbox_mod
-
-        sb = _sandbox_mod.create(cwd, label=name)
-        effective_cwd = sb.sandbox_dir
+    sb = await _create_for_spawn(_sandbox_source(cwd), label=name) if isolate else None
     try:
-        handle = await _spawn(
-            prompt,
-            name=name,
-            thinking=thinking,
-            subagent_effort=subagent_effort,
-            cwd=effective_cwd,
-            kind=kind,
+        return await _admit_spawn(
+            sb, prompt, name=name, thinking=thinking, cwd=cwd, kind=kind,
         )
-    except BaseException:
+    except _SpawnRefused:
         if sb is not None:
-            from . import sandbox as _sandbox_mod
-
-            _sandbox_mod.cleanup(sb)
+            await _cleanup_spawn(sb)
         raise
-    if sb is not None:
-        from . import sandbox as _sandbox_mod
 
-        _sandbox_mod.attach_child(handle.rlm_child_id, sb.sandbox_id)
-        return RLMSpawnHandle(
-            rlm_child_id=handle.rlm_child_id,
-            name=handle.name,
-            session_dir=handle.session_dir,
-            model=handle.model,
-            sandbox_id=sb.sandbox_id,
-            sandbox_dir=sb.sandbox_dir,
-        )
-    return handle
+
+async def _admit_spawn(
+    sb: _Sandbox | None, prompt: str, *, cwd: str | None = None, **kwargs: Any,
+) -> RLMSpawnHandle:
+    if sb is None:
+        return await _spawn(prompt, cwd=cwd, **kwargs)
+    # Interrupts and lost or malformed replies can follow admission. Keep the
+    # named workspace in sandbox.list() unless the host explicitly refused it.
+    handle = await _spawn(prompt, cwd=sb.sandbox_dir, **kwargs)
+    sandbox.attach_child(handle.rlm_child_id, sb.sandbox_id)
+    return replace(handle, sandbox_id=sb.sandbox_id, sandbox_dir=sb.sandbox_dir)
 
 
 async def _spawn(
@@ -483,7 +482,6 @@ async def _spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
-    subagent_effort: str | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_admission: str | None = None,
@@ -501,8 +499,6 @@ async def _spawn(
         kwargs["model"] = model
     if thinking is not None:
         kwargs["thinking"] = thinking
-    if subagent_effort is not None:
-        kwargs["subagentEffort"] = subagent_effort
     if cwd is not None:
         kwargs["cwd"] = cwd
     if factory is not None:
@@ -525,7 +521,6 @@ _SPAWN_MANY_KWARGS = frozenset(
         "name",
         "model",
         "thinking",
-        "subagent_effort",
         "cwd",
         "kind",
         "isolate",
@@ -537,25 +532,27 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
 
     Reject malformed fields and model overrides before admitting any child.
     """
-    for kwarg in ("model", "thinking", "subagent_effort", "cwd", "kind"):
+    for kwarg in ("model", "thinking", "cwd", "kind"):
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")
-    iso = spec.get("isolate")
-    if iso is not None and not isinstance(iso, bool):
+    if not isinstance(spec.get("isolate", False), bool):
         raise TypeError(f"specs[{index}] isolate must be a bool")
     _validate_spawn_model(spec.get("model"), spec.get("kind"))
+
+
+_DEFAULT_ADMISSIONS = 8
 
 
 async def spawn_many(
     specs: Sequence[Mapping[str, Any]],
     *,
-    max_concurrency: int = 8,
+    max_concurrency: int = _DEFAULT_ADMISSIONS,
 ) -> list[RLMSpawnHandle]:
     """Spawn a fan-out of children from ``specs`` and await every admission.
 
     Each spec is a mapping with the required ``prompt`` and ``name`` plus
-    optional ``thinking``, ``subagent_effort``, ``cwd``, ``kind`` or ``isolate``.
+    optional ``thinking``, ``cwd``, ``kind`` or ``isolate``.
     Omit ``model`` in every spec: the host selects each child's model.
     Each spec's shape, name completeness, 1–2-word and 64-character limits,
     and batch name uniqueness are validated before the first spawn runs; remaining
@@ -564,7 +561,13 @@ async def spawn_many(
     ``max_concurrency`` spawns are in flight at once, the returned handles
     keep input order. On failure, pending admissions are cancelled. Already
     admitted children may still run; recover them with ``list_subagents()``.
+    If a host wait was interrupted, check ``sandbox.list()`` for its workspace.
     """
+    return await _admit_batch(_prepare_batch(specs, max_concurrency), max_concurrency)
+
+
+def _prepare_batch(specs: Sequence[Mapping[str, Any]], max_concurrency: int) -> list[dict[str, Any]]:
+    """Validate the whole batch and freeze sources before any side effect."""
     if isinstance(specs, (str, bytes)) or not isinstance(specs, Sequence):
         raise TypeError(f"specs must be a sequence of mappings, got {type(specs).__name__}")
     if (
@@ -573,13 +576,15 @@ async def spawn_many(
         or max_concurrency < 1
     ):
         raise TypeError("max_concurrency must be an int of at least 1")
-    specs = list(specs)
     if not specs:
         raise ValueError("specs must not be empty")
     names: set[str] = set()
+    batch: list[dict[str, Any]] = []
     for index, spec in enumerate(specs):
         if not isinstance(spec, Mapping):
             raise TypeError(f"specs[{index}] must be a mapping, got {type(spec).__name__}")
+        spec = dict(spec)
+        batch.append(spec)
         unknown = set(spec) - _SPAWN_MANY_KWARGS
         if unknown:
             raise TypeError(f"specs[{index}] has unknown spawn kwargs: {sorted(unknown)}")
@@ -594,28 +599,45 @@ async def spawn_many(
                 f"specs[{index}] duplicates the spawn name {name!r}; names must be unique within the batch"
             )
         names.add(name)
-    for index, spec in enumerate(specs):
+    for index, spec in enumerate(batch):
         _validate_subagent_name(spec["name"], operation="rlm.spawn", index=index)
+        if spec.get("isolate"):
+            spec["cwd"] = _sandbox_source(spec.get("cwd"))
+    return batch
+
+
+async def _admit_batch(batch: list[dict[str, Any]], max_concurrency: int) -> list[RLMSpawnHandle]:
     semaphore = asyncio.Semaphore(max_concurrency)
+    preparation = asyncio.Lock()
+    unadmitted: list[_Sandbox] = []
     failed = False
 
-    async def spawn_one(spec: Mapping[str, Any]) -> RLMSpawnHandle:
+    async def spawn_one(spec: dict[str, Any]) -> RLMSpawnHandle:
         nonlocal failed
-        # The gate reads before and after the semaphore: once one spawn
-        # failed, a coroutine still waiting on a slot must not admit
-        # another child, and one that just acquired it must not either.
-        if failed:
-            raise RuntimeError("spawn_many stopped: an earlier spawn failed")
-        async with semaphore:
-            if failed:
-                raise RuntimeError("spawn_many stopped: an earlier spawn failed")
-            try:
-                return await spawn(**spec)
-            except BaseException:
-                failed = True
-                raise
+        isolate = spec.pop("isolate", False)
+        sb = None
+        # Only one snapshot can run, so queue it before taking a slot. Other
+        # admissions can pass waiting copies. A serial batch stays FIFO.
+        gate = preparation if isolate and max_concurrency > 1 else nullcontext()
+        try:
+            async with AsyncExitStack() as slot:
+                async with gate:
+                    await slot.enter_async_context(semaphore)
+                    if failed:
+                        raise RuntimeError("spawn_many stopped: an earlier spawn failed")
+                    if isolate:
+                        sb = await _create_for_spawn(spec["cwd"], label=spec["name"])
+                        if failed:
+                            unadmitted.append(sb)
+                            raise RuntimeError("spawn_many stopped: an earlier spawn failed")
+                return await _admit_spawn(sb, **spec)
+        except BaseException as error:
+            failed = True
+            if sb is not None and isinstance(error, _SpawnRefused):
+                unadmitted.append(sb)
+            raise
 
-    tasks = [asyncio.ensure_future(spawn_one(spec)) for spec in specs]
+    tasks = [asyncio.ensure_future(spawn_one(spec)) for spec in batch]
     try:
         # gather keeps the input order and raises the first failure; the
         # spawns already admitted keep running as ordinary children.
@@ -629,6 +651,9 @@ async def spawn_many(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # Stop new admissions before waiting for disk work on the snapshot worker.
+        for sb in unadmitted:
+            await _cleanup_spawn(sb)
         raise
 
 
@@ -1072,11 +1097,9 @@ async def delete_subagent(target: str | RLMSubagent | RLMSpawnHandle) -> RLMSuba
         )
     payload = await host_request("rlm.delete_subagent", {"target": selector})
     result = _subagent_from_payload(payload.get("subagent"), "rlm.delete_subagent")
-    from . import sandbox as _sandbox_mod
-
-    _sandbox_mod.cleanup_child(result.rlm_child_id)
+    await _cleanup_spawn(result)
     if isinstance(target, RLMSpawnHandle) and target.sandbox_id:
-        _sandbox_mod.cleanup(target.sandbox_id)
+        await _cleanup_spawn(target)
     return result
 
 
@@ -1517,7 +1540,7 @@ class _RLMNamespace:
         return await collect(targets, timeout_ms=timeout_ms, wait_any=wait_any)
 
     async def spawn_many(
-        self, specs: Sequence[Mapping[str, Any]], *, max_concurrency: int = 8
+        self, specs: Sequence[Mapping[str, Any]], *, max_concurrency: int = _DEFAULT_ADMISSIONS
     ) -> list[RLMSpawnHandle]:
         return await spawn_many(specs, max_concurrency=max_concurrency)
 
@@ -1569,6 +1592,7 @@ class _RLMNamespace:
     factory = _RLMFactoryNamespace()
     inbox = _RLMInboxNamespace()
     board = board
+    cleanup = cleanup
     plan = plan
     query = staticmethod(query)
     map = staticmethod(map_queries)
@@ -1625,6 +1649,7 @@ __all__ = [
     "bash",
     "bash_watchdog",
     "board",
+    "cleanup",
     "delete_subagent",
     "emit",
     "end_turn",

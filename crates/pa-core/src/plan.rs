@@ -705,6 +705,14 @@ impl PlanDriver {
         })
     }
 
+    /// Cached on mutation and branch adoption. No plan text or warning allocation
+    /// on the cell completion path.
+    pub(crate) fn unfinished_steps(&self) -> usize {
+        self.plan
+            .as_ref()
+            .map_or(0, |plan| plan.counts.pending + plan.counts.in_progress)
+    }
+
     /// Latest monotonic revision (increments across both writes and clears).
     #[must_use]
     pub fn revision(&self) -> u64 {

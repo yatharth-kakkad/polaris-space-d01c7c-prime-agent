@@ -543,7 +543,31 @@ impl SessionFile {
             last_entry_id: rows.last().map(|(id, _)| (*id).to_string()),
             messages: rows
                 .into_iter()
-                .map(|(_, message)| message.into_owned())
+                .map(|(id, message)| {
+                    // The assistant's own timestamp precedes streaming. Only the
+                    // display copy gets the append clock and the original prompt
+                    // clock; neither belongs in the model's message history.
+                    let mut message = message.into_owned();
+                    if !crate::types::is_assistant_text_stop(&message) {
+                        return message;
+                    }
+                    let Some(entry) = self.entry(id) else {
+                        return message;
+                    };
+                    let Some(end) =
+                        crate::util::iso_to_unix_ms(&entry.timestamp).filter(|ms| *ms > 0)
+                    else {
+                        return message;
+                    };
+                    if let Some(start) = entry.fields.get("workStartedAt") {
+                        let Some(start) = start.as_u64().filter(|ms| *ms > 0 && *ms <= end) else {
+                            return message;
+                        };
+                        message["workStartedAt"] = start.into();
+                    }
+                    message["completedAt"] = end.into();
+                    message
+                })
                 .collect(),
             more,
         })

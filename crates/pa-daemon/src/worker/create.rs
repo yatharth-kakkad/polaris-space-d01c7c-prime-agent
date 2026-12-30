@@ -284,30 +284,6 @@ impl Worker {
             .get("thinking")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let subagent_effort = match payload.get("subagentEffort") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(effort)) => match pa_types::ai::subagent_effort_from_str(effort) {
-                Some(effort) => Some(effort),
-                None => {
-                    return response_failure(
-                            None,
-                            "create",
-                            &format!(
-                                "Invalid subagent effort \"{effort}\". Valid values: off, low, medium, high"
-                            ),
-                            None,
-                        );
-                }
-            },
-            Some(_) => {
-                return response_failure(
-                    None,
-                    "create",
-                    "Invalid subagent effort: expected a string",
-                    None,
-                );
-            }
-        };
         // Verification seam (TS children inherit the parent's `sessionConfig`): a
         // scripted parent passes its children's engine file down; product creates carry `None`.
         let child_script = payload
@@ -562,6 +538,11 @@ impl Worker {
                 );
             }
         };
+        let rlm_max_depth = if rlm_child_id.is_some() {
+            store.bind_child_rlm_max_depth(rlm_max_depth, opened_existing_session)
+        } else {
+            rlm_max_depth
+        };
         // The worker owns the session file; the engine reads it for the
         // system prompt's conversation-log path and the local harness dir.
         if !store.path.as_os_str().is_empty() {
@@ -733,6 +714,7 @@ impl Worker {
             core.abort_suspended_queue = false;
             core.turn_cancelled = false;
             core.turn_end = None;
+            core.handoff_started_at = None;
             core.last_turn_error = None;
             core.last_user_refine_error = None;
             // A fresh session starts live: the previous close ends with
@@ -763,10 +745,6 @@ impl Worker {
                 "top-level".to_string()
             };
             core.rlm_child_id = rlm_child_id;
-            // The explicit effort rides the core so the summary keeps it
-            // for the saved-session wake (absent stays absent: the wake
-            // lets the current settings default resolve).
-            core.subagent_effort = subagent_effort;
             core.parent_active_session_id = parent_active_session_id;
             core.parent_session_id = parent_session_id;
             core.child_script.clone_from(&child_script);
@@ -798,7 +776,6 @@ impl Worker {
             session_id: Some(summary.session_id.clone()),
             session_file: summary.session_file.clone(),
             thinking,
-            subagent_effort,
             child_script: child_script.clone(),
             semantic_spawn,
             factory_child,

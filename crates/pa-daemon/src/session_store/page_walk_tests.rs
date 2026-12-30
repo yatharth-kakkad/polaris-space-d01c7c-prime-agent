@@ -312,6 +312,46 @@ fn pages_match_the_full_branch_reference() {
     assert_matches_reference(&windowed_store(dir.path()));
 }
 
+#[test]
+fn page_timing_uses_the_entry_clock_only_for_successful_text_stops() {
+    let mut store = SessionFile::create("/fixture", None, 0);
+    let mut reply = assistant("answer");
+    reply["stopReason"] = json!("stop");
+    let mut aborted = reply.clone();
+    aborted["stopReason"] = json!("aborted");
+    let mut step = reply.clone();
+    step["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(call("a")["content"][0].clone());
+    let original = vec![user("prompt"), step, aborted, reply.clone(), reply];
+    for (i, message) in original.iter().enumerate() {
+        let timestamp = if i == original.len() - 1 {
+            "invalid"
+        } else {
+            "1970-01-01T00:00:02.000Z"
+        };
+        store
+            .persist_entry_at("message", json!({ "message": message }), timestamp)
+            .unwrap();
+    }
+    let page = store
+        .transcript_page(&TranscriptPage::Start {
+            after: None,
+            until: None,
+            limit: original.len(),
+        })
+        .unwrap();
+    let mut display = original.clone();
+    display[3]["completedAt"] = json!(2_000);
+    assert_eq!(page.messages, display);
+    assert_eq!(store.messages(), original);
+    assert_eq!(
+        messages_of(&mut store, 0, original.len(), &["*"]).unwrap(),
+        reference_messages(&store, 0, original.len(), |_| true)
+    );
+}
+
 /// The one rule change: tool calls pair only inside the slice around the cut, so a call
 /// far from its result no longer drags the page back to it.
 #[test]

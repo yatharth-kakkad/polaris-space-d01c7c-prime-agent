@@ -164,8 +164,6 @@ fn assemble_breakdown(
             refine_child: false,
             // A daemon root session's prompt: the cell wait budget arms.
             cell_wait_budget: true,
-            // A prompt dump renders no delegation-effort layer.
-            subagent_effort: None,
         },
     );
     Ok((breakdown, model_prompts.errors))

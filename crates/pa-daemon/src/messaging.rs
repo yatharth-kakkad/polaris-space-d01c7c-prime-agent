@@ -369,11 +369,8 @@ impl Supervisor {
         descriptor.create_command.rest.get("boardPath").cloned()
     }
 
-    /// The ledger-child wake's create config: the child's durable identity
-    /// replays — the decision-child flag, the delegation effort the spawn
-    /// recorded on the edge (a dropped key would revive the child at the
-    /// settings default instead of its configured layer), and the parent
-    /// edge a revived decision child's replies route by.
+    /// The ledger-child wake's create config replays the decision-child flag
+    /// and the parent edge a revived decision child's replies route by.
     fn ledger_child_wake_config(
         edge: &crate::rlm_ledger::RlmLedgerEdge,
         cwd: &str,
@@ -383,9 +380,6 @@ impl Supervisor {
         let mut config = json!({ "cwd": cwd, "rlmDepth": depth });
         if edge.decision_child {
             config["decisionChild"] = json!(true);
-        }
-        if let Some(effort) = edge.subagent_effort {
-            config["subagentEffort"] = json!(effort.wire_name());
         }
         if !parent_file.is_empty() {
             // The spawn's config carries the parent path into the durable
@@ -571,12 +565,9 @@ mod tests {
         DaemonWorkerDescriptor, DaemonWorkerLifecycle, DurableDaemonCreateCommand,
     };
 
-    /// The ledger-child wake replays the spawn's delegation effort from the
-    /// edge: a revived child keeps its prompt layer instead of falling
-    /// back to the settings default (the pre-fix exposure).
     #[test]
-    fn the_ledger_child_wake_config_replays_the_effort() {
-        let edge = |effort| crate::rlm_ledger::RlmLedgerEdge {
+    fn ledger_child_wake_config_replays_decision_and_parent_identity() {
+        let mut edge = crate::rlm_ledger::RlmLedgerEdge {
             child_id: "sub-1".to_string(),
             parent: "/agent/sessions/parent.jsonl".to_string(),
             child: "/agent/sessions/child.jsonl".to_string(),
@@ -585,26 +576,75 @@ mod tests {
             deleted: None,
             deleted_usage: None,
             factory: None,
+            decision_child: true,
+            refine_child: false,
+        };
+        assert_eq!(
+            Supervisor::ledger_child_wake_config(&edge, "/c", 1, "/agent/sessions/parent.jsonl"),
+            json!({
+                "cwd": "/c",
+                "rlmDepth": 1,
+                "decisionChild": true,
+                "parentSessionPath": "/agent/sessions/parent.jsonl",
+            })
+        );
+        edge.decision_child = false;
+        assert_eq!(
+            Supervisor::ledger_child_wake_config(&edge, "/c", 1, ""),
+            json!({"cwd": "/c", "rlmDepth": 1})
+        );
+    }
+
+    #[test]
+    fn ledger_wake_keeps_the_childs_inherited_depth_bound() {
+        use crate::session_store::SessionFile;
+        use pa_core::session_engine::rlm_host::resolve_rlm_max_depth;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let path = dir.path().join("child.jsonl");
+        std::fs::write(dir.path().join("settings.json"), r#"{"rlmMaxDepth":3}"#).unwrap();
+        let edge = crate::rlm_ledger::RlmLedgerEdge {
+            child_id: "sub-1".into(),
+            parent: dir
+                .path()
+                .join("parent.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            child: path.to_string_lossy().into_owned(),
+            depth: 1,
+            name: "child".into(),
+            deleted: None,
+            deleted_usage: None,
+            factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: effort,
         };
-        let config = Supervisor::ledger_child_wake_config(
-            &edge(Some(pa_types::ai::SubagentEffort::Low)),
-            "/c",
-            1,
-            "/agent/sessions/parent.jsonl",
-        );
-        assert_eq!(config["subagentEffort"], json!("low"));
-        assert_eq!(
-            config["parentSessionPath"],
-            json!("/agent/sessions/parent.jsonl")
-        );
-        // An edge without the recorded effort (a pre-field record) sends no
-        // key: the revived child resolves the current settings default.
-        let config = Supervisor::ledger_child_wake_config(&edge(None), "/c", 1, "");
-        assert!(config.get("subagentEffort").is_none());
-        assert!(config.get("parentSessionPath").is_none());
+        let config = Supervisor::ledger_child_wake_config(&edge, cwd, edge.depth, &edge.parent);
+        let supplied = serde_json::from_value(config["rlmMaxDepth"].clone()).unwrap();
+        let wake_depth = || {
+            let mut file = SessionFile::open_windowed(&path).unwrap();
+            let bound =
+                file.bind_child_rlm_max_depth(supplied, /*opened_existing_session*/ true);
+            resolve_rlm_max_depth(path.to_str(), bound, dir.path(), dir.path())
+        };
+
+        let mut child = SessionFile::create(cwd, Some(&edge.parent), edge.depth);
+        child.set_path(path.clone());
+        child.rewrite().unwrap();
+        assert_eq!(wake_depth(), (3, "global"), "legacy header without a bound");
+
+        let inherited = Some(1);
+        let _ = child.bind_child_rlm_max_depth(inherited, /*opened_existing_session*/ false);
+        child.rewrite().unwrap();
+        assert_eq!(wake_depth(), (1, "inherited"));
+        child
+            .persist_entry(
+                "custom",
+                json!({ "customType": "rlm_max_depth_state", "data": { "maxDepth": 2 } }),
+            )
+            .unwrap();
+        assert_eq!(wake_depth(), (2, "chat"));
     }
 
     #[test]
@@ -778,7 +818,6 @@ mod tests {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         };
         for selector in ["kid", "sub-kid1", "sess-kid"] {
             assert!(ledger_edge_matches(&edge, selector), "{selector}");

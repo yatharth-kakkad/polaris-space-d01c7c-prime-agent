@@ -1,0 +1,1 @@
+- Fixed idle subagents losing their inherited recursion limit when they wake up.

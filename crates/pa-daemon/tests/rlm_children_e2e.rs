@@ -24,6 +24,8 @@
 
 #[path = "support/daemon_socket.rs"]
 mod daemon_socket;
+#[path = "rlm_children_e2e/plan_dispatch.rs"]
+mod plan_dispatch;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -194,7 +196,15 @@ fn child_session_file(session_dir: &str) -> PathBuf {
         .expect("child session directory")
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.path())
-        .find(|path| path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        // Sidecar journals can also be JSONL. Directory iteration is unordered.
+        .find(|path| {
+            std::fs::File::open(path)
+                .ok()
+                .and_then(|file| BufReader::new(file).lines().next()?.ok())
+                .and_then(|line| serde_json::from_str::<Value>(&line).ok())
+                .is_some_and(|header| header["type"] == "session")
+        })
         .expect("child session file")
 }
 
@@ -232,7 +242,6 @@ fn children(socket: &Path, agent_dir: &Path, script: &Path, depth: u32) -> Super
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
-        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -258,7 +267,6 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
-        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
@@ -301,7 +309,6 @@ async fn rlm_spawn_cwd_starts_the_child_in_that_directory() {
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(agent_dir.join("parent.jsonl").to_string_lossy().to_string()),
         thinking: None,
-        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -653,7 +660,6 @@ async fn rlm_spawn_from_a_client_owned_parent_without_a_session_file_runs_the_ch
         // the parent is in-memory and its session file is empty.
         session_file: Some(String::new()),
         thinking: None,
-        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -867,7 +873,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
-            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -878,7 +883,6 @@ async fn a_decision_child_spawn_runs_the_decision_engine_end_to_end() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
-        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,
@@ -1128,7 +1132,6 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
             session_id: Some(parent.session_id.clone()),
             session_file: Some(parent.session_file.clone()),
             thinking: None,
-            subagent_effort: None,
             child_script: None,
             refine_child: false,
         });
@@ -1139,7 +1142,6 @@ async fn a_passivated_decision_child_revives_as_a_decision_child_and_answers() {
         name: Some("system-1".to_string()),
         model: None,
         thinking: None,
-        subagent_effort: None,
         kind: RlmSpawnKind::Decision,
         cwd: None,
         spawned_by_request_id: None,
@@ -1599,6 +1601,243 @@ async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
             .filter(|sessions| sessions.is_empty())
             .map(|_| ())
     });
+}
+
+/// Legacy settings must not add delegation tiers or weaken the inherited depth bound.
+#[test]
+fn legacy_delegation_setting_is_inert_across_a_depth_bounded_family() {
+    let explicit_python = std::env::var_os("PA_E2E_KERNEL_PYTHON")
+        .or_else(|| std::env::var_os("PRIME_AGENT_KERNEL_PYTHON"));
+    let kernel_python = if let Some(python) = explicit_python {
+        let path = PathBuf::from(python);
+        assert!(path.is_file(), "kernel python {} not found", path.display());
+        path
+    } else {
+        let Some(path) = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".prime/agent/kernel-venv/bin/python"))
+            .filter(|path| path.is_file())
+        else {
+            eprintln!("kernel python not found; skipping depth-family e2e");
+            return;
+        };
+        path
+    };
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let socket = dir.path().join("daemon.sock");
+    let agent_dir = dir.path().join("agent");
+    let sessions_dir = agent_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).expect("sessions dir");
+    let settings_path = agent_dir.join("settings.json");
+    // The global bound differs from the create bound, so a dropped inherited
+    // bound would allow a depth-3 child instead of refusing at depth 2.
+    let settings =
+        r#"{ "defaultSubagentEffort": "high", "defaultThinkingLevel": "low", "rlmMaxDepth": 3 }"#;
+    std::fs::write(&settings_path, settings).expect("write legacy settings");
+
+    let root_receipt = dir.path().join("root.json");
+    let child_receipt = dir.path().join("child.json");
+    let limit_receipt = dir.path().join("limit.json");
+    let cell_error = dir.path().join("cell-error.txt");
+    let root_cell = format!(
+        r#"import json, traceback
+from pathlib import Path
+try:
+    state = await rlm.session.get_model()
+    child = await rlm.spawn("work one level down", name="depth-child")
+    Path({root_receipt:?}).write_text(json.dumps({{"child_id": child.rlm_child_id, "session_dir": str(child.session_dir), "model": child.model, "state": state}}))
+except Exception:
+    Path({cell_error:?}).write_text(traceback.format_exc())
+    raise
+"#,
+        root_receipt = root_receipt.display().to_string(),
+        cell_error = cell_error.display().to_string(),
+    );
+    let descendant_cell = format!(
+        r#"import json, traceback
+from pathlib import Path
+try:
+    state = await rlm.session.get_model()
+    try:
+        child = await rlm.spawn("work one level down", name="depth-next")
+    except Exception as error:
+        Path({limit_receipt:?}).write_text(json.dumps({{"error": str(error), "state": state}}))
+    else:
+        Path({child_receipt:?}).write_text(json.dumps({{"child_id": child.rlm_child_id, "session_dir": str(child.session_dir), "model": child.model, "state": state}}))
+except Exception:
+    Path({cell_error:?}).write_text(traceback.format_exc())
+    raise
+"#,
+        child_receipt = child_receipt.display().to_string(),
+        limit_receipt = limit_receipt.display().to_string(),
+        cell_error = cell_error.display().to_string(),
+    );
+    let root_script = dir.path().join("root-script.json");
+    let child_script = dir.path().join("child-script.json");
+    for (path, code) in [(&root_script, root_cell), (&child_script, descendant_cell)] {
+        std::fs::write(
+            path,
+            json!({
+                "engine": "faux",
+                "reasoning": true,
+                "repeatLastResponse": true,
+                "responses": [
+                    { "content": [
+                        { "type": "toolCall", "name": "python_repl", "arguments": { "code": code } }
+                    ] },
+                    { "text": "done" }
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write faux script");
+    }
+
+    let _daemon = spawn_daemon(&socket, &agent_dir);
+    let (mut client, _) = Client::connect(&socket);
+    client.send_command(
+        "create-depth-root",
+        &json!({
+            "type": "create", "name": "depth-root", "telemetryDisabled": true,
+            "launchEnv": {
+                "PI_OFFLINE": "1", "DO_NOT_TRACK": "1",
+                "PRIME_AGENT_CODING_AGENT_DIR": agent_dir,
+                "PRIME_AGENT_KERNEL_PYTHON": kernel_python,
+            },
+            "config": {
+                "cwd": dir.path(), "sessionDir": sessions_dir, "rlmMaxDepth": 2, "thinking": "high",
+                "script": root_script, "childScript": child_script,
+            }
+        }),
+    );
+    let created = client.read_response_slow("create-depth-root");
+    assert_eq!(created["success"], true, "create root: {created}");
+    let root_id = created["data"]["activeSessionId"]
+        .as_str()
+        .expect("root active session id")
+        .to_string();
+    let root_file = created["data"]["sessionFile"]
+        .as_str()
+        .expect("root session file")
+        .to_string();
+    client.send_command(
+        "prompt-depth-root",
+        &json!({ "type": "prompt", "activeSessionId": root_id, "message": "spawn the family" }),
+    );
+    let prompted = client.read_response("prompt-depth-root");
+    assert_eq!(prompted["success"], true, "prompt root: {prompted}");
+
+    let read_receipt = |path: &Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+    };
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (root, child, limit) = loop {
+        if let Ok(error) = std::fs::read_to_string(&cell_error) {
+            panic!("kernel cell failed: {error}");
+        }
+        if let (Some(root), Some(child), Some(limit)) = (
+            read_receipt(&root_receipt),
+            read_receipt(&child_receipt),
+            read_receipt(&limit_receipt),
+        ) {
+            break (root, child, limit);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "depth-family receipts did not arrive; root transcript: {}",
+            std::fs::read_to_string(&root_file).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        limit["error"]
+            .as_str()
+            .expect("depth-limit error")
+            .contains("RLM recursion depth limit reached (RLM_DEPTH=2, RLM_MAX_DEPTH=2)"),
+        "unexpected rejection: {limit}"
+    );
+    for receipt in [&root, &child, &limit] {
+        assert_eq!(receipt["state"]["subagent_depth"], 2, "{receipt}");
+        assert_eq!(receipt["state"]["thinking"], "high", "{receipt}");
+    }
+    assert_eq!(root["model"], "faux/faux-1");
+    assert_eq!(child["model"], "faux/faux-1");
+
+    let child_file = child_session_file(root["session_dir"].as_str().expect("child dir"));
+    let grandchild_file =
+        child_session_file(child["session_dir"].as_str().expect("grandchild dir"));
+    for (path, parent, depth) in [
+        (&child_file, Path::new(&root_file), 1),
+        (&grandchild_file, child_file.as_path(), 2),
+    ] {
+        let content = std::fs::read_to_string(path).expect("session file");
+        let header: Value =
+            serde_json::from_str(content.lines().next().expect("header")).expect("header json");
+        assert_eq!(header["rlmDepth"], json!(depth));
+        assert_eq!(header["parentSession"], json!(parent.to_string_lossy()));
+    }
+
+    let summaries = wait_until(Duration::from_secs(10), || {
+        client.send_command("depth-list", &json!({ "type": "list" }));
+        let list = client.read_response("depth-list");
+        let sessions = list["data"]["sessions"].as_array()?;
+        ["depth-root", "depth-child", "depth-next"]
+            .iter()
+            .map(|name| {
+                sessions
+                    .iter()
+                    .find(|row| row["sessionName"] == *name)
+                    .cloned()
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    for (depth, summary) in summaries.iter().enumerate() {
+        assert_eq!(summary["rlmDepth"], json!(depth));
+        client.send_command(
+            "depth-prompt",
+            &json!({ "type": "get_system_prompt", "activeSessionId": summary["id"] }),
+        );
+        let response = client.read_response("depth-prompt");
+        assert_eq!(response["success"], true, "{response}");
+        let prompt = response["data"]["systemPrompt"]
+            .as_str()
+            .expect("system prompt");
+        assert!(!prompt.is_empty());
+        assert_eq!(prompt.contains("# Parallel work"), depth < 2, "{prompt}");
+        assert!(prompt.contains("rlm.list_subagents("), "{prompt}");
+        assert!(prompt.contains("rlm.collect("), "{prompt}");
+        assert!(!prompt.contains("# Subagent effort:"), "{prompt}");
+        assert!(!prompt.contains("subagent_effort"), "{prompt}");
+    }
+
+    let ledger_path = pa_daemon::rlm_ledger::rlm_ledger_path(&agent_dir, &sessions_dir);
+    let ledger = std::fs::read_to_string(ledger_path).expect("spawn ledger");
+    let spawns: Vec<Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("ledger row"))
+        .filter(|row: &Value| row["op"] == "spawn")
+        .collect();
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    for (row, receipt, depth) in [(&spawns[0], &root, 1), (&spawns[1], &child, 2)] {
+        assert_eq!(row["childId"], receipt["child_id"]);
+        assert_eq!(row["depth"], json!(depth));
+        assert!(row.get("subagentEffort").is_none(), "{row}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(settings_path).expect("settings"),
+        settings
+    );
+
+    for summary in summaries.iter().rev() {
+        client.send_command(
+            "kill-depth",
+            &json!({ "type": "kill", "activeSessionId": summary["id"] }),
+        );
+        let response = client.read_response("kill-depth");
+        assert_eq!(response["success"], true, "{response}");
+    }
 }
 
 #[tokio::test]

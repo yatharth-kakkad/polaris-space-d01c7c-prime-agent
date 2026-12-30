@@ -479,7 +479,6 @@ async fn a_ledger_child_wake_replays_the_parent_board_path() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("the spawn edge appends");
 

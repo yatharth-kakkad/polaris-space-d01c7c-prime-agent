@@ -440,7 +440,6 @@ fn include_children_false_skips_passive_rlm_children_while_default_includes_them
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("record spawn");
 

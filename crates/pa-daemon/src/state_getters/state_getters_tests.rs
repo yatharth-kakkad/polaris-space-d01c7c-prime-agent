@@ -497,7 +497,6 @@ async fn get_context_tree_lists_persisted_children() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .unwrap();
     ledger
