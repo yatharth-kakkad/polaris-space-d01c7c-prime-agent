@@ -78,7 +78,7 @@ impl TurnRunner {
                 .as_deref()
                 .is_none_or(crate::agent_inbox::allow_inline_delivery);
             let mut inbox_hold = None;
-            let item: Option<(Lane, Vec<QueuedItem>)> = {
+            let item = {
                 let mut core = self.core.lock().unwrap();
                 if core.shutdown_requested {
                     // A stopping runner starts nothing either.
@@ -102,21 +102,15 @@ impl TurnRunner {
                     inbox_hold = Some(due);
                     None
                 } else if core.steering.front().is_some() {
-                    Some((
-                        Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
-                    ))
+                    Some(self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline))
                 } else if core.follow_up.front().is_some() {
-                    Some((
-                        Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
-                    ))
+                    Some(self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline))
                 } else {
                     core.busy = false;
                     None
                 }
             };
-            if let Some((lane, items)) = item {
+            if let Some((lane, items, child_inbox)) = item {
                 // The live queue loses the picked rows immediately. Recovery retains
                 // them separately until their user entries reach the session file.
                 let visible_index = items.iter().position(|item| item.queue_visible);
@@ -137,7 +131,7 @@ impl TurnRunner {
                     let _ = self.emit_action_update(&snapshot);
                 }
                 self.push_roster_delta();
-                self.run_turn(engine, lane, items).await;
+                self.run_picked_turn(engine, lane, items, child_inbox).await;
                 // Refine replies that parked during the turn apply at
                 // this park boundary, before any queued turn starts: the
                 // next turn must see the applied harness.
@@ -239,14 +233,15 @@ impl TurnRunner {
         lane: Lane,
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
         allow_inline: bool,
-    ) -> Vec<QueuedItem> {
+    ) -> (Lane, Vec<QueuedItem>, bool) {
         let mut items = gather_delivery_batch(core, lane, inbox);
+        let mut child_inbox = false;
         if let Some(inbox) = inbox {
             for item in items
                 .iter_mut()
                 .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
             {
-                deliver_inbox_arrival_row_for_route_locked(
+                child_inbox = deliver_inbox_arrival_row_for_route_locked(
                     core,
                     item,
                     &self.inbox_arrivals,
@@ -283,7 +278,7 @@ impl TurnRunner {
         core.retry_abort_requested = false;
         core.run_cut_at_tool_boundary = false;
         core.running_tool_calls.clear();
-        items
+        (lane, items, child_inbox)
     }
 
     /// Release a parked parent-owned child's kernel; the engine owns the
@@ -493,13 +488,26 @@ impl TurnRunner {
         frame
     }
 
+    /// Stream fixtures that bypass pickup have no verified inbox batch.
+    #[cfg(test)]
+    pub(super) async fn run_turn(
+        &self,
+        engine: Arc<dyn SessionEngine>,
+        lane: Lane,
+        items: Vec<QueuedItem>,
+    ) {
+        self.run_picked_turn(engine, lane, items, /*child_inbox*/ false)
+            .await;
+    }
+
     /// One delivery: the first item anchors the turn and the rest ride
     /// as co-delivered user rows of the same run.
-    pub(super) async fn run_turn(
+    async fn run_picked_turn(
         &self,
         engine: std::sync::Arc<dyn SessionEngine>,
         lane: Lane,
         mut items: Vec<QueuedItem>,
+        child_inbox: bool,
     ) {
         let Some((first, batched)) = items.split_first() else {
             return;
@@ -524,7 +532,20 @@ impl TurnRunner {
             // A queued steer can split one answer across deliveries. A fresh
             // direct prompt or ordinary follow-up must not inherit that clock.
             let start = core.handoff_started_at.take().filter(|_| {
+                // A child's reply is a new delivery on the wire, but can
+                // complete the work handed off by the parent's tool call.
+                if let Some(row) = first.custom_message.as_ref().filter(|row| {
+                    row["customType"] == pa_types::inbox_notice::AGENT_MESSAGE_CUSTOM_TYPE
+                }) {
+                    return first.agent_message.is_some()
+                        && super::queue::reply_from_own_child(
+                            &core,
+                            row["details"].get("fromRelationship"),
+                            row["details"].get("from"),
+                        );
+                }
                 agent_start["continuation"] == true
+                    || child_inbox
                     || (user_prompt
                         && lane == Lane::Steering
                         && first.policy == super::TurnPolicy::Queued)

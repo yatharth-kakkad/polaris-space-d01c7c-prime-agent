@@ -118,6 +118,102 @@ async fn work_timing_survives_a_tool_handoff_steer_retry_and_reopen() {
 }
 
 #[tokio::test]
+async fn work_timing_follows_only_own_child_replies_after_a_tool_handoff() {
+    use pa_core::session_engine::inbox::{InboxNotice, SessionInbox};
+
+    let (owner, _dir) =
+        crate::agent_engine::tests::faux_engine_with_settings(&json!({"responses": ["unused"]}), 1);
+    let child = ("burst-session", "child");
+    let other = ("other-session", "child");
+    for (route, origins, handoff, expected) in [
+        ("direct", vec![child], Some(1000), Some(1000)),
+        ("direct", vec![other], Some(1000), None),
+        ("inbox", vec![child, child], Some(1000), Some(1000)),
+        ("inbox", vec![child, other], Some(1000), None),
+        (
+            "inbox",
+            vec![("burst-session", "sibling")],
+            Some(1000),
+            None,
+        ),
+        ("inbox", vec![child], None, None),
+    ] {
+        let inbox = Arc::new(SessionInbox::in_memory());
+        owner.set_inbox(Arc::clone(&inbox));
+        let answer = json!({ "role": "assistant", "stopReason": "stop", "content": "done" });
+        let mut runner = burst_runner(Arc::new(GateProbeEngine {
+            frames: vec![
+                EngineEvent::AssistantMessage(answer.clone()),
+                EngineEvent::AgentEnd {
+                    messages: vec![answer.clone()],
+                    aborted: false,
+                },
+                EngineEvent::Done(Ok(())),
+            ],
+            ..GateProbeEngine::default()
+        }));
+        runner.inbox_engine = Some(Arc::downgrade(&owner));
+        let core = Arc::clone(&runner.core);
+        let wake = Arc::clone(&runner.work_notify);
+        {
+            let mut core = core.lock().unwrap();
+            core.busy = true;
+            core.handoff_started_at = handoff;
+            for &(parent, relationship) in &origins {
+                let from = json!({ "parentActiveSessionId": parent });
+                if route == "direct" {
+                    let mut item = queued_prompt("reply", TurnPolicy::Injected);
+                    item.agent_message = Some("reply".into());
+                    item.custom_message = Some(json!({
+                        "role": "custom", "customType": "agent_message", "content": "reply",
+                        "details": { "from": from, "fromRelationship": relationship },
+                    }));
+                    core.steering.push_back(item);
+                } else {
+                    let mut meta = Map::new();
+                    meta.insert("from".into(), from);
+                    meta.insert("relationship".into(), relationship.into());
+                    admit_inbox_notice_locked_with_route(
+                        &mut core,
+                        &inbox,
+                        &runner.inbox_arrivals,
+                        InboxNotice {
+                            class: pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE,
+                            sender: Some("worker".into()),
+                            text: "reply".into(),
+                            meta,
+                        },
+                        Duration::ZERO,
+                        /*allow_inline*/ false,
+                        Lane::Steering,
+                        || false,
+                        Some(&owner),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let mut subscription = runner.events.subscribe();
+        let task = tokio::spawn(runner.run());
+        drain_pump(&core, &wake).await;
+        task.abort();
+        let boundaries: Vec<_> = runner_events(&mut subscription)
+            .into_iter()
+            .filter(|event| event["type"] == "agent_start" || event["type"] == "agent_end")
+            .collect();
+        let mut end = json!({ "type": "agent_end", "messages": [answer] });
+        if let Some(ms) = expected {
+            end["workStartedAt"] = json!(ms);
+        }
+        assert_eq!(
+            boundaries,
+            [json!({ "type": "agent_start" }), end],
+            "{route} {origins:?} {handoff:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn work_timing_excludes_injected_prompts_and_aborted_run_ends() {
     for (policy, aborted) in [(TurnPolicy::Injected, false), (TurnPolicy::Direct, true)] {
         // The run's own abort marker wins even when the reply looks complete.
