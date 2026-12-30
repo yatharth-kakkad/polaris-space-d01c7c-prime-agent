@@ -29,6 +29,10 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+# Safe openat/renameat with owned descriptors for the shared observation registry.
+rustix = { version = "1", features = ["fs", "process"] }
+
 [dev-dependencies]
 filetime = "0.2"
 tempfile = "3"

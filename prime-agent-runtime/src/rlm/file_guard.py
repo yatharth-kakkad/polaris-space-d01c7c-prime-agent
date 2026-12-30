@@ -17,8 +17,9 @@ import sys
 import sysconfig
 import tempfile
 import threading
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 FILE_ACTIVITY_DISPLAY_MIME = "application/vnd.prime-agent.file-activity+json"
@@ -63,6 +64,8 @@ _pending_write_paths: dict[str, None] = {}
 _pending_read_paths: dict[str, None] = {}
 _emitted_reads: OrderedDict[str, tuple[int, int]] = OrderedDict()
 _pending_cwds: dict[str, None] = {}
+_TempOwner = tuple[int, str, str]
+_pending_temps: deque[tuple[_TempOwner, Path, str]] = deque(maxlen=MAX_ACTIVITY_ITEMS)
 _activity_timer: threading.Timer | None = None
 _activity_debounce_s: float = ACTIVITY_DEBOUNCE_SECONDS
 _activity_emitter: Callable[[dict[str, Any]], None] | None = None
@@ -221,12 +224,43 @@ def _flush_activity(*, writes_only: bool) -> None:
             pass
 
 
+def _temp_owner() -> _TempOwner | None:
+    """Pin pending directory observations to their originating saved kernel."""
+    if os.name != "posix":
+        return None
+    session = os.environ.get("RLM_SESSION_ID")
+    agent = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
+    return (os.getpid(), session, agent) if session and agent else None
+
+
 def flush_activity(*, writes_only: bool = False) -> None:
     """Drain buffered activity, optionally skipping read/cwd-only batches."""
     # A timer can already have taken the paths. Wait through its emit, not just
     # its drain, without holding the audit hook's lock across protocol I/O.
     with _flush_lock:
+        # The audit event precedes mkdir. Drain at an explicit cell/shell
+        # boundary, not from the debounce timer racing the creating thread.
+        temps = ()
+        if _pending_temps and _activity_timer is not threading.current_thread():
+            with _lock:
+                temps = tuple(_pending_temps)
+                _pending_temps.clear()
         _flush_activity(writes_only=writes_only)
+    if temps:
+        with suppress():
+            from .observations import record
+
+            current = _temp_owner()
+            for owner, cwd, name in temps:
+                if owner != current:
+                    continue
+                path = cwd / name
+                try:
+                    info = path.lstat()
+                except (OSError, ValueError):
+                    continue
+                if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid():
+                    record(path, project=cwd, kind="temporary", state="retained")
 
 
 def set_activity_emitter(
@@ -352,9 +386,25 @@ def _stat_snapshot(canonical: str) -> tuple[int, int] | None:
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    if event not in ("open", "os.remove", "os.rename") or not _enabled or _suppress_depth.get() > 0:
+    if (event not in ("open", "os.remove", "os.rename", "tempfile.mkdtemp")
+            or not _enabled or _suppress_depth.get() > 0):
         return
     if event != "open":
+        if event == "tempfile.mkdtemp":
+            if len(args) != 1 or type(args[0]) not in (str, bytes) or not 0 < len(args[0]) <= 4096:
+                return
+            owner = _temp_owner()
+            if owner is not None:
+                # A relative dir and its project belong to the launch cwd,
+                # not to whichever cwd the cell leaves behind at flush time.
+                try:
+                    cwd = Path.cwd()
+                    name = os.fsdecode(args[0])
+                except (OSError, ValueError):
+                    return
+                with _lock:
+                    _pending_temps.append((owner, cwd, name))
+            return
         # unlink emits os.remove; replace emits os.rename. Like open, these
         # are pre-call events, so conservatively invalidate on attempts.
         if event == "os.remove" and len(args) == 2:
@@ -418,6 +468,7 @@ def disable(*, clear: bool = True) -> None:
             _pending_read_paths.clear()
             _emitted_reads.clear()
             _pending_cwds.clear()
+            _pending_temps.clear()
     if timer is not None:
         timer.cancel()
 
@@ -433,6 +484,7 @@ def reset() -> None:
         _pending_read_paths.clear()
         _emitted_reads.clear()
         _pending_cwds.clear()
+        _pending_temps.clear()
     if timer is not None:
         timer.cancel()
 

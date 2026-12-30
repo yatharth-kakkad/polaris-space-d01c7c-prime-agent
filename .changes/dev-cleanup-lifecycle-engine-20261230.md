@@ -1,0 +1,1 @@
+- Track build destinations and temporary work across saved sessions for review. New managed build outputs carry writer leases and can be retired automatically by a compatible local guard; unverified work is held.
