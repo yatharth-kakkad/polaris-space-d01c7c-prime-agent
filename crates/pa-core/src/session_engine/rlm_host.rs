@@ -20,7 +20,7 @@ use crate::kernel::rlm_runtime::{
     find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_root_session_name,
     normalize_requested_rlm_session_name, normalize_requested_rlm_subagent_model,
     normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    RlmModelInfo, SpawnRefused, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -412,18 +412,20 @@ pub const DEFAULT_RLM_MAX_DEPTH: u32 = 2;
 /// The spawn refusal at the recursion bound.
 #[must_use]
 pub fn rlm_depth_limit_error(depth: u32, max_depth: u32) -> anyhow::Error {
-    anyhow::anyhow!(
+    SpawnRefused(format!(
         "RLM recursion depth limit reached (RLM_DEPTH={depth}, RLM_MAX_DEPTH={max_depth})"
-    )
+    ))
+    .into()
 }
 
 /// The spawn-name refusal: one source keeps the reservation check and the
 /// availability check byte-identical across hosts.
 #[must_use]
 pub fn spawn_name_unavailable_error(name: &str, depth: u32) -> anyhow::Error {
-    anyhow::anyhow!(
+    SpawnRefused(format!(
         "Agent name \"{name}\" is unavailable: an agent of that name already exists at depth {depth} under this parent"
-    )
+    ))
+    .into()
 }
 
 /// The `rlm.create_session` refusal for daemonless sessions (the
@@ -798,7 +800,9 @@ fn register_run(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>)
                     }
                     None => None,
                 };
-                let mut request = spawn_request_from_payload(prompt, data).await?;
+                let mut request = spawn_request_from_payload(prompt, data)
+                    .await
+                    .map_err(|error| SpawnRefused(format!("{error:#}")))?;
                 request.spawned_by_request_id = spawned_by_request_id;
                 let ordinary = request.kind == RlmSpawnKind::Subagent && request.factory.is_none();
                 let handle = bridge.host.spawn(request).await?;

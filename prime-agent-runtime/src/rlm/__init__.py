@@ -253,7 +253,9 @@ def _parse_host_reply(request_type: str, reply: dict[str, Any]) -> dict[str, Any
         return reply["result"]
     if status == "error":
         error = reply.get("error")
-        if request_type == "rlm.run" and isinstance(error, str) and error.strip() and "result" not in reply:
+        # The supervisor may have admitted the child before the host lost its reply.
+        if (request_type == "rlm.run" and reply.get("admitted") is False
+                and isinstance(error, str) and error.strip() and "result" not in reply):
             raise _SpawnRefused(error)
         raise RuntimeError(str(error or f"host request {request_type} failed"))
     raise RuntimeError(f"host request {request_type} returned unexpected status: {status!r}")
