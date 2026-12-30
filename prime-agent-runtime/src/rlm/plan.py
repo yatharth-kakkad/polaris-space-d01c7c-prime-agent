@@ -27,6 +27,10 @@ async def _commit(payload: dict[str, Any], workers: _Workers | None) -> dict[str
     from . import _DEFAULT_ADMISSIONS, _admit_batch, _prepare_batch, host_request
 
     batch = _prepare_batch(workers, _DEFAULT_ADMISSIONS) if workers is not None else None
+    if batch is not None:
+        for index, spec in enumerate(batch):
+            if spec.get("kind") != "decision" and not spec["prompt"].strip():
+                raise ValueError(f"workers[{index}] prompt must describe a task")
     snapshot = await host_request("plan_write", payload)
     if batch is None:
         return snapshot

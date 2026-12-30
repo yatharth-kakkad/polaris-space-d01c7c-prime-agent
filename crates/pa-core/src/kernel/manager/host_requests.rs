@@ -103,7 +103,13 @@ impl Inner {
                     inner.append_diagnostic(&format!(
                         "host request failed for {request_id}: {error:#}"
                     ));
-                    json!({ "status": "error", "error": format!("{error:#}") })
+                    let mut reply = json!({ "status": "error", "error": format!("{error:#}") });
+                    if data["type"] == "rlm.run"
+                        && error.is::<crate::kernel::rlm_runtime::SpawnRefused>()
+                    {
+                        reply["admitted"] = json!(false);
+                    }
+                    reply
                 }
             };
             let frame = json!({ "type": "host_reply", "id": request_id, "data": reply });

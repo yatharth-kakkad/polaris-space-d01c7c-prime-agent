@@ -1,0 +1,1 @@
+- Fixed isolated Git workspaces reporting local edits made during snapshot creation as changes by the child agent.

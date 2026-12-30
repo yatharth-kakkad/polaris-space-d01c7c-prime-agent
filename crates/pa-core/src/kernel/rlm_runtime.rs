@@ -15,6 +15,11 @@ pub const DEFAULT_RLM_MODEL_SEARCH_LIMIT: usize = 8;
 pub const MAX_RLM_MODEL_SEARCH_LIMIT: usize = 20;
 const RLM_MODEL_ERROR_SUGGESTION_LIMIT: usize = 3;
 
+/// Known pre-admission failure. Other errors can follow a successful worker create.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SpawnRefused(pub(crate) String);
+
 /// One catalog model the search/match helpers work over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RlmModelInfo {

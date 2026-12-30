@@ -359,4 +359,26 @@ impl SessionFile {
             usage_row_sink: UsageRowSinkSlot::default(),
         }
     }
+
+    /// Keep the spawn-time bound in a fresh child's header. Ledger and roster
+    /// wakes rebuild the create without that bound; an explicit create still
+    /// wins, and the engine resolves chat overrides separately.
+    pub(crate) fn bind_child_rlm_max_depth(
+        &mut self,
+        inherited: Option<u32>,
+        opened_existing_session: bool,
+    ) -> Option<u32> {
+        if let (Some(max_depth), false) = (inherited, opened_existing_session) {
+            self.header
+                .rest
+                .insert("rlmMaxDepth".into(), max_depth.into());
+        }
+        inherited.or_else(|| {
+            self.header
+                .rest
+                .get("rlmMaxDepth")
+                .and_then(Value::as_u64)
+                .and_then(|depth| u32::try_from(depth).ok())
+        })
+    }
 }

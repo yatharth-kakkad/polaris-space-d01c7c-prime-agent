@@ -1196,7 +1196,8 @@ class RlmIsolatedSpawnManyTest(unittest.IsolatedAsyncioTestCase):
         self.release.set()
         repl = importlib.import_module("rlm.repl")
         for reply in (RuntimeError("host connection closed"), {"status": "ok", "result": {}},
-                      {"status": "error", "error": "contradictory", "result": {}}):
+                      {"status": "error", "error": "timed out reading create reply"},
+                      {"status": "error", "error": "contradictory", "admitted": False, "result": {}}):
             async def host_request(data):
                 (Path(data["kwargs"]["cwd"]) / "marker").write_text("child edit")
                 if isinstance(reply, Exception):
@@ -1223,7 +1224,7 @@ class RlmIsolatedSpawnManyTest(unittest.IsolatedAsyncioTestCase):
         async def host_request(data):
             if data["kwargs"]["name"] == "pending":
                 await asyncio.Future()  # The sibling's refusal cancels this host wait.
-            return {"status": "error", "error": "spawn refused"}
+            return {"status": "error", "error": "spawn refused", "admitted": False}
 
         specs = [
             {"name": "pending", "prompt": "edit", "isolate": True},

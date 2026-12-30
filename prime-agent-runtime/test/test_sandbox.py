@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -90,6 +91,44 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(self.git("worktree", "list", "--porcelain"), before)
         self.assertEqual(set((self.source / ".git/objects").rglob("*")), objects)
         self.assertFalse(self.pid_dir.exists())
+
+    @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
+    def test_spawn_baseline_includes_tracked_edits_after_the_name_scan(self) -> None:
+        first = self.source / "first"
+        late = self.source / "another file"
+        first.write_text("head\n")
+        late.write_bytes(b"\0head")
+        self.init_repo()
+        first.write_text("local\n")
+        module = sys.modules["rlm.sandbox"]
+        git = module._git
+
+        async def snapshot():
+            loop = asyncio.get_running_loop()
+            ready = asyncio.Event()
+            release = threading.Event()
+
+            def gated_git(cwd, *args, **kwargs):
+                if cwd == self.source and args[0] == "diff" and "--binary" in args:
+                    loop.call_soon_threadsafe(ready.set)
+                    if not release.wait(timeout=5):
+                        raise AssertionError("snapshot blocked the event loop")
+                return git(cwd, *args, **kwargs)
+
+            with patch.object(module, "_git", gated_git):
+                task = asyncio.create_task(module._create_for_spawn(str(self.source), label="worker"))
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=5)
+                    late.write_bytes(b"\0concurrent")
+                finally:
+                    release.set()
+                return await task
+
+        with asyncio.run(snapshot()) as sb:
+            work = Path(sb.sandbox_dir)
+            self.assertEqual((work / first.name).read_text(), "local\n")
+            self.assertEqual((work / late.name).read_bytes(), b"\0concurrent")
+            self.assertEqual(sb.diff(), {"diff_stat": "", "patch": "", "changed_files": []})
 
     @unittest.skipUnless(shutil.which("git"), "requires Git worktrees")
     def test_head_baseline_and_candidate_are_isolated_and_cleaned_on_error(self) -> None:

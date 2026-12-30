@@ -538,6 +538,11 @@ impl Worker {
                 );
             }
         };
+        let rlm_max_depth = if rlm_child_id.is_some() {
+            store.bind_child_rlm_max_depth(rlm_max_depth, opened_existing_session)
+        } else {
+            rlm_max_depth
+        };
         // The worker owns the session file; the engine reads it for the
         // system prompt's conversation-log path and the local harness dir.
         if !store.path.as_os_str().is_empty() {

@@ -86,6 +86,8 @@ class PlanApiUnitTest(unittest.TestCase):
         with patch.object(rlm, "host_request", new=AsyncMock(side_effect=RuntimeError("read only"))) as host:
             with self.assertRaises(ValueError):
                 asyncio.run(rlm.plan.write(["Inspect"], workers=[workers[0], workers[0]]))
+            with self.assertRaisesRegex(ValueError, "prompt"):
+                asyncio.run(rlm.plan.write(["Inspect"], workers=[workers[0], {**workers[1], "prompt": " \t\n"}]))
             host.assert_not_awaited()
             with self.assertRaisesRegex(RuntimeError, "read only"):
                 asyncio.run(rlm.plan.write(["Inspect", "Edit"], workers=workers))

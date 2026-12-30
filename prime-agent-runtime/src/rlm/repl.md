@@ -65,6 +65,8 @@ Both paths end with an `error` event (`ename` `KeyboardInterrupt`) and `done` wi
 
 ## Host bridge
 
+An `rlm.run` error reply can include `"admitted": false` for a definite refusal, such as a duplicate name or a depth limit. A missing acknowledgement or unclassified error is not proof of non-admission. The Python runtime preserves an isolated workspace for inspection in that case.
+
 `await rlm.repl.host_request(data)` ships a `host_request` event with a runtime-minted id and awaits the matching `host_reply`, returning its `data` dict verbatim. Replies are routed on the reader thread like `interrupt` — never through the request queue, since the awaiting cell is itself the in-flight execute. Replies for unknown ids, or for a request whose awaiting cell was cancelled, are dropped. `rlm.repl.is_active()` reports whether the process is serving the protocol (importing the module does not count).
 
 ## Snapshot / restore

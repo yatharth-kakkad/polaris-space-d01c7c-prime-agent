@@ -1,0 +1,1 @@
+- Plan dispatch rejects blank worker assignments before writing the plan and keeps isolated edits when the host cannot confirm whether a worker started.
