@@ -360,12 +360,9 @@ def _is_complete_title(name: str) -> bool:
             break
     if not end or end[-1] in "&/\\|=-–—:;,":
         return False
-    if end[-1] in "+#<>*^~":
-        stem = end.rstrip("+#<>*^~")
-        if not stem or stem[-1].isspace():
-            return False
-
     word = end.split()[-1].lstrip('([{"`“')
+    if word and not word.strip("&/\\|=-–—:;,+#<>*^~"):
+        return False
     if word.isascii() and word.lower() in {"and", "or", "but", "of", "to", "for", "with", "from"}:
         return len(name.split()) == 1 and word.isupper()
     return True
