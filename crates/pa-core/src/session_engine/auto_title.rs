@@ -14,7 +14,8 @@ use super::auxiliary_model::{
     resolve_auxiliary_model, session_fallback_with_headers, AuxiliaryModelContext,
 };
 
-const AUTO_TITLE_SYSTEM_PROMPT: &str = "Generate an ultra-concise 1 to 3 word chat title (strictly 1-3 words, no more, no less; max 36 characters) capturing the core topic. Reply with only the title in plain text—no quotes, markdown, filler words, or trailing punctuation.";
+const AUTO_TITLE_SYSTEM_PROMPT: &str = "Compose a complete, ultra-concise chat title capturing the core topic in 1 to 3 words and at most 36 Unicode characters. Choose fewer or shorter words if needed; never cut off a word or end with a connector, operator, or ellipsis. Reply with only the title in plain text—no quotes, markdown, or trailing punctuation.";
+const AUTO_TITLE_RETRY_INSTRUCTION: &str = "The previous title was invalid or incomplete. Try again with a different, complete title that fits the limits from the start. Do not truncate it.";
 
 const MAX_TITLE_CHARS: usize = 36;
 const MAX_TITLE_WORDS: usize = 3;
@@ -77,20 +78,109 @@ pub fn should_auto_title_prompt(message: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with('/')
 }
 
-/// Normalize a raw model-generated title into a short, clean single-line
-/// session name: first non-empty line, markdown/quote/prefix wrappers
-/// stripped, whitespace collapsed, capped to 1–3 words and at most 36
-/// characters on a word boundary, with trailing punctuation removed.
+/// Check whether a name is structurally complete, independently of its word
+/// and character limits. Manual user-chosen names do not use this check.
+#[must_use]
+pub(crate) fn is_complete_title(name: &str) -> bool {
+    let name = name.trim();
+    if !name.chars().any(char::is_alphanumeric) || name.contains("...") || name.contains('…') {
+        return false;
+    }
+
+    let mut brackets = Vec::new();
+    let mut double_quoted = false;
+    let mut backticked = false;
+    let mut smart_quoted = false;
+    for ch in name.chars() {
+        match ch {
+            '(' => brackets.push(')'),
+            '[' => brackets.push(']'),
+            '{' => brackets.push('}'),
+            ')' | ']' | '}' => {
+                if brackets.pop() != Some(ch) {
+                    return false;
+                }
+            }
+            '"' => double_quoted = !double_quoted,
+            '`' => backticked = !backticked,
+            '“' => {
+                if smart_quoted {
+                    return false;
+                }
+                smart_quoted = true;
+            }
+            '”' => {
+                if !smart_quoted {
+                    return false;
+                }
+                smart_quoted = false;
+            }
+            _ => {}
+        }
+    }
+    if !brackets.is_empty() || double_quoted || backticked || smart_quoted {
+        return false;
+    }
+
+    // Inspect the final content inside balanced wrappers and sentence punctuation.
+    let mut end = name;
+    loop {
+        let before = end;
+        end = end
+            .trim_end_matches([')', ']', '}', '"', '`', '”', '!', '?'])
+            .trim_end();
+        if end.ends_with("..") {
+            return false;
+        }
+        end = end.strip_suffix('.').unwrap_or(end).trim_end();
+        if end == before {
+            break;
+        }
+    }
+
+    if end.ends_with(['&', '/', '\\', '|', '=', '-', '–', '—', ':', ';', ',']) {
+        return false;
+    }
+    let Some(last_word) = end.split_whitespace().last() else {
+        return false;
+    };
+    let last_word = last_word.trim_start_matches(['(', '[', '{', '"', '`', '“']);
+    if !last_word.is_empty() && last_word.chars().all(|c| "&/\\|=-–—:;,+#<>*^~".contains(c)) {
+        return false;
+    }
+    let single_acronym = name.split_whitespace().count() == 1
+        && last_word.chars().any(char::is_alphabetic)
+        && last_word
+            .chars()
+            .filter(|ch| ch.is_alphabetic())
+            .all(char::is_uppercase);
+    single_acronym
+        || !["and", "or", "but", "of", "to", "for", "with", "from"]
+            .iter()
+            .any(|word| last_word.eq_ignore_ascii_case(word))
+}
+
+/// Normalize harmless wrappers and whitespace from a model-generated title.
+/// Reject an incomplete or over-budget reply instead of cutting it to fit.
 #[must_use]
 pub fn sanitize_auto_title(raw: &str) -> Option<String> {
-    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let mut s = first_line;
+    let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut s = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
     loop {
         let before = s;
         s = s.trim();
-        // Strip markdown heading prefixes (`#`, `##`, …) and list bullets (`- `, `* `).
-        if let Some(rest) = s.strip_prefix('#') {
-            s = rest.trim_start_matches('#').trim_start();
+        // A heading needs whitespace after its hashes, unlike a name such as #123.
+        let heading_end = s.bytes().take_while(|byte| *byte == b'#').count();
+        if heading_end > 0
+            && s[heading_end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+        {
+            s = s[heading_end..].trim_start();
         }
         if let Some(rest) = s
             .strip_prefix("- ")
@@ -123,32 +213,24 @@ pub fn sanitize_auto_title(raw: &str) -> Option<String> {
                 }
             }
         }
-        // Also strip stray unclosed quotes/backticks (e.g. from token truncation).
-        s = s.trim_matches(['"', '`', '\u{201c}', '\u{201d}']).trim();
-        s = s.trim_end_matches(['.', '!', '?', ':', ';']).trim();
+        if s.contains("...") || s.contains('…') || s.trim_end_matches(['!', '?']).ends_with("..")
+        {
+            return None;
+        }
+        s = s.trim_end_matches(['.', '!', '?']).trim();
         if s == before {
             break;
         }
     }
 
-    let capped_words = s
-        .split_whitespace()
-        .take(MAX_TITLE_WORDS)
-        .collect::<Vec<_>>()
-        .join(" ");
-    if capped_words.is_empty() {
-        return None;
-    }
-
-    let truncated = truncate_on_word_boundary(&capped_words, MAX_TITLE_CHARS);
-    let stripped_inline = truncated.replace(['`', '*'], "");
-    let cleaned = stripped_inline.trim().trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '.' | '!' | '?' | ':' | ';' | ',' | '-' | '–' | '—' | '/')
-    });
-    if cleaned.is_empty() {
+    let cleaned = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.split_whitespace().count() > MAX_TITLE_WORDS
+        || cleaned.chars().count() > MAX_TITLE_CHARS
+        || !is_complete_title(&cleaned)
+    {
         None
     } else {
-        Some(cleaned.to_string())
+        Some(cleaned)
     }
 }
 
@@ -156,20 +238,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => &text[..byte_idx],
         None => text,
-    }
-}
-
-fn truncate_on_word_boundary(text: &str, max_chars: usize) -> &str {
-    let Some((byte_idx, next_char)) = text.char_indices().nth(max_chars) else {
-        return text;
-    };
-    let prefix = &text[..byte_idx];
-    if next_char.is_whitespace() {
-        return prefix.trim_end();
-    }
-    match prefix.rfind(char::is_whitespace) {
-        Some(ws_idx) if ws_idx > 0 => prefix[..ws_idx].trim_end(),
-        _ => prefix,
     }
 }
 
@@ -217,7 +285,7 @@ pub async fn generate_session_title(
         },
     };
 
-    let context = Context {
+    let mut context = Context {
         system_prompt: Some(AUTO_TITLE_SYSTEM_PROMPT.to_string()),
         messages: vec![Message::User(UserMessage {
             content: UserContent::Text(truncated_prompt),
@@ -228,18 +296,21 @@ pub async fn generate_session_title(
     };
 
     let reasoning = minimum_reasoning(&resolved.model);
-    let initial_budget = if reasoning.is_some() {
-        AUTO_TITLE_REASONING_MAX_TOKENS
+    let budgets = if reasoning.is_some() {
+        [
+            AUTO_TITLE_REASONING_MAX_TOKENS,
+            AUTO_TITLE_REASONING_RETRY_MAX_TOKENS,
+        ]
     } else {
-        AUTO_TITLE_MAX_TOKENS
-    };
-    let budgets: &[u64] = if reasoning.is_some() {
-        &[initial_budget, AUTO_TITLE_REASONING_RETRY_MAX_TOKENS]
-    } else {
-        &[initial_budget]
+        [AUTO_TITLE_MAX_TOKENS, AUTO_TITLE_MAX_TOKENS]
     };
 
-    for &max_tokens in budgets {
+    for (attempt, max_tokens) in budgets.into_iter().enumerate() {
+        if attempt > 0 {
+            context.system_prompt = Some(format!(
+                "{AUTO_TITLE_SYSTEM_PROMPT}\n{AUTO_TITLE_RETRY_INSTRUCTION}"
+            ));
+        }
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
         let mut stream_options =
@@ -266,29 +337,26 @@ pub async fn generate_session_title(
         .ok()?
         .ok()?;
 
-        if matches!(
-            response.stop_reason,
-            StopReason::Error | StopReason::Aborted | StopReason::ToolUse
-        ) {
-            return None;
-        }
-
-        let text = response
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                AssistantContentBlock::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        if let Some(title) = sanitize_auto_title(&text) {
-            return Some(title);
-        }
-        // Only retry if thinking tokens exhausted max_tokens before emitting text.
-        if response.stop_reason != StopReason::Length {
-            return None;
+        match response.stop_reason {
+            StopReason::Stop => {
+                let text = response
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        AssistantContentBlock::Text(text) => Some(text.text.as_str()),
+                        AssistantContentBlock::Thinking(_) | AssistantContentBlock::ToolCall(_) => {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(title) = sanitize_auto_title(&text) {
+                    return Some(title);
+                }
+            }
+            // A length-limited response may contain a plausible but partial title.
+            StopReason::Length => {}
+            StopReason::Error | StopReason::Aborted | StopReason::ToolUse => return None,
         }
     }
     None
@@ -296,12 +364,79 @@ pub async fn generate_session_title(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
+
+    type CapturedRequests = Arc<Mutex<Vec<(Context, pa_ai::types::SimpleStreamOptions)>>>;
+
+    struct RecordingProvider {
+        inner: Arc<dyn pa_ai::Provider>,
+        requests: CapturedRequests,
+    }
+
+    impl pa_ai::Provider for RecordingProvider {
+        fn api(&self) -> &str {
+            self.inner.api()
+        }
+
+        fn stream(
+            &self,
+            model: &Model,
+            context: &Context,
+            options: Option<&pa_ai::types::StreamOptions>,
+        ) -> pa_ai::AssistantMessageEventStream {
+            self.inner.stream(model, context, options)
+        }
+
+        fn stream_simple(
+            &self,
+            model: &Model,
+            context: &Context,
+            options: Option<&pa_ai::types::SimpleStreamOptions>,
+        ) -> pa_ai::AssistantMessageEventStream {
+            if let Some(options) = options {
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((context.clone(), options.clone()));
+            }
+            self.inner.stream_simple(model, context, options)
+        }
+    }
+
+    fn recording_faux_provider() -> (
+        pa_ai::faux::FauxProviderRegistration,
+        CapturedRequests,
+        String,
+    ) {
+        let registration = pa_ai::faux::register_faux_provider(
+            pa_ai::faux::RegisterFauxProviderOptions::default(),
+        );
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = RecordingProvider {
+            inner: pa_ai::registry::get_api_provider(&registration.api).unwrap(),
+            requests: Arc::clone(&requests),
+        };
+        let source = format!("auto-title-test-{}", registration.api);
+        pa_ai::registry::register_api_provider(Arc::new(provider), Some(&source));
+        (registration, requests, source)
+    }
+
+    fn title_response(text: &str, stop_reason: StopReason) -> pa_ai::faux::FauxResponseStep {
+        pa_ai::faux::FauxResponseStep::Message(pa_ai::faux::faux_assistant_text_message(
+            text,
+            pa_ai::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(stop_reason),
+                ..Default::default()
+            },
+        ))
+    }
 
     #[test]
     fn sanitize_strips_quotes_backticks_and_markdown_prefixes() {
         assert_eq!(
-            sanitize_auto_title("\"Fix login redirect loop.\""),
+            sanitize_auto_title("\"Fix login redirect.\""),
             Some("Fix login redirect".to_string())
         );
         assert_eq!(
@@ -313,26 +448,27 @@ mod tests {
             Some("Refactor worker queue".to_string())
         );
         assert_eq!(
-            sanitize_auto_title("### Title: Fix daemon startup race:"),
+            sanitize_auto_title("### Title: Fix daemon startup."),
             Some("Fix daemon startup".to_string())
         );
         assert_eq!(
-            sanitize_auto_title("- **Add auto-rename support**;"),
+            sanitize_auto_title("- **Add auto-rename support**."),
             Some("Add auto-rename support".to_string())
         );
         assert_eq!(
-            sanitize_auto_title("* Inspect memory footprint..."),
+            sanitize_auto_title("* Inspect memory footprint."),
             Some("Inspect memory footprint".to_string())
         );
     }
 
     #[test]
-    fn sanitize_takes_first_non_empty_line_and_collapses_whitespace() {
-        let raw = "\n   \n  Fix   build\t\tfailure  \nSecond line ignored\n";
+    fn sanitize_requires_one_nonempty_line_and_collapses_whitespace() {
+        let raw = "\n   \n  Fix   build\t\tfailure  \n";
         assert_eq!(
             sanitize_auto_title(raw),
             Some("Fix build failure".to_string())
         );
+        assert_eq!(sanitize_auto_title("Fix build\nSecond line"), None);
     }
 
     #[test]
@@ -344,7 +480,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strictly_caps_titles_to_one_to_three_words() {
+    fn sanitize_accepts_names_already_within_budget() {
         assert_eq!(
             sanitize_auto_title("Authentication"),
             Some("Authentication".to_string())
@@ -357,40 +493,73 @@ mod tests {
             sanitize_auto_title("Subagent Model Routing"),
             Some("Subagent Model Routing".to_string())
         );
-        assert_eq!(
-            sanitize_auto_title("Fix flaky daemon worker reconnect loop"),
-            Some("Fix flaky daemon".to_string())
-        );
-        assert_eq!(
-            sanitize_auto_title("OAuth Refresh — Token Expiry Bug"),
-            Some("OAuth Refresh".to_string())
-        );
-        assert_eq!(
-            sanitize_auto_title("Daemon / Worker : Socket Race"),
-            Some("Daemon / Worker".to_string())
-        );
-        assert_eq!(
-            sanitize_auto_title("Worker Socket / Reconnect Bug"),
-            Some("Worker Socket".to_string())
-        );
     }
 
     #[test]
-    fn sanitize_rejects_empty_and_punctuation_only() {
-        assert_eq!(sanitize_auto_title(""), None);
-        assert_eq!(sanitize_auto_title("   \n\t  "), None);
-        assert_eq!(sanitize_auto_title("\"\"..."), None);
-        assert_eq!(sanitize_auto_title("Title:   "), None);
-        assert_eq!(sanitize_auto_title("###   "), None);
-        assert_eq!(sanitize_auto_title("— / :"), None);
+    fn structurally_complete_titles_preserve_names_and_reject_fragments() {
+        for name in [
+            "C++",
+            "C#",
+            "Vec<T>",
+            "R&D",
+            "研究 計画",
+            "fleet:\tworker-1",
+            "ID-17",
+            "AND",
+            "Code (C++)",
+            "One Two Three Four",
+        ] {
+            assert!(is_complete_title(name), "should be complete: {name:?}");
+        }
+        assert!(is_complete_title(&"あ".repeat(64)));
+        for name in [
+            "",
+            "— / :",
+            "Cache Routing &",
+            "Cache Routing and",
+            "Cache Routing OF",
+            "Cache Routing +",
+            "Cache Routing >",
+            "Cache ->",
+            "Cache =>",
+            "Cache Routing *",
+            "Cache Routing /",
+            "Cache Routing…",
+            "Cache Routing...",
+            "Task (A &)",
+            "Task \"and\"",
+            "Task and.",
+            "Agent [tools",
+            "Agent [tools}",
+            "Agent \"tools",
+            "Agent `tools",
+            "Agent..!?",
+        ] {
+            assert!(!is_complete_title(name), "should be incomplete: {name:?}");
+        }
     }
 
     #[test]
-    fn sanitize_truncates_on_word_boundary_at_36_chars() {
-        let long = "Investigate intermittent reconnection";
-        let title = sanitize_auto_title(long).expect("non-empty title");
-        assert!(title.chars().count() <= MAX_TITLE_CHARS);
-        assert_eq!(title, "Investigate intermittent");
+    fn sanitize_rejects_incomplete_or_over_budget_without_cutting() {
+        for raw in [
+            "",
+            "   \n\t  ",
+            "\"\"...",
+            "Title:   ",
+            "###   ",
+            "— / :",
+            "Cache Routing &",
+            "Inspect memory footprint...",
+            "Fix flaky daemon worker reconnect loop",
+            "Investigate intermittent reconnection",
+        ] {
+            assert_eq!(sanitize_auto_title(raw), None, "raw title: {raw:?}");
+        }
+        let max = "あ".repeat(MAX_TITLE_CHARS);
+        assert_eq!(sanitize_auto_title(&max), Some(max.clone()));
+        assert_eq!(sanitize_auto_title(&format!("{max}あ")), None);
+        assert_eq!(sanitize_auto_title("C++ R&D"), Some("C++ R&D".into()));
+        assert_eq!(sanitize_auto_title("#123"), Some("#123".into()));
     }
 
     #[test]
@@ -401,11 +570,163 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sanitize_truncates_single_long_token_safely_on_utf8_boundary() {
-        let long_cjk = "あ".repeat(75);
-        let title = sanitize_auto_title(&long_cjk).expect("non-empty title");
-        assert_eq!(title.chars().count(), MAX_TITLE_CHARS);
+    #[tokio::test]
+    async fn invalid_or_length_limited_titles_get_one_corrective_attempt() {
+        let (registration, requests, source) = recording_faux_provider();
+        let model = registration.get_model();
+        let generate = || {
+            generate_session_title(
+                "Review cache behavior",
+                &model,
+                Some("fixture-key"),
+                None,
+                Some("fixture-session"),
+            )
+        };
+
+        registration.set_responses(vec![
+            title_response("Cache Health", StopReason::Stop),
+            title_response("Unused Title", StopReason::Stop),
+        ]);
+        assert_eq!(generate().await, Some("Cache Health".into()));
+        assert_eq!(registration.call_count(), 1);
+        assert_eq!(registration.get_pending_response_count(), 1);
+
+        registration.set_responses(vec![
+            title_response("Cache Routing &", StopReason::Stop),
+            title_response("Cache Routing", StopReason::Stop),
+        ]);
+        assert_eq!(generate().await, Some("Cache Routing".into()));
+        assert_eq!(registration.call_count(), 3);
+
+        registration.set_responses(vec![
+            title_response("Cache Routing", StopReason::Length),
+            title_response("Cache Review", StopReason::Stop),
+        ]);
+        assert_eq!(generate().await, Some("Cache Review".into()));
+        assert_eq!(registration.call_count(), 5);
+
+        registration.set_responses(vec![
+            title_response("Cache Routing", StopReason::Length),
+            title_response("Cache &", StopReason::Stop),
+            title_response("Unused Title", StopReason::Stop),
+        ]);
+        assert_eq!(generate().await, None);
+        assert_eq!(registration.call_count(), 7);
+        assert_eq!(registration.get_pending_response_count(), 1);
+
+        registration.set_responses(vec![
+            title_response("partial", StopReason::Error),
+            title_response("Unused Title", StopReason::Stop),
+        ]);
+        assert_eq!(generate().await, None);
+        assert_eq!(registration.call_count(), 8);
+        assert_eq!(registration.get_pending_response_count(), 1);
+
+        let requests = requests.lock().unwrap();
+        assert!(!requests[1]
+            .0
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains(AUTO_TITLE_RETRY_INSTRUCTION));
+        assert!(requests[2]
+            .0
+            .system_prompt
+            .as_deref()
+            .unwrap()
+            .contains(AUTO_TITLE_RETRY_INSTRUCTION));
+        for (_, options) in requests.iter() {
+            assert_eq!(options.base.transport, Some(pa_ai::types::Transport::Sse));
+            assert_eq!(options.base.max_tokens, Some(AUTO_TITLE_MAX_TOKENS));
+            assert_eq!(options.base.api_key.as_deref(), Some("fixture-key"));
+            assert_eq!(options.base.session_id.as_deref(), Some("fixture-session"));
+            assert!(options.base.signal.as_ref().unwrap().is_cancelled());
+        }
+        drop(requests);
+        pa_ai::registry::unregister_api_providers(&source);
+    }
+
+    #[tokio::test]
+    async fn corrective_retry_preserves_mandatory_reasoning_and_its_budget() {
+        use pa_types::ai::{thinking_level_map, ModelThinkingLevel};
+
+        let (registration, requests, source) = recording_faux_provider();
+        let mut model = registration.get_model();
+        model.reasoning = true;
+        model.thinking_level_map = Some(thinking_level_map(&[(ModelThinkingLevel::Off, None)]));
+        registration.set_responses(vec![
+            title_response("Cache", StopReason::Length),
+            title_response("Cache Review", StopReason::Stop),
+        ]);
+
+        assert_eq!(
+            generate_session_title("Review cache behavior", &model, None, None, None).await,
+            Some("Cache Review".into())
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(_, options)| (options.reasoning, options.base.max_tokens))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some(ModelThinkingLevel::Minimal),
+                    Some(AUTO_TITLE_REASONING_MAX_TOKENS)
+                ),
+                (
+                    Some(ModelThinkingLevel::Minimal),
+                    Some(AUTO_TITLE_REASONING_RETRY_MAX_TOKENS),
+                ),
+            ]
+        );
+        drop(requests);
+        pa_ai::registry::unregister_api_providers(&source);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_or_dropped_generation_cancels_the_stream() {
+        let (registration, requests, source) = recording_faux_provider();
+        let model = registration.get_model();
+        let delayed = || pa_ai::faux::FauxResponseStep::Delayed {
+            message: pa_ai::faux::faux_assistant_text_message(
+                "Cache Health",
+                pa_ai::faux::FauxAssistantMessageOptions::default(),
+            ),
+            delay_ms: 120_000,
+        };
+
+        registration.set_responses(vec![delayed()]);
+        let start = tokio::time::Instant::now();
+        assert_eq!(
+            generate_session_title("Review cache behavior", &model, None, None, None).await,
+            None
+        );
+        assert!(start.elapsed() >= AUTO_TITLE_TIMEOUT);
+        assert_eq!(registration.call_count(), 1);
+        assert!(requests.lock().unwrap()[0]
+            .1
+            .base
+            .signal
+            .as_ref()
+            .unwrap()
+            .is_cancelled());
+
+        registration.set_responses(vec![delayed()]);
+        let mut generation = Box::pin(generate_session_title(
+            "Review cache behavior",
+            &model,
+            None,
+            None,
+            None,
+        ));
+        assert!(futures::poll!(&mut generation).is_pending());
+        let signal = requests.lock().unwrap()[1].1.base.signal.clone().unwrap();
+        assert!(!signal.is_cancelled());
+        drop(generation);
+        assert!(signal.is_cancelled());
+        pa_ai::registry::unregister_api_providers(&source);
     }
 
     #[test]

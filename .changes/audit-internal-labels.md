@@ -1,0 +1,1 @@
+- Fixed automatically generated verification and factory worker names that could be rejected after truncation.

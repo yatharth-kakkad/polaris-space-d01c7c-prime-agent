@@ -3,6 +3,8 @@
 
 use serde_json::Value;
 
+use crate::session_engine::auto_title::is_complete_title;
+
 /// Thinking levels the RLM surface accepts, matching the TS
 /// `THINKING_LEVELS`; the values live in `pa-types`.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -12,6 +14,7 @@ pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high
 pub const SUBAGENT_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
 
 const RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH: usize = 64;
+const RLM_ROOT_SESSION_NAME_MAX_LENGTH: usize = 36;
 pub const DEFAULT_RLM_MODEL_SEARCH_LIMIT: usize = 8;
 pub const MAX_RLM_MODEL_SEARCH_LIMIT: usize = 20;
 const RLM_MODEL_ERROR_SUGGESTION_LIMIT: usize = 3;
@@ -57,18 +60,54 @@ pub(crate) fn normalize_requested_rlm_session_name(
     if name.chars().count() > RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH {
         return Err(error(
             operation,
-            &format!("name must be at most {RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH} characters"),
+            &format!(
+                "name must be at most {RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH} characters; compose a shorter complete name"
+            ),
+        ));
+    }
+    if !is_complete_title(name) {
+        return Err(error(
+            operation,
+            "name must be complete: balance brackets and quotes, and avoid punctuation-only text, dangling connectors or operators, and ellipses; compose a shorter complete name without cutting words",
         ));
     }
     Ok(Some(name.to_string()))
+}
+
+/// Validate and trim an agent-supplied top-level session title. `None` when absent.
+///
+/// # Errors
+///
+/// Returns an error, prefixed with `operation`, if the name is incomplete, has
+/// more than three whitespace-delimited words, or exceeds 36 Unicode characters.
+pub fn normalize_requested_rlm_root_session_name(
+    value: Option<&str>,
+    operation: &str,
+) -> anyhow::Result<Option<String>> {
+    if value.is_some_and(|name| name.trim().chars().count() > RLM_ROOT_SESSION_NAME_MAX_LENGTH) {
+        return Err(error(
+            operation,
+            "name must be at most 36 characters; compose a shorter complete title",
+        ));
+    }
+    let Some(name) = normalize_requested_rlm_session_name(value, operation)? else {
+        return Ok(None);
+    };
+    if name.split_whitespace().count() > 3 {
+        return Err(error(
+            operation,
+            "name must be 1–3 words (whitespace-delimited); compose a shorter complete title",
+        ));
+    }
+    Ok(Some(name))
 }
 
 /// Validate the requested subagent session name. `None` when absent.
 ///
 /// # Errors
 ///
-/// Returns an error, prefixed with `operation`, when the name is empty, too long,
-/// or has more than two whitespace-delimited words.
+/// Returns an error, prefixed with `operation`, when the name is empty, incomplete,
+/// too long, or has more than two whitespace-delimited words.
 pub fn normalize_requested_rlm_subagent_session_name(
     value: Option<&str>,
     operation: &str,
@@ -79,7 +118,7 @@ pub fn normalize_requested_rlm_subagent_session_name(
     if name.split_whitespace().count() > 2 {
         return Err(error(
             operation,
-            "subagent name must be 1–2 words (whitespace-delimited)",
+            "subagent name must be 1–2 words (whitespace-delimited); compose a shorter complete name",
         ));
     }
     Ok(Some(name))
@@ -171,17 +210,11 @@ pub fn create_default_rlm_subagent_session_name(prompt: &str, child_id: &str) ->
     let budget = RLM_SUBAGENT_SESSION_NAME_MAX_LENGTH
         .saturating_sub(fixed_length)
         .max(1);
-    let mut prompt_part: String = if prompt_slug.is_empty() {
-        "worker".to_string()
+    let prompt_part = if prompt_slug.is_empty() || prompt_slug.len() > budget {
+        "worker"
     } else {
-        prompt_slug.chars().take(budget).collect()
+        prompt_slug.as_str()
     };
-    while prompt_part.ends_with('-') {
-        prompt_part.pop();
-    }
-    if prompt_part.is_empty() {
-        prompt_part = "worker".to_string();
-    }
     format!("subagent-{prompt_part}-{id_suffix}")
 }
 
@@ -472,7 +505,63 @@ mod tests {
             )
             .unwrap_err()
             .to_string(),
-            "rlm.spawn subagent name must be 1–2 words (whitespace-delimited)"
+            "rlm.spawn subagent name must be 1–2 words (whitespace-delimited); compose a shorter complete name"
+        );
+    }
+
+    #[test]
+    fn agent_names_must_be_complete_and_fit_their_own_budgets() {
+        for name in [
+            "C++",
+            "C#",
+            "Vec<T>",
+            "R&D",
+            "研究",
+            "ID-42",
+            "fleet:\tworker-1",
+        ] {
+            assert!(
+                normalize_requested_rlm_root_session_name(Some(name), "rlm.create_session").is_ok(),
+                "root name {name:?}"
+            );
+            assert!(
+                normalize_requested_rlm_subagent_session_name(Some(name), "rlm.spawn").is_ok(),
+                "subagent name {name:?}"
+            );
+        }
+        for name in [
+            "Storage &",
+            "Storage /",
+            "...",
+            "…",
+            "Review and",
+            "Cache +",
+            "Plan >",
+        ] {
+            assert!(
+                normalize_requested_rlm_root_session_name(Some(name), "rlm.create_session")
+                    .is_err(),
+                "root name {name:?}"
+            );
+            assert!(
+                normalize_requested_rlm_subagent_session_name(Some(name), "rlm.spawn").is_err(),
+                "subagent name {name:?}"
+            );
+        }
+        assert!(normalize_requested_rlm_root_session_name(Some(&"é".repeat(36)), "root").is_ok());
+        assert!(normalize_requested_rlm_root_session_name(Some(&"é".repeat(37)), "root").is_err());
+        assert!(
+            normalize_requested_rlm_subagent_session_name(Some(&"é".repeat(64)), "child").is_ok()
+        );
+        assert!(
+            normalize_requested_rlm_subagent_session_name(Some(&"é".repeat(65)), "child").is_err()
+        );
+        assert!(normalize_requested_rlm_root_session_name(Some("one two three"), "root").is_ok());
+        assert!(
+            normalize_requested_rlm_root_session_name(Some("one two three four"), "root").is_err()
+        );
+        assert!(
+            normalize_requested_rlm_subagent_session_name(Some("one two three"), "child").is_err()
         );
     }
 
@@ -499,6 +588,16 @@ mod tests {
         assert!(name.starts_with("subagent-fix-the-api-now-"));
         assert!(name.ends_with("cdef"));
         assert!(name.chars().count() <= 64);
+        let long_word = "x".repeat(80);
+        let long_prompt = format!("Review {long_word}");
+        assert_eq!(
+            create_default_rlm_subagent_session_name(&long_prompt, "sub-1234567890abcdef"),
+            "subagent-worker-90abcdef"
+        );
+        assert_eq!(
+            create_default_rlm_subagent_session_name(&long_prompt, "sub-1234567801234567"),
+            "subagent-worker-01234567"
+        );
     }
 
     #[test]

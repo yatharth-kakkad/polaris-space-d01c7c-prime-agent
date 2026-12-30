@@ -750,7 +750,7 @@ async def challenge(
     Strictly bounded per obligation and per session on the host to prevent runaway
     agent-to-agent loops. Parent always adjudicates any returned counterexample locally.
     """
-    from . import _validate_subagent_name, collect, host_request, spawn
+    from . import _is_complete_title, _validate_subagent_name, collect, host_request, spawn
 
     if not isinstance(spec, str) or not spec.strip():
         raise ValueError("spec must be a non-empty string.")
@@ -770,6 +770,9 @@ async def challenge(
     run_num = int(ledger.get("challengeRuns", 1)) if isinstance(ledger, dict) else 1
 
     label = "-".join((obligation or "").split())[:24] or "check"
+    # Clipping an obligation can split a balanced group or quote.
+    if not _is_complete_title(f"verify-{label}-{run_num}"):
+        label = re.sub(r"[^\w-]+", "-", obligation or "").strip("-")[:24].rstrip("-") or "check"
     child_name = (name or "").strip() or f"verify-{label}-{run_num}"
     handle = await spawn(prompt, name=child_name, thinking=thinking, cwd=cwd)
     if not wait:

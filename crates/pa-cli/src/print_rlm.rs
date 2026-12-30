@@ -11,14 +11,16 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Context as _;
+use pa_core::kernel::rlm_runtime::normalize_requested_rlm_root_session_name;
 use pa_core::kernel::{
     create_default_rlm_subagent_session_name, normalize_requested_rlm_subagent_session_name,
 };
 use pa_core::session_engine::agent_messaging::{
-    create_agent_session_message_id, create_agent_session_message_prompt,
-    create_agent_session_message_row, AgentFamilyMember, AgentFamilyRelationship,
-    AgentMessageController, AgentMessageDeliveryStatus, AgentMessagePromptPayload,
-    AgentMessageReceipt, AgentMessageSendInput, AgentSessionMessageRowPayload,
+    assert_direct_agent_message_target, create_agent_session_message_id,
+    create_agent_session_message_prompt, create_agent_session_message_row, AgentFamilyMember,
+    AgentFamilyRelationship, AgentMessageController, AgentMessageDeliveryStatus,
+    AgentMessagePromptPayload, AgentMessageReceipt, AgentMessageSendInput,
+    AgentSessionMessageRowPayload,
 };
 use pa_core::session_engine::engine::SessionEngine;
 use pa_core::session_engine::goal_boundary::custom_message_to_loop_row;
@@ -779,6 +781,9 @@ impl RlmSubagentHost for InlineHost {
                 request.name.as_deref(),
                 "rlm.spawn",
             )?;
+            if let Some(name) = &requested_name {
+                assert_direct_agent_message_target(name)?;
+            }
             let recipe = match request.cwd.as_deref() {
                 None => Arc::clone(&node.recipe),
                 Some(requested) => {
@@ -1297,8 +1302,10 @@ async fn rename_session(node: &Arc<InlineSessionNode>, name: String) -> anyhow::
         normalize_requested_rlm_subagent_session_name(Some(&name), "rlm.rename")?
             .context("rlm.rename requires a name")?
     } else {
-        name
+        normalize_requested_rlm_root_session_name(Some(&name), "rlm.rename")?
+            .context("rlm.rename requires a name")?
     };
+    assert_direct_agent_message_target(&name)?;
     let parent = node.parent_node();
     let _name_guard = if let Some(parent) = &parent {
         Some(parent.spawn_gate.lock().await)
@@ -1619,6 +1626,22 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("1–2 words"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn inline_root_rename_rejects_incomplete_titles_before_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = run_options(directory.path());
+        let manager = pa_core::session::manager::SessionManager::in_memory(directory.path());
+        let node = root_node(&options, &manager, /*faux*/ None);
+        let too_long = "é".repeat(37);
+        for name in ["Storage &", "one two three four", too_long.as_str()] {
+            let error = InlineHost(Arc::clone(&node))
+                .rename(name.into(), None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("complete"), "{error}");
+        }
     }
 
     #[tokio::test]
