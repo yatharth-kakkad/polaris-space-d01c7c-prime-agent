@@ -77,7 +77,6 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
-        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
@@ -110,9 +109,6 @@ impl SupervisorChildSessionsInner {
         }
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
-        }
-        if let Some(effort) = subagent_effort {
-            config["subagentEffort"] = json!(effort.wire_name());
         }
         // Only real RLM children (`depth > 0`) link to the caller's session
         // file, swarm board, and `session`-mode skill triggers; depth-0 root
@@ -207,7 +203,6 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
-        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         cwd: &str,
         session_dir: &Path,
         runtime_metadata: Option<Value>,
@@ -222,7 +217,6 @@ impl SupervisorChildSessionsInner {
                 depth,
                 model,
                 thinking,
-                subagent_effort,
                 RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,
@@ -1778,7 +1772,6 @@ mod wait_for_child_budget_tests {
                 0,
                 "openai/gpt-6.3-astra",
                 Some("max"),
-                None,
                 RlmSpawnKind::Subagent,
                 "/tmp",
                 &sessions_dir,

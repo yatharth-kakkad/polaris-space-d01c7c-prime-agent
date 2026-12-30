@@ -168,7 +168,6 @@ impl AgentSessionEngine {
             startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
-            subagent_effort: std::sync::RwLock::new(None),
             subagent_model: std::sync::RwLock::new(initial_subagent_model),
             session_model_host: std::sync::Mutex::new(None),
             service_tier: std::sync::RwLock::new(None),
@@ -1470,7 +1469,6 @@ impl AgentSessionEngine {
             .lock()
             .expect("factory contract lock")
             .clone();
-        let subagent_effort = *self.subagent_effort.read().expect("subagent effort lock");
         let on_file_activity = self
             .file_activity_callback
             .lock()
@@ -1516,7 +1514,6 @@ impl AgentSessionEngine {
             mcp_manager: Some(std::sync::Arc::clone(&self.mcp)),
             model: Some(agent_model),
             thinking_level: Some(map_thinking_level(self.effective_thinking())),
-            subagent_effort,
             stream_fn: Some(stream_fn),
             // Model tools: `python_repl` only; the engine adds the kernel-backed `python_repl` tool itself.
             tools: vec![],

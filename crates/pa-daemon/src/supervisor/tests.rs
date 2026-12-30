@@ -1239,12 +1239,8 @@ async fn worker_probe_accepts_a_live_socket() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The spawn admission projects the create config's delegation effort onto
-/// the ledger edge, so both wake paths can replay it into the revived
-/// child's create (a dropped key would revive the child at the settings
-/// default instead of its configured layer).
 #[tokio::test]
-async fn the_child_admission_records_the_delegation_effort_on_the_edge() {
+async fn child_admission_records_decision_and_parent_identity_on_the_edge() {
     let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     let sessions_dir = agent_dir.join("sessions");
@@ -1271,16 +1267,16 @@ async fn the_child_admission_records_the_delegation_effort_on_the_edge() {
         session_path: Some(child_file.to_string_lossy().into_owned()),
         continue_recent: None,
         no_session: None,
-        name: None,
+        name: Some("worker".to_string()),
         config: Some(json!({
-            "subagentEffort": "low",
+            "decisionChild": true,
             "parentSessionPath": parent_file.to_string_lossy(),
         })),
         telemetry_disabled: None,
         runtime_metadata: Some(json!({
             "kind": "subagent",
-            "rlmChildId": "sub-effort",
-            "rlmDepth": 1,
+            "rlmChildId": "sub-decision",
+            "rlmDepth": 2,
             "parentSessionFile": parent_file.to_string_lossy(),
         })),
         lifecycle: None,
@@ -1298,36 +1294,25 @@ async fn the_child_admission_records_the_delegation_effort_on_the_edge() {
         .await
         .expect("the spawn ledger resolves");
     let edges = ledger.edges(false).expect("the recorded edges");
-    assert_eq!(edges.len(), 1, "one edge: {edges:?}");
     assert_eq!(
-        edges[0].subagent_effort,
-        Some(pa_types::ai::SubagentEffort::Low),
-        "the edge carries the create config's effort"
+        edges,
+        vec![crate::rlm_ledger::RlmLedgerEdge {
+            child_id: "sub-decision".to_string(),
+            parent: crate::lease::canonical_session_path(&parent_file)
+                .to_string_lossy()
+                .into_owned(),
+            child: crate::lease::canonical_session_path(&child_file)
+                .to_string_lossy()
+                .into_owned(),
+            depth: 2,
+            name: "worker".to_string(),
+            deleted: None,
+            deleted_usage: None,
+            factory: None,
+            decision_child: true,
+            refine_child: false,
+        }]
     );
-    // A create without the key records no effort on the edge.
-    let mut plain = command;
-    if let DaemonCommand::Create {
-        config: Some(config),
-        ..
-    } = &mut plain
-    {
-        config
-            .as_object_mut()
-            .expect("the config object")
-            .remove("subagentEffort");
-    }
-    let plain_summary =
-        json!({ "sessionFile": sessions_dir.join("plain.jsonl").to_string_lossy() });
-    supervisor
-        .record_rlm_child_admission(&plain, &plain_summary)
-        .await
-        .expect("the plain admission records");
-    let edges = ledger.edges(false).expect("the edges after");
-    let plain_edge = edges
-        .iter()
-        .find(|edge| edge.child.ends_with("plain.jsonl"))
-        .expect("the plain edge");
-    assert_eq!(plain_edge.subagent_effort, None);
 }
 
 #[tokio::test]
@@ -1363,7 +1348,6 @@ async fn adoption_settles_then_seeds_the_roster_once() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .unwrap();
     let descriptor = pa_types::daemon::DaemonWorkerDescriptor {
@@ -2381,7 +2365,6 @@ async fn a_ledger_delete_of_a_stopped_child_tombstones_without_a_worker() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("the spawn edge appends");
     assert_eq!(ledger.live_edges().expect("edges").len(), 1);
@@ -2545,7 +2528,6 @@ async fn the_stopped_childs_delete_removes_its_row() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("the spawn edge appends");
     let mut events = supervisor.events.subscribe();
@@ -2641,7 +2623,6 @@ async fn a_ledger_delete_never_tombstones_an_unrelated_edge_sharing_the_child_id
                 factory: None,
                 decision_child: false,
                 refine_child: false,
-                subagent_effort: None,
             })
             .expect("the spawn edge appends");
     }
@@ -2714,7 +2695,6 @@ async fn a_ledger_child_wake_joins_an_already_hosting_resident() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("the spawn edge appends");
     // The concurrent revival's resident already hosting the child's file.

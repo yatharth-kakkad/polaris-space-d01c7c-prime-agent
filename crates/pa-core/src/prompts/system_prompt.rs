@@ -111,10 +111,6 @@ pub struct BuildSystemPromptOptions<'a> {
     /// their completion notice wakes the session. Without it, a daemonless
     /// session's cell-wait line keeps the long-blocking-work warning.
     pub cell_wait_budget: bool,
-    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
-    /// states how readily this session spawns subagents. `None` and
-    /// `Some(SubagentEffort::Off)` add no layer at all.
-    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
 /// Build the system prompt (assembled text only).
@@ -126,6 +122,17 @@ pub fn build_system_prompt(options: &BuildSystemPromptOptions) -> String {
 /// Build the system prompt with its per-layer breakdown.
 #[must_use]
 pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemPromptBreakdown {
+    let max_depth = crate::session_engine::rlm_host::session_rlm_max_depth(
+        options.settings,
+        /*host*/ None,
+    );
+    system_prompt_breakdown_with_depth(options, max_depth)
+}
+
+pub(crate) fn system_prompt_breakdown_with_depth(
+    options: &BuildSystemPromptOptions,
+    max_depth: u64,
+) -> SystemPromptBreakdown {
     let mut segments: Vec<PromptSegment> = Vec::new();
 
     let is_child = options.rlm_depth > 0;
@@ -241,15 +248,20 @@ pub fn system_prompt_breakdown(options: &BuildSystemPromptOptions) -> SystemProm
         ));
     }
 
-    if let Some(section) = options
-        .subagent_effort
-        .filter(|_| features.enabled.contains(&Feature::Spawn))
-        .and_then(subagent_effort_section)
+    // The depth bound gates new assignments, not list/collect for existing children.
+    if features.enabled.contains(&Feature::Spawn)
+        && u64::from(options.rlm_depth) < max_depth
+        && options.factory_child.is_none()
     {
+        let dispatch = if is_child {
+            "Dispatch independent scopes together with `await rlm.spawn_many(specs)`."
+        } else {
+            "Assign independent work in the plan itself: `plan = await rlm.plan.write(steps, workers=specs)`. Prime launches these ready assignments as soon as the plan is accepted. Keep `plan['workers']` for collection. Provide fresh `workers=specs` on `rlm.plan.start` or `rlm.plan.insert_next` when later scopes are ready. Specs are the same as `rlm.spawn_many`; use it directly when a plan update is not needed."
+        };
         segments.push(PromptSegment::dynamic_segment(
-            "subagent-effort",
-            "explicit subagent effort",
-            section,
+            "parallel-work",
+            "ready work dispatch",
+            format!("# Parallel work\n\nAt the first plan, after steers or worker results, and before waiting, identify independent deliverables, evidence and checks. Launch ready scopes together without waiting for the user to ask. {dispatch} Give each worker a distinct output. Use isolate=True for same-repo parallel edits, not read-only work. Advance unassigned work while workers run. Only wait when blocked; use `await rlm.collect(pending, timeout_ms=120000, wait_any=True)` for the next dependency. Check settled results, inspect diffs and verify before finishing. Keep trivial or dependent steps local. Respect user instructions, depth and resource limits; no quotas."),
         ));
     }
 
@@ -326,26 +338,6 @@ fn environment_section(options: &BuildSystemPromptOptions, features: &PromptFeat
         "Image input: this model cannot see images.".to_string()
     });
     lines.join("\n")
-}
-
-fn subagent_effort_section(effort: pa_types::ai::SubagentEffort) -> Option<String> {
-    let (lead, body) = match effort {
-        pa_types::ai::SubagentEffort::Off => return None,
-        pa_types::ai::SubagentEffort::Low => (
-            "Delegate only for independent evidence, disjoint deliverables, or a shorter critical path than one local Python pass. Try homogeneous work locally first. Do not repeat a worker's assigned search or implementation.",
-            "Work directly by default; spawn at most 1-2 focused workers via `rlm.spawn` only for clearly isolated, context-heavy work that qualifies."
-        ),
-        pa_types::ai::SubagentEffort::Medium => (
-            "Use subagents for independent evidence, disjoint deliverables, or a shorter critical path than serial execution. Do not repeat a worker's assigned search or implementation.",
-            "When a task or plan has 2+ independent parts, launch them together with `handles = await rlm.spawn_many([{\"name\": \"...\", \"prompt\": \"...\", \"isolate\": True}, ...])` (set `isolate=True` when parallel workers edit the same repo and merge with `rlm.sandbox.apply(handle)`). Keep single-step tasks local. Check results with `await rlm.collect(handles, timeout_ms=120000)` and share useful findings via `await rlm.board.post(topic, message)`."
-        ),
-        pa_types::ai::SubagentEffort::High => (
-            "Proactively parallelize independent evidence, disjoint deliverables, and multi-part work to shorten the critical path. Do not repeat a worker's assigned search or implementation.",
-            "Decompose multi-part tasks early: when a plan has 2+ disjoint deliverables, independent modules, or separate research/audit tracks, do not work through multi-part tasks sequentially in the root session. Launch the disjoint workers together via `rlm.spawn_many` (pass `isolate=True` whenever parallel workers edit the same repo and merge clean diffs with `rlm.sandbox.apply(handle)`); coordinate ownership with `await rlm.board.claim(key)` and share findings via `await rlm.board.post(topic, message)`. Use `await rlm.collect(handles, timeout_ms=120000)` for settlement, then synthesize and verify results. Keep trivial single-step tasks local."
-        ),
-    };
-    // Explicit effort also renders with a custom system prompt, without usage.md.
-    Some(format!("# Subagent effort: {effort}\n\n{lead}\n\n{body}"))
 }
 
 fn session_role_section(options: &BuildSystemPromptOptions, features: &PromptFeatures) -> String {
@@ -564,7 +556,6 @@ mod tests {
                 refine_child: false,
                 host: HostCapabilities::daemon(),
                 cell_wait_budget: false,
-                subagent_effort: None,
             }
         }
     }
@@ -691,87 +682,37 @@ mod tests {
     }
 
     #[test]
-    fn subagent_effort_layer_matches_the_tier() {
-        let cases = [
-            (
-                pa_types::ai::SubagentEffort::Low,
-                "at most 1-2 focused workers via `rlm.spawn`",
-            ),
-            (
-                pa_types::ai::SubagentEffort::Medium,
-                "handles = await rlm.spawn_many(",
-            ),
-            (
-                pa_types::ai::SubagentEffort::High,
-                "do not work through multi-part tasks sequentially in the root session",
-            ),
-        ];
-        for (effort, marker) in cases {
-            let fixture = Fixture::new();
-            let mut options = fixture.options();
-            options.subagent_effort = Some(effort);
-            let breakdown = system_prompt_breakdown(&options);
-            let segment = breakdown
+    fn parallel_work_follows_capability_and_depth_without_weakening_child_policy() {
+        let mut fixture = Fixture::new();
+        fixture.settings.set_rlm_max_depth(0).unwrap();
+        let mut options = fixture.options();
+        let preview = system_prompt_breakdown(&options);
+        assert!(!preview.segments.iter().any(|s| s.name == "parallel-work"));
+        let root = system_prompt_breakdown_with_depth(&options, 2);
+        options.rlm_depth = 1;
+        let child = system_prompt_breakdown_with_depth(&options, 2);
+        options.rlm_depth = 2;
+        let leaf = system_prompt_breakdown_with_depth(&options, 2);
+        for prompt in [&root, &child] {
+            let dispatch = prompt
                 .segments
                 .iter()
-                .find(|segment| segment.name == "subagent-effort")
-                .expect("the effort layer renders");
-            assert_eq!(segment.kind, SegmentKind::Dynamic);
-            assert!(segment.text.contains(marker), "{}", segment.text);
-            for condition in [
-                "independent evidence",
-                "disjoint deliverables",
-                "critical path",
-            ] {
-                assert!(segment.text.contains(condition), "{effort}: {condition}");
-            }
-            assert!(segment
-                .text
-                .starts_with(&format!("# Subagent effort: {effort}\n\n")));
-            assert!(
-                breakdown.assembled[breakdown.cached_prefix_len..].contains(marker),
-                "the effort layer stays in the dynamic tail"
-            );
+                .find(|s| s.name == "parallel-work")
+                .unwrap();
+            assert_eq!(dispatch.kind, SegmentKind::Dynamic);
+            assert!(dispatch.text.contains("rlm.spawn_many"));
         }
-    }
-
-    #[test]
-    fn subagent_effort_unset_and_off_add_no_layer() {
-        let base = Fixture::new();
-        let without = system_prompt_breakdown(&base.options());
-        let mut with_off = base.options();
-        with_off.subagent_effort = Some(pa_types::ai::SubagentEffort::Off);
-        let off_breakdown = system_prompt_breakdown(&with_off);
+        assert!(root.assembled.contains("workers=specs"));
+        assert!(!child.assembled.contains("workers=specs"));
+        assert!(!leaf.segments.iter().any(|s| s.name == "parallel-work"));
         assert_eq!(
-            off_breakdown, without,
-            "subagent_effort=off must be byte-for-byte identical to unset"
-        );
-        assert!(!without
-            .segments
-            .iter()
-            .any(|segment| segment.name == "subagent-effort"));
-
-        let mut with = base.options();
-        with.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
-        let with_layer = system_prompt_breakdown(&with);
-        assert_eq!(
-            without.cached_prefix_len, with_layer.cached_prefix_len,
-            "the effort layer never touches the cached prefix"
-        );
-        let expected = format!(
-            "{}\n\n{}",
-            without.assembled,
-            subagent_effort_section(pa_types::ai::SubagentEffort::High)
-                .expect("high tier emits a prompt layer")
-        );
-        assert_eq!(
-            with_layer.assembled, expected,
-            "the effort layer is the only difference: one appended segment"
+            child.assembled[..child.cached_prefix_len],
+            leaf.assembled[..leaf.cached_prefix_len]
         );
     }
 
     #[test]
-    fn delegation_rules_apply_before_effort_and_only_where_spawning_is_available() {
+    fn delegation_rules_only_apply_where_spawning_is_available() {
         let fixture = Fixture::new();
         let mut options = fixture.options();
         options.host = HostCapabilities::headless_print();
@@ -785,7 +726,6 @@ mod tests {
             assert!(prompt.contains(rule), "missing delegation rule: {rule}");
         }
 
-        options.subagent_effort = Some(pa_types::ai::SubagentEffort::High);
         options.rlm_depth = 1;
         options.refine_child = true;
         let refinement = build_system_prompt(&options);
@@ -794,7 +734,7 @@ mod tests {
         options.refine_child = false;
         for unavailable in [refinement, build_system_prompt(&options)] {
             assert!(!unavailable.contains("rlm.spawn"));
-            assert!(!unavailable.contains("# Subagent effort"));
+            assert!(!unavailable.contains("# Parallel work"));
             assert!(!unavailable.contains("Before spawning"));
         }
     }

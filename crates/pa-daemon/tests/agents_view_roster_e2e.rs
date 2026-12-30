@@ -406,7 +406,6 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
         session_id: Some("parent-session-uuid".to_string()),
         session_file: Some(parent_file.to_string_lossy().to_string()),
         thinking: None,
-        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -417,7 +416,6 @@ async fn rlm_children_key_the_roster_by_parent_path_and_child_id() {
             name: Some("child-a".to_string()),
             model: None,
             thinking: None,
-            subagent_effort: None,
             cwd: None,
             kind: RlmSpawnKind::Subagent,
             spawned_by_request_id: None,

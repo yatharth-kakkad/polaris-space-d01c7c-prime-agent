@@ -349,7 +349,6 @@ impl Worker {
             runtime_kind: "top-level".to_string(),
             decision_child: false,
             minted_board_path: None,
-            subagent_effort: None,
             rlm_child_id: None,
             parent_active_session_id: None,
             parent_session_id: None,

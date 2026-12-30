@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import difflib
 import hashlib
+import logging
 import math
 import os
 import re
@@ -20,9 +21,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -77,19 +81,37 @@ _child_sandboxes: dict[str, str] = {}
 _swept: Path | None = None
 
 
+def _reset_worker() -> None:
+    # A fork inherits the executor and lock, but not the thread that owns them.
+    # Serialize snapshots and disposal across batches, outside the registry loop.
+    global _snapshots, _directory_lock
+    _snapshots = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rlm-sandbox")
+    _directory_lock = threading.Lock()
+
+
+_reset_worker()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_worker)
+
+
 def list_sandboxes() -> list[Sandbox]:
     """Live handles in creation order. A fork does not own its parent's workspaces."""
-    return [sb for sb in _active.values() if sb._state.parent.name == f"pid-{os.getpid()}"]
+    return [sb for sb in _active.values() if sb._state.parent.name == f"owner-{os.getpid()}"]
 
 
 def attach_child(child_id: str, sandbox_id: str) -> None:
     """Associate a spawned child id with its ephemeral sandbox id for handle-based lookup."""
+    # A child can outlive its admitting kernel. Revoke automatic disposal on disk, too.
+    with suppress(KeyError):
+        sb = _resolve(sandbox_id)
+        if sb.label is None and sb.repo_root and sb._state.resolve() == sb._state:
+            (sb._state / "disposable").unlink(missing_ok=True)
     _child_sandboxes[child_id] = sandbox_id
 
 
 def cleanup_child(child_id: str) -> None:
     """Clean up any ephemeral sandbox owned by `child_id`."""
-    sandbox_id = _child_sandboxes.pop(child_id, None)
+    sandbox_id = _child_sandboxes.get(child_id)
     if sandbox_id:
         cleanup(sandbox_id)
 
@@ -110,7 +132,7 @@ def _resolve(value: Sandbox | str | Any) -> Sandbox:
             else:
                 raise KeyError(f"No active sandbox associated with {value!r}")
     sb = _active.get(key)
-    if sb is None or sb._state.parent.name != f"pid-{os.getpid()}":
+    if sb is None or sb._state.parent.name != f"owner-{os.getpid()}":
         raise KeyError(f"No active sandbox {key!r}")
     return sb
 
@@ -160,59 +182,115 @@ def _alive(pid: int) -> bool:
     return kernel.GetLastError() != 87  # ERROR_INVALID_PARAMETER: no such process
 
 
-def _remove_worktree(repo: Path, state: Path, *, orphan: bool = False) -> None:
-    if not (repo / ".git").exists():
-        return
+def _control_file(path: Path) -> bytes:
+    if not _eligible(path):  # regular, bounded and not a symlink
+        raise ValueError(f"Unsafe sandbox metadata: {path}")
+    return path.read_bytes()
+
+
+def _checkout_token(state: Path, repo: Path) -> bytes:
+    # Check both directions before running Git anywhere named by stale metadata.
+    link = state / "workspace/.git"
+    prefix, _, target = _control_file(link).partition(b": ")
+    admin = Path(os.fsdecode(target.rstrip(b"\n")))
+    if (prefix != b"gitdir" or not admin.is_absolute() or admin.parent != repo / ".git/worktrees"
+            or admin.resolve(strict=True) != admin
+            or _control_file(admin / "gitdir").rstrip(b"\n") != os.fsencode(link)
+            or _control_file(admin / "commondir").rstrip(b"\n") != b"../.."):
+        raise ValueError("Unrecognized Git worktree registration")
+    # A reset after a detached commit or an index flag that hides edits can
+    # leave a clean status. Only accept the original HEAD and index files.
+    stamps = []
+    for path in (admin / "HEAD", admin / "index", state / "index"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Unexpected Git metadata: {path}")
+        stamps.append((info.st_ino, info.st_ctime_ns))
+    return _control_file(admin / "HEAD") + repr(stamps).encode()
+
+
+def _reap_worktree(state: Path) -> bool:
     work = state / "workspace"
-    # A replaced workspace must not resolve to a different registered worktree.
-    if work.is_symlink():
-        work.unlink()
+    info = state / "objects/info"
+    marker = state / "disposable"
     try:
-        _git(repo, "worktree", "remove", "--force", str(work))
-    except RuntimeError:
-        # An interrupted checkout can have incomplete administrative files.
-        orphan = True
-    if orphan:
-        # Target the known path above. Never expire other worktrees just because
-        # their directories (e.g. an external drive) are temporarily unavailable.
-        _git(repo, "worktree", "prune", "--expire=never")
+        if state.resolve(strict=True) != state:
+            return False
+        token = _control_file(marker)
+        if work.resolve(strict=True) != work or info.resolve(strict=True) != info:
+            return False
+        repo = Path(os.fsdecode(_control_file(state / "repo_root")))
+        if token != _checkout_token(state, repo):
+            return False
+        # Consume once: concurrent sweepers and later launches must not rescan
+        # retained work. Neither an error nor a dirty result permits deletion.
+        marker.unlink()
+        if (not token.startswith(_git(repo, "rev-parse", "--verify", "HEAD"))
+                or _git(work, "--no-optional-locks", "-c", "core.fsmonitor=false",
+                        "-c", "core.untrackedCache=false", "status", "--porcelain",
+                        "--untracked-files=normal", "--ignored", "--ignore-submodules=none")):
+            return False
+        _git(repo, "worktree", "remove", "--", str(work))
+        # Never recursively remove a state or PID directory on an automatic path.
+        for path in (state / "repo_root", state / "index", state / "preview", info / "alternates"):
+            path.unlink(missing_ok=True)
+        for directory in (info, info.parent, state):
+            directory.rmdir()
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False  # uncertain, incomplete, locked or concurrently reclaimed
 
 
 def sweep_orphans() -> int:
-    """Reclaim only this user's dead PID directories and prune their detached worktrees."""
+    """Reclaim known disposable worktrees of dead kernels, counting emptied PID directories."""
     root = _sandbox_root()
     removed = 0
-    for directory in root.glob("pid-*"):
-        match = re.fullmatch(r"pid-([1-9][0-9]{0,9})", directory.name)
+    # Older kernels unconditionally delete dead pid-* directories. Keep new
+    # workspaces out of that namespace, including when both versions run.
+    for directory in root.glob("owner-*"):
+        match = re.fullmatch(r"owner-([1-9][0-9]{0,9})", directory.name)
         if not match or directory.is_symlink() or not directory.is_dir():
             continue
         pid = int(match[1])
         if pid == os.getpid() or pid > 2**31 - 1 or _alive(pid):
             continue
-        for origin in directory.glob("*/repo_root"):
-            if origin.parent.is_symlink() or origin.is_symlink() or not origin.is_file():
-                continue
-            with suppress(FileNotFoundError):  # another kernel can sweep concurrently
-                repo = Path(os.fsdecode(origin.read_bytes()))
-                if repo.is_absolute():
-                    _remove_worktree(repo, origin.parent, orphan=True)
-        shutil.rmtree(directory, ignore_errors=True)
-        removed += int(not directory.exists())
+        for marker in directory.glob("sb-*/disposable"):
+            _reap_worktree(marker.parent)
+        with suppress(OSError):  # retained work or concurrent sweep
+            directory.rmdir()
+            removed += 1
     if removed:
-        with suppress(OSError):  # another PID may still own a sandbox
+        with _directory_lock, suppress(OSError):  # another PID may still own a sandbox
             root.rmdir()
     return removed
 
 
 def _dispose(state: Path, repo: Path | None) -> None:
-    try:
-        if repo:
-            _remove_worktree(repo, state)
-    finally:
-        shutil.rmtree(state, ignore_errors=True)
+    if repo:
+        work = state / "workspace"
+        # A replaced workspace must not resolve to a different registered worktree.
+        if work.is_symlink():
+            work.unlink()
+        # A single force allows intended edits to be discarded, but respects a
+        # worktree lock. Never fall through to recursive deletion on refusal.
+        _git(repo, "worktree", "remove", "--force", str(work))
+    shutil.rmtree(state, ignore_errors=True)
+    # Do not remove the parent between another snapshot's mkdir and mkdtemp.
+    with _directory_lock:
         for directory in (state.parent, state.parent.parent):
             with suppress(OSError):  # another sandbox or another live PID still owns it
                 directory.rmdir()
+
+
+def _dispose_sandbox(sb: Sandbox) -> None:
+    _dispose(sb._state, Path(sb.repo_root) if sb.repo_root else None)
+
+
+def _forget(sb: Sandbox) -> None:
+    _active.pop(sb.sandbox_id, None)
+    stale_children = [cid for cid, sid in _child_sandboxes.items() if sid == sb.sandbox_id]
+    for cid in stale_children:
+        _child_sandboxes.pop(cid, None)
 
 
 def cleanup(sandbox_or_id: Sandbox | str) -> None:
@@ -221,11 +299,25 @@ def cleanup(sandbox_or_id: Sandbox | str) -> None:
         sb = _resolve(sandbox_or_id)
     except KeyError:
         return
-    _dispose(sb._state, Path(sb.repo_root) if sb.repo_root else None)
-    del _active[sb.sandbox_id]
-    stale_children = [cid for cid, sid in _child_sandboxes.items() if sid == sb.sandbox_id]
-    for cid in stale_children:
-        _child_sandboxes.pop(cid, None)
+    _dispose_sandbox(sb)
+    _forget(sb)
+
+
+async def _cleanup_spawn(value: Any) -> None:
+    try:
+        sb = _resolve(value)
+    except KeyError:
+        return
+
+    def finished(done: asyncio.Future[None]) -> None:
+        if not done.cancelled() and done.exception() is None:
+            _forget(sb)
+
+    # Only the loop mutates the registries. Cancellation of a waiter must not
+    # abandon a running disposal or unregister a workspace Git refused to remove.
+    disposal = asyncio.get_running_loop().run_in_executor(_snapshots, _dispose_sandbox, sb)
+    disposal.add_done_callback(finished)
+    await asyncio.shield(disposal)
 
 
 def cleanup_all() -> None:
@@ -233,7 +325,15 @@ def cleanup_all() -> None:
         cleanup(sb)
 
 
-atexit.register(cleanup_all)
+def _cleanup_at_exit() -> None:
+    for sb in list_sandboxes():
+        if sb.sandbox_id not in _child_sandboxes.values() and _reap_worktree(sb._state):
+            with suppress(OSError):  # another sandbox or kernel still owns the parent
+                sb._state.parent.rmdir()
+                sb._state.parent.parent.rmdir()
+
+
+atexit.register(_cleanup_at_exit)
 
 
 def _eligible(path: Path) -> bool:
@@ -339,7 +439,7 @@ def _git_delta(directory: Path, index: Path | None = None) -> tuple[list[str], b
     return files, patch
 
 
-def _checkout(repo: Path, work: Path, *, include_local_changes: bool) -> None:
+def _checkout(repo: Path, work: Path, *, include_local_changes: bool, disposable: bool) -> None:
     state = work.parent
     (state / "repo_root").write_bytes(os.fsencode(repo))
     _git(repo, "worktree", "add", "--detach", "--quiet", str(work), "HEAD")
@@ -367,6 +467,10 @@ def _checkout(repo: Path, work: Path, *, include_local_changes: bool) -> None:
     if baseline_paths:
         paths = b"".join(os.fsencode(name) + b"\0" for name in baseline_paths)
         _git(work, "update-index", "--add", "--remove", "-z", "--stdin", data=paths, index=index)
+    elif disposable:
+        # Nonstandard Git layouts stay available for explicit cleanup.
+        with suppress(OSError, RuntimeError, ValueError):
+            (state / "disposable").write_bytes(_checkout_token(state, repo))
 
 
 def create(
@@ -381,6 +485,37 @@ def create(
     overlay entirely. Use the returned handle as a context manager for cleanup,
     including on error.
     """
+    sb = _prepare(source_dir, label=label, include_local_changes=include_local_changes)
+    _active[sb.sandbox_id] = sb
+    return sb
+
+
+async def _create_for_spawn(source_dir: str, *, label: str) -> Sandbox:
+    work = _snapshots.submit(copy_context().run, _prepare, source_dir, label=label)
+    try:
+        sb = await asyncio.wrap_future(work)
+    except BaseException:
+        # A running checkout cannot be interrupted. Queue disposal behind it
+        # even if the loop exits. A done callback could instead run on the loop.
+        def discard() -> None:
+            if work.exception() is None:  # _prepare rolls back its own errors
+                unused = work.result()
+                try:
+                    _dispose_sandbox(unused)
+                except (OSError, RuntimeError):
+                    logging.exception("Could not discard unused sandbox %s", unused._state)
+
+        if not work.cancel():
+            _snapshots.submit(discard)
+        raise
+    _active[sb.sandbox_id] = sb
+    return sb
+
+
+def _prepare(
+    source_dir: str | os.PathLike[str] | None, *, label: str | None,
+    include_local_changes: bool = True,
+) -> Sandbox:
     global _swept
     source = Path(source_dir or os.getcwd()).expanduser().resolve(strict=True)
     if not source.is_dir():
@@ -396,21 +531,24 @@ def create(
     root = _sandbox_root()
     if root.is_relative_to(repo or source):
         raise ValueError("The temporary sandbox root must be outside the source project")
-    pid_dir = root / f"pid-{os.getpid()}"
-    if _swept != pid_dir:
-        sweep_orphans()
+    pid_dir = root / f"owner-{os.getpid()}"
+    with _directory_lock:
+        root.mkdir(mode=0o700, exist_ok=True)
+        if pid_dir.is_symlink():
+            raise RuntimeError(f"Unsafe sandbox directory: {pid_dir}")
+        pid_dir.mkdir(mode=0o700, exist_ok=True)
+        state = Path(tempfile.mkdtemp(prefix="sb-", dir=pid_dir))
+        first = _swept != pid_dir
         _swept = pid_dir
-    root.mkdir(mode=0o700, exist_ok=True)
-    if pid_dir.is_symlink():
-        raise RuntimeError(f"Unsafe sandbox directory: {pid_dir}")
-    pid_dir.mkdir(mode=0o700, exist_ok=True)
-    state = Path(tempfile.mkdtemp(prefix="sb-", dir=pid_dir))
     work = state / "workspace"
     rel = source.relative_to(repo or source)
     try:
+        if first:
+            sweep_orphans()
         baseline: _Manifest = {}
         if repo is not None:
-            _checkout(repo, work, include_local_changes=include_local_changes)
+            # Named sandboxes may already be handed to a child before attach_child runs.
+            _checkout(repo, work, include_local_changes=include_local_changes, disposable=label is None)
             if (work / rel).resolve() != work / rel:
                 raise RuntimeError("The sandbox working directory crosses a symlink")
             (work / rel).mkdir(parents=True, exist_ok=True)
@@ -422,9 +560,9 @@ def create(
             rel_subdir=str(rel), sandbox_dir=str(work / rel), _state=state, _baseline=baseline,
         )
     except BaseException:
-        _dispose(state, repo)
+        # Before Git has registered a checkout there is only private setup state.
+        _dispose(state, repo if (work / ".git").exists() else None)
         raise
-    _active[sb.sandbox_id] = sb
     return sb
 
 

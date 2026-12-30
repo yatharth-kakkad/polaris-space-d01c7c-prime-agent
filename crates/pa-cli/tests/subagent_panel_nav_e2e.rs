@@ -282,7 +282,6 @@ async fn down_arrow_focuses_the_dock_and_enter_opens_the_scoped_agents_view() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("append spawn edge");
 
@@ -484,7 +483,6 @@ async fn the_title_bills_a_passive_subagents_spend() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("append spawn edge");
 
@@ -577,7 +575,6 @@ async fn the_title_bills_a_deleted_subagents_spend() {
             factory: None,
             decision_child: false,
             refine_child: false,
-            subagent_effort: None,
         })
         .expect("append spawn edge");
     ledger
