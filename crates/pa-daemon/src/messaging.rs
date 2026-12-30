@@ -596,6 +596,58 @@ mod tests {
     }
 
     #[test]
+    fn ledger_wake_keeps_the_childs_inherited_depth_bound() {
+        use crate::session_store::SessionFile;
+        use pa_core::session_engine::rlm_host::resolve_rlm_max_depth;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let path = dir.path().join("child.jsonl");
+        std::fs::write(dir.path().join("settings.json"), r#"{"rlmMaxDepth":3}"#).unwrap();
+        let edge = crate::rlm_ledger::RlmLedgerEdge {
+            child_id: "sub-1".into(),
+            parent: dir
+                .path()
+                .join("parent.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            child: path.to_string_lossy().into_owned(),
+            depth: 1,
+            name: "child".into(),
+            deleted: None,
+            deleted_usage: None,
+            factory: None,
+            decision_child: false,
+            refine_child: false,
+        };
+        let config = Supervisor::ledger_child_wake_config(&edge, cwd, edge.depth, &edge.parent);
+        let supplied = serde_json::from_value(config["rlmMaxDepth"].clone()).unwrap();
+        let wake_depth = || {
+            let mut file = SessionFile::open_windowed(&path).unwrap();
+            let bound =
+                file.bind_child_rlm_max_depth(supplied, /*opened_existing_session*/ true);
+            resolve_rlm_max_depth(path.to_str(), bound, dir.path(), dir.path())
+        };
+
+        let mut child = SessionFile::create(cwd, Some(&edge.parent), edge.depth);
+        child.set_path(path.clone());
+        child.rewrite().unwrap();
+        assert_eq!(wake_depth(), (3, "global"), "legacy header without a bound");
+
+        let inherited = Some(1);
+        let _ = child.bind_child_rlm_max_depth(inherited, /*opened_existing_session*/ false);
+        child.rewrite().unwrap();
+        assert_eq!(wake_depth(), (1, "inherited"));
+        child
+            .persist_entry(
+                "custom",
+                json!({ "customType": "rlm_max_depth_state", "data": { "maxDepth": 2 } }),
+            )
+            .unwrap();
+        assert_eq!(wake_depth(), (2, "chat"));
+    }
+
+    #[test]
     fn sender_endpoint_carries_the_durable_parent_edge() {
         let sender = sender_endpoint_from_summary(
             &json!({

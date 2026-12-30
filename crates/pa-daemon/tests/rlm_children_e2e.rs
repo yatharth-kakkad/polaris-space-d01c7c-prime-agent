@@ -1608,22 +1608,19 @@ async fn rlm_create_session_spawns_a_prompted_depth_zero_session() {
 fn legacy_delegation_setting_is_inert_across_a_depth_bounded_family() {
     let explicit_python = std::env::var_os("PA_E2E_KERNEL_PYTHON")
         .or_else(|| std::env::var_os("PRIME_AGENT_KERNEL_PYTHON"));
-    let kernel_python = match explicit_python {
-        Some(python) => {
-            let path = PathBuf::from(python);
-            assert!(path.is_file(), "kernel python {} not found", path.display());
-            path
-        }
-        None => {
-            let Some(path) = std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".prime/agent/kernel-venv/bin/python"))
-                .filter(|path| path.is_file())
-            else {
-                eprintln!("kernel python not found; skipping depth-family e2e");
-                return;
-            };
-            path
-        }
+    let kernel_python = if let Some(python) = explicit_python {
+        let path = PathBuf::from(python);
+        assert!(path.is_file(), "kernel python {} not found", path.display());
+        path
+    } else {
+        let Some(path) = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(".prime/agent/kernel-venv/bin/python"))
+            .filter(|path| path.is_file())
+        else {
+            eprintln!("kernel python not found; skipping depth-family e2e");
+            return;
+        };
+        path
     };
 
     let dir = tempfile::tempdir().expect("temp dir");
