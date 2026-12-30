@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import stat
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import ExitStack, chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -61,6 +62,32 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(data.exists())
         self.assertTrue(os.path.samestat(info, sealed.stat()))
         self.assertEqual((sealed / "binary").read_bytes(), b"generated")
+
+    def test_release_failure_keeps_original_data_and_active_receipt(self):
+        for operation, location in (("write", "data"), ("replace", "sealed")):
+            with self.subTest(operation=operation):
+                failure = OSError(errno.ENOSPC, "disk full")
+                directories_at_failure = []
+                with ExitStack() as faults, self.assertRaises(OSError) as raised:
+                    with rlm.cleanup.scratch("build") as data:
+                        owner = data.parent / "owner.json"
+                        info, active = data.stat(), owner.stat()
+                        receipt = owner.read_bytes()
+                        (data / "binary").write_bytes(b"generated")
+
+                        def fail(*args, **kwargs):
+                            directories_at_failure.extend(p.name for p in data.parent.iterdir() if p.is_dir())
+                            raise failure
+
+                        faults.enter_context(patch.object(os, operation, side_effect=fail))
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(directories_at_failure, [location])
+                self.assertEqual(set(data.parent.iterdir()), {data, owner})
+                self.assertTrue(os.path.samestat(info, data.stat()))
+                self.assertTrue(os.path.samestat(active, owner.stat()))
+                self.assertEqual(owner.read_bytes(), receipt)
+                self.assertEqual((data / "binary").read_bytes(), b"generated")
+                self.assertFalse((self.store / "ready").exists())
 
     def test_unsafe_wake_marker_cannot_redirect_or_prevent_release(self):
         keep = self.project / "keep"

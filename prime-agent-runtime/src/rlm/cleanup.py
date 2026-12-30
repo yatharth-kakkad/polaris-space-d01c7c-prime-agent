@@ -111,9 +111,8 @@ def _check_record(parent: int, name: str, fd: int, payload: bytes) -> None:
         raise PermissionError("cleanup receipt was replaced or changed")
 
 
-def _publish(
-    stack: ExitStack, parent: int, name: str, record: dict, *, active: tuple[int, bytes] | None = None
-) -> tuple[int, bytes]:
+@contextmanager
+def _stage(stack: ExitStack, parent: int, record: dict) -> Iterator[tuple[str, int, bytes]]:
     payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode()
     if len(payload) > _MAX_RECORD:
         raise ValueError("cleanup receipt exceeds 16 KiB")
@@ -124,19 +123,21 @@ def _publish(
         if os.write(fd, payload) != len(payload):
             raise OSError("short write publishing cleanup receipt")
         _check_record(parent, tmp, fd, payload)
-        if active is not None:
-            _check_record(parent, name, *active)
-        else:
-            with suppress(FileNotFoundError):
-                _private_file(os.stat(name, dir_fd=parent, follow_symlinks=False))
-                if name == "owner.json":
-                    raise FileExistsError("scratch already has an owner")
-        os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        yield tmp, fd, payload
     except BaseException:
         with suppress(FileNotFoundError):
             if os.path.samestat(os.fstat(fd), os.stat(tmp, dir_fd=parent, follow_symlinks=False)):
                 os.unlink(tmp, dir_fd=parent)
         raise
+
+
+def _publish(stack: ExitStack, parent: int, name: str, record: dict) -> tuple[int, bytes]:
+    with _stage(stack, parent, record) as (tmp, fd, payload):
+        with suppress(FileNotFoundError):
+            _private_file(os.stat(name, dir_fd=parent, follow_symlinks=False))
+            if name == "owner.json":
+                raise FileExistsError("scratch already has an owner")
+        os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
     return fd, payload
 
 
@@ -331,14 +332,29 @@ def scratch(label: str, *, on_exit: Literal["release", "remove"] = "release") ->
                     raise PermissionError("unexpected entries beside cleanup scratch")
             _check_record(owner, "owner.json", *active)
             if on_exit == "release":
-                # POSIX rename can replace an empty directory. Check immediately
-                # before renaming inside this context's private, single-owner store.
-                with suppress(FileNotFoundError):
-                    os.stat("sealed", dir_fd=owner, follow_symlinks=False)
-                    raise FileExistsError("cleanup scratch already sealed")
-                os.rename("data", "sealed", src_dir_fd=owner, dst_dir_fd=owner)
-                _check_directory_entry(owner, "sealed", data, info)
-                _publish(stack, owner, "owner.json", {**record, "state": "released"}, active=active)
+                def move(source: str, target: str) -> None:
+                    _check_directory(path.parent, owner, dirs[path.parent.parent])
+                    _check_record(owner, "owner.json", *active)
+                    _check_directory_entry(owner, source, data, info)
+                    # POSIX rename can replace an empty directory. Check both
+                    # directions in this context's private, single-owner store.
+                    with suppress(FileNotFoundError):
+                        os.stat(target, dir_fd=owner, follow_symlinks=False)
+                        raise FileExistsError(f"cleanup scratch already has {target}")
+                    os.rename(source, target, src_dir_fd=owner, dst_dir_fd=owner)
+
+                # Finish the fallible write before moving data. If the final
+                # replace fails, restore only the original, still-active scratch.
+                with _stage(stack, owner, {**record, "state": "released"}) as (tmp, fd, payload):
+                    move("data", "sealed")
+                    try:
+                        _check_directory_entry(owner, "sealed", data, info)
+                        _check_record(owner, tmp, fd, payload)
+                        _check_record(owner, "owner.json", *active)
+                        os.replace(tmp, "owner.json", src_dir_fd=owner, dst_dir_fd=owner)
+                    except BaseException:
+                        move("sealed", "data")
+                        raise
                 # Wake-up only: the sealed owner, not this marker, authorizes cleanup.
                 with suppress(OSError):
                     _publish(stack, dirs[path.parents[2]], "ready", {"version": 1})
