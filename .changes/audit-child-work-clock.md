@@ -1,0 +1,1 @@
+- Fixed elapsed work time disappearing when a child agent’s reply resumes a parent’s tool handoff.

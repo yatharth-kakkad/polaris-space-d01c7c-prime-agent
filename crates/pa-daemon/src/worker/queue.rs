@@ -1173,21 +1173,42 @@ pub(crate) fn deliver_inbox_arrival_row_locked(
     deliver_inbox_arrival_row_for_route_locked(core_guard, item, arrivals, inbox, true);
 }
 
+/// The admission's typed relationship and its sender's parent edge must
+/// both identify this session. Neither the label nor the body is evidence.
+pub(super) fn reply_from_own_child(
+    core: &SessionCore,
+    relationship: Option<&Value>,
+    from: Option<&Value>,
+) -> bool {
+    relationship.and_then(Value::as_str) == Some(super::AgentFamilyRelationship::Child.as_str())
+        && from.is_some_and(|sender| {
+            // Matching an old path alias would require filesystem I/O under the queue lock.
+            super::sender_parent_edge_is(
+                sender,
+                core.store.as_ref().map(super::SessionFile::session_id),
+                &core.active_session_id,
+                /*own_session_file*/ None,
+            )
+        })
+}
+
+/// Return whether the picked batch proves a child-only reply for the
+/// display clock. The live arrivals can be replaced as soon as we unlock.
 pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
     core_guard: &mut SessionCore,
     item: &mut QueuedItem,
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     allow_inline: bool,
-) {
+) -> bool {
     let effective_allow_inline = allow_inline && core_guard.inbox_batch_allow_inline;
-    core_guard.inbox_wake_due = None;
+    let live = core_guard.inbox_wake_due.take().is_some();
     core_guard.inbox_batch_allow_inline = true;
     let mut batch = arrivals.lock().unwrap();
     let waiting = inbox.waiting_ids();
     batch.retain(|message| waiting.contains(&message.id));
     if batch.is_empty() {
-        return;
+        return false;
     }
     let shown: std::collections::BTreeSet<String> =
         shown_items_for_route(&batch, effective_allow_inline)
@@ -1215,6 +1236,21 @@ pub(crate) fn deliver_inbox_arrival_row_for_route_locked(
     );
     item.preview = Some(preview);
     core_guard.inbox_shown_unaccepted = shown;
+    live && core_guard.handoff_started_at.is_some()
+        && item.custom_message.as_ref().is_some_and(|row| {
+            row["customType"] == pa_types::inbox_notice::INBOX_NOTICE_CUSTOM_TYPE
+                && row["details"]["class"] == pa_types::inbox_notice::INBOX_NOTICE_CLASS_ARRIVAL
+                && row["details"]["deliversAgentMessage"] == true
+        })
+        && batch.iter().all(|message| {
+            message.class == pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE
+                && reply_from_own_child(
+                    core_guard,
+                    message.meta.get("relationship"),
+                    message.meta.get("from"),
+                )
+        })
+        && inbox.try_matches_waiting(&batch)
 }
 
 /// Clear `inbox_shown_unaccepted` when a turn settles without accepting an
