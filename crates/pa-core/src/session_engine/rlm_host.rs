@@ -17,10 +17,11 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_session_name,
-    normalize_requested_rlm_subagent_effort, normalize_requested_rlm_subagent_model,
-    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_root_session_name,
+    normalize_requested_rlm_session_name, normalize_requested_rlm_subagent_effort,
+    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
+    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
+    MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -369,6 +370,17 @@ impl RlmSubagentHost for NoRlmChildren {
                 anyhow::bail!("rlm.rename with session_id requires a daemon-backed session");
             }
             let mut session = session.lock().await;
+            let depth = session
+                .get_header()
+                .and_then(|header| header.rlm_depth)
+                .unwrap_or_default();
+            let name = if depth > 0 {
+                normalize_requested_rlm_subagent_session_name(Some(&name), "rlm.rename")?
+            } else {
+                normalize_requested_rlm_root_session_name(Some(&name), "rlm.rename")?
+            }
+            .ok_or_else(|| anyhow::anyhow!("rlm.rename requires a name"))?;
+            assert_direct_agent_message_target(&name)?;
             session
                 .append_session_info(&name)
                 .map_err(anyhow::Error::from)?;
@@ -799,6 +811,11 @@ async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Resul
             "subagentEffort",
         ],
     )?;
+    let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
+    let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
+    if let Some(name) = &name {
+        assert_direct_agent_message_target(name)?;
+    }
     let mut kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
         None => RlmSpawnKind::Subagent,
         Some("decision") => RlmSpawnKind::Decision,
@@ -851,11 +868,6 @@ async fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Resul
             normalize_requested_rlm_subagent_model(approved["model"].as_str(), OPERATION)?
         }
     };
-    let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
-    let name = normalize_requested_rlm_subagent_session_name(name, OPERATION)?;
-    if let Some(name) = &name {
-        assert_direct_agent_message_target(name)?;
-    }
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
@@ -914,7 +926,7 @@ fn register_create_session(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmH
                     &["name", "model", "thinking", "cwd"],
                 )?;
                 let name = optional_string_kwarg(&kwargs, "name", OPERATION)?;
-                let name = normalize_requested_rlm_session_name(name, OPERATION)?;
+                let name = normalize_requested_rlm_root_session_name(name, OPERATION)?;
                 if let Some(name) = &name {
                     assert_direct_agent_message_target(name)?;
                 }
@@ -1061,6 +1073,11 @@ fn register_rename(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridg
                     anyhow::bail!("rlm.rename name must be a string");
                 };
                 assert_direct_agent_message_target(&name)?;
+                if name.split_whitespace().count() > 3 {
+                    anyhow::bail!(
+                        "rlm.rename name must be 1–3 words (whitespace-delimited); compose a shorter complete name"
+                    );
+                }
                 let session_id = match data.get("session_id") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(raw)) => {
@@ -1768,7 +1785,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "rlm.spawn subagent name must be 1–2 words (whitespace-delimited)"
+                "rlm.spawn subagent name must be 1–2 words (whitespace-delimited); compose a shorter complete name"
             );
         }
         let requests = spawn_requests.lock().await;
@@ -1861,6 +1878,44 @@ mod tests {
             error.to_string(),
             "rlm.create_session requires a daemon-backed depth-0 session"
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_agent_names_are_rejected_before_host_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let host = RecordingHost::new();
+        let spawn_requests = Arc::clone(&host.spawn_requests);
+        let create_requests = Arc::clone(&host.create_requests);
+        let renames = Arc::clone(&host.renames);
+        let wiring = wired(dir.path(), Some(host));
+        for (method, payload) in [
+            (
+                "rlm.run",
+                json!({ "prompt": "p", "kwargs": { "name": "Storage &" } }),
+            ),
+            (
+                "rlm.create_session",
+                json!({ "prompt": "p", "kwargs": { "name": "Storage &" } }),
+            ),
+            ("rlm.rename", json!({ "name": "Storage &" })),
+        ] {
+            let error = call(&wiring, method, payload).await.unwrap_err();
+            assert!(error.to_string().contains("complete"), "{error}");
+        }
+        let too_long = "é".repeat(37);
+        for name in ["one two three four", too_long.as_str()] {
+            let error = call(
+                &wiring,
+                "rlm.create_session",
+                json!({ "prompt": "p", "kwargs": { "name": name } }),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("complete"), "{error}");
+        }
+        assert!(spawn_requests.lock().await.is_empty());
+        assert!(create_requests.lock().await.is_empty());
+        assert!(renames.lock().await.is_empty());
     }
 
     #[tokio::test]
@@ -2024,16 +2079,13 @@ mod tests {
         call(
             &wiring,
             "rlm.rename",
-            json!({ "name": "Root With Four Words", "session_id": "root-id" }),
+            json!({ "name": "Root Title Here", "session_id": "root-id" }),
         )
         .await
         .unwrap();
         assert_eq!(
             renames.lock().await.last(),
-            Some(&(
-                "Root With Four Words".to_string(),
-                Some("root-id".to_string()),
-            ))
+            Some(&("Root Title Here".to_string(), Some("root-id".to_string()),))
         );
 
         // Validation: the general name normalizer (the length rule) plus
@@ -2045,7 +2097,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "rlm.rename name must be at most 64 characters"
+            "rlm.rename name must be at most 64 characters; compose a shorter complete name"
         );
         let error = call(&wiring, "rlm.rename", json!({ "name": "all" }))
             .await
@@ -2088,6 +2140,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(renamed, json!({ "name": "solo-lane" }));
+        assert_eq!(
+            wiring.session.lock().await.get_session_name(),
+            Some("solo-lane".to_string())
+        );
+        let error = call(&wiring, "rlm.rename", json!({ "name": "é".repeat(37) }))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("36 characters"), "{error}");
         assert_eq!(
             wiring.session.lock().await.get_session_name(),
             Some("solo-lane".to_string())

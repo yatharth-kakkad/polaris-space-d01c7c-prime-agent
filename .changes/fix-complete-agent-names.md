@@ -1,0 +1,1 @@
+- Automatically generated titles now retry incomplete suggestions instead of clipping them. Agent-provided chat and worker names must fit their budgets as complete names.
