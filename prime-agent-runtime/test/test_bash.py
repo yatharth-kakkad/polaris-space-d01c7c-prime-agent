@@ -2447,8 +2447,13 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         with h._callback_lock:
             # Only the single background completion notice waiter remains.
             self.assertLessEqual(len(h._callbacks), 1)
+        watcher = h._stall_watcher_task
+        self.assertIsNotNone(watcher)
         h.kill()
         await asyncio.wait_for(h._wait(), 5)
+        # The worker publishes the result before waking the stall watcher.
+        # Wait for the original task to finish without cancelling it on timeout.
+        await asyncio.wait_for(asyncio.shield(watcher), 5)
         self.assertIsNone(h._stall_watcher_task)
 
     def test_windows_watch_drains_late_stdout_before_freezing_result(self):
