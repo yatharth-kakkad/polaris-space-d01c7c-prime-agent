@@ -420,6 +420,10 @@ def _untracked(directory: Path, index: Path | None = None) -> list[str]:
     return [name for name in names if _eligible(directory / name)]
 
 
+def _oversized(path: Path) -> bool:
+    return path.exists() and path.lstat().st_size > _MAX_BYTES
+
+
 def _git_delta(directory: Path, index: Path | None = None) -> tuple[list[str], bytes]:
     base = ("HEAD",) if index is None else ("--ita-invisible-in-index",)
     args = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
@@ -430,8 +434,7 @@ def _git_delta(directory: Path, index: Path | None = None) -> tuple[list[str], b
     for raw in names.split(b"\0"):
         if raw:
             name = os.fsdecode(raw)
-            path = directory / name
-            if path.exists() and path.lstat().st_size > _MAX_BYTES:
+            if _oversized(directory / name):
                 exclusions.append(f":(exclude,literal){name}")
             else:
                 files.append(name)
@@ -445,9 +448,16 @@ def _checkout(repo: Path, work: Path, *, include_local_changes: bool, disposable
     _git(repo, "worktree", "add", "--detach", "--quiet", str(work), "HEAD")
     baseline_paths: list[str] = []
     if include_local_changes:
-        baseline_paths, patch = _git_delta(repo)
+        _, patch = _git_delta(repo)
         if patch:
-            _git(work, "apply", "--whitespace=nowarn", data=patch)
+            # The source can change between --name-only and --binary. Seed the
+            # baseline from the patch Git actually applied, not the earlier scan.
+            stats = _git(work, "apply", "--whitespace=nowarn", "--numstat", "-z", "--apply", data=patch)
+            baseline_paths = [
+                os.fsdecode(row.split(b"\t", 2)[2]) for row in stats.split(b"\0") if row
+            ]
+            if any(_oversized(work / name) for name in baseline_paths):
+                raise RuntimeError("A tracked file exceeded the sandbox size limit during checkout")
         for name in _untracked(repo):
             target = work / name
             if target.parent.resolve() != target.parent or target.is_symlink():
