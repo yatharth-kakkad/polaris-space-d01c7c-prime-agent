@@ -1,1 +1,1 @@
-- Saved sessions on POSIX can tag projects and release private, disposable build output for native review and cleanup, or discard it when a task ends.
+- Saved POSIX sessions automatically note project roots and newly created Cargo incremental cache directories for safe native cleanup, and signal released temporary output without a separate agent turn.

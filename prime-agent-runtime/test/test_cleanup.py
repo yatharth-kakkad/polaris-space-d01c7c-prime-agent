@@ -29,6 +29,7 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
             "PRIME_AGENT_CODING_AGENT_DIR": str(self.agent), "RLM_SESSION_ID": "saved",
             "PRIME_AGENT_INTERNAL_ORPHAN_PROCESS_JOURNAL": str(self.root / "journal.jsonl"),
         }))
+        os.environ.pop("CARGO_TARGET_DIR", None)
 
     def test_new_private_scratch_is_active_until_success(self):
         old_mask = os.umask(0)
@@ -46,18 +47,30 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
                 }
                 owner = data.parent / "owner.json"
                 self.assertEqual(json.loads(owner.read_bytes()), expected)
+                self.assertFalse((self.store / "ready").exists())
                 (data / "binary").write_bytes(b"generated")
                 active = self.enterContext(owner.open("rb"))
                 before = os.fstat(active.fileno())
         finally:
             os.umask(old_mask)
         self.assertEqual(json.loads(owner.read_bytes()), {**expected, "state": "released"})
+        self.assertEqual(stat.S_IMODE((self.store / "ready").stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(owner.stat().st_mode), 0o600)
         self.assertFalse(os.path.samestat(before, owner.stat()))
         sealed = data.with_name("sealed")
         self.assertFalse(data.exists())
         self.assertTrue(os.path.samestat(info, sealed.stat()))
         self.assertEqual((sealed / "binary").read_bytes(), b"generated")
+
+    def test_unsafe_wake_marker_cannot_redirect_or_prevent_release(self):
+        keep = self.project / "keep"
+        keep.write_bytes(b"original")
+        with rlm.cleanup.scratch("build") as data:
+            ready = self.store / "ready"
+            ready.symlink_to(keep)
+        self.assertTrue(ready.is_symlink())
+        self.assertEqual(keep.read_bytes(), b"original")
+        self.assertEqual(json.loads((data.parent / "owner.json").read_bytes())["state"], "released")
 
     def test_release_never_replaces_an_existing_empty_sealed_directory(self):
         with self.assertRaises(PermissionError):
@@ -78,6 +91,7 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
             (nested / "copied").hardlink_to(source)
             (nested / "generated").touch()
         self.assertFalse(data.parent.exists())
+        self.assertFalse((self.store / "ready").exists())
         self.assertEqual(source.read_bytes(), b"keep")
 
     def test_exception_retains_active_scratch_for_both_policies(self):
@@ -87,6 +101,7 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
                     (data / "partial").touch()
                     raise ValueError("build failed")
             self.assertTrue((data / "partial").exists())
+            self.assertFalse((self.store / "ready").exists())
             self.assertEqual(json.loads((data.parent / "owner.json").read_bytes())["state"], "active")
 
     def test_cannot_handoff_or_remove_a_swapped_directory(self):
@@ -202,6 +217,43 @@ class CleanupTest(unittest.IsolatedAsyncioTestCase):
         os.environ["RLM_SESSION_ID"] = "next"
         await rlm.bash("printf third")
         self.assertEqual(json.loads(hint.read_bytes())["session"], "next")
+
+    async def test_shell_records_only_the_new_cargo_cache_even_on_nonzero_exit(self):
+        (self.project / "Cargo.toml").touch()
+        result = await rlm.bash(
+            "mkdir -p target/debug/incremental && touch target/CACHEDIR.TAG target/debug/.cargo-lock; exit 7"
+        )
+        self.assertEqual(result.exit_code, 7)
+        root, cache = self.project.stat(), (self.project / "target/debug/incremental").stat()
+        receipt = self.store / "generated" / (hashlib.sha256(str(self.project).encode()).hexdigest() + ".json")
+        self.assertEqual(json.loads(receipt.read_bytes()), {
+            "version": 1, "session": "saved", "project": str(self.project),
+            "device": root.st_dev, "inode": root.st_ino,
+            "cacheDevice": cache.st_dev, "cacheInode": cache.st_ino,
+        })
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        self.assertFalse((self.store / "ready").exists())
+        os.environ["RLM_SESSION_ID"] = "other"
+        with receipt.open("rb") as original:
+            await rlm.bash("true")
+            self.assertTrue(os.path.samestat(os.fstat(original.fileno()), receipt.stat()))
+
+    async def test_shell_skips_redirected_incomplete_or_custom_target(self):
+        for name, setup in (
+            ("redirect", "ln -s .. target;"),
+            ("missing marker", ""),
+            ("custom", "export CARGO_TARGET_DIR=elsewhere;"),
+        ):
+            folder = self.project / name
+            folder.mkdir()
+            (folder / "Cargo.toml").touch()
+            with self.subTest(name=name), chdir(folder):
+                result = await rlm.bash(
+                    f"{setup} mkdir -p target/debug/incremental && touch target/CACHEDIR.TAG"
+                    + (" target/debug/.cargo-lock" if setup else "")
+                )
+                self.assertEqual(result.exit_code, 0)
+                self.assertFalse((self.store / "generated").exists())
 
     async def test_unsafe_store_cannot_redirect_writes_or_change_shell_outcome(self):
         (self.project / ".git").touch()

@@ -8,7 +8,7 @@ import os
 import secrets
 import stat
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Literal
@@ -140,17 +140,26 @@ def _publish(
     return fd, payload
 
 
+def _record_project(
+    agent: Path, session: str, path: Path, info: os.stat_result, *, cache: os.stat_result | None = None
+) -> None:
+    name = hashlib.sha256(str(path).encode()).hexdigest() + ".json"
+    record = {
+        "version": 1, "session": session, "project": str(path),
+        "device": info.st_dev, "inode": info.st_ino,
+    }
+    if cache is not None:
+        record.update(cacheDevice=cache.st_dev, cacheInode=cache.st_ino)
+    with file_guard.suppress(), ExitStack() as stack:
+        folder, dirs = _registry(stack, agent, "generated" if cache is not None else "projects")
+        _publish(stack, dirs[folder], name, record)
+
+
 def tag(project: str | os.PathLike[str]) -> Path:
     """Record an existing project for discovery and review. This grants no deletion rights."""
     agent, session = _session()
     path, info = _project(project)
-    name = hashlib.sha256(str(path).encode()).hexdigest() + ".json"
-    with file_guard.suppress(), ExitStack() as stack:
-        folder, dirs = _registry(stack, agent, "projects")
-        _publish(stack, dirs[folder], name, {
-            "version": 1, "session": session, "project": str(path),
-            "device": info.st_dev, "inode": info.st_ino,
-        })
+    _record_project(agent, session, path, info)
     _noted.append((agent, session, str(path), info.st_dev, info.st_ino))
     return path
 
@@ -178,6 +187,72 @@ def note_project(cwd: str) -> None:
     except Exception:
         # A missing, full or unsafe store must not change a shell's outcome.
         return
+
+
+def _cargo_layout(cwd: str, *, require_markers: bool) -> tuple[list[os.stat_result], os.stat_result | None]:
+    # Inspect only the fixed Cargo path, never the contents of a build tree.
+    with file_guard.suppress(), ExitStack() as stack:
+        def directory(name: str, parent: int | None = None) -> int:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        def marker(parent: int, name: str) -> os.stat_result:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise PermissionError("unsafe Cargo marker")
+            return info
+
+        root = directory(cwd)
+        pinned = [os.fstat(root), marker(root, "Cargo.toml")]
+        try:
+            target = directory("target", root)
+            pinned.append(os.fstat(target))
+            debug = directory("debug", target)
+            pinned.append(os.fstat(debug))
+            cache = os.stat("incremental", dir_fd=debug, follow_symlinks=False)
+        except FileNotFoundError:
+            return pinned, None
+        if require_markers:
+            marker(target, "CACHEDIR.TAG")
+            marker(debug, ".cargo-lock")
+        return pinned, cache
+
+
+def watch_cargo(cwd: str, env: dict[str, str], command: str) -> Callable[[], None] | None:
+    """Observe a missing default Cargo cache before launch; only a new identity is a candidate."""
+    if (
+        not env.get("RLM_SESSION_ID") or "/pa-sandboxes/" in cwd or not os.path.isabs(cwd)
+        or "CARGO_TARGET_DIR" in env or "CARGO_TARGET_DIR" in command or "--target-dir" in command
+    ):
+        return None
+    try:
+        # One metadata probe in the common non-Cargo case.
+        if not stat.S_ISREG(os.stat(os.path.join(cwd, "Cargo.toml"), follow_symlinks=False).st_mode):
+            return None
+        agent, session = _session()
+        before, existing = _cargo_layout(cwd, require_markers=False)
+        if existing is not None:
+            return None
+    except Exception:
+        return None
+
+    def finished() -> None:
+        # The worker can finish in a different cell, cwd or session. Use the launch snapshot.
+        with suppress(Exception):
+            after, cache = _cargo_layout(cwd, require_markers=True)
+            if cache is None or not stat.S_ISDIR(cache.st_mode):
+                return
+            project, info = _project(cwd)
+            if (
+                str(project) != cwd or not os.path.samestat(info, after[0])
+                or not all(os.path.samestat(old, new) for old, new in zip(before, after))
+                or any(entry.st_dev != info.st_dev or entry.st_uid != os.geteuid() for entry in (*after, cache))
+            ):
+                return
+            _record_project(agent, session, project, info, cache=cache)
+
+    return finished
 
 
 def _discard(fd: int, device: int, *, remove: bool) -> None:
@@ -264,6 +339,9 @@ def scratch(label: str, *, on_exit: Literal["release", "remove"] = "release") ->
                 os.rename("data", "sealed", src_dir_fd=owner, dst_dir_fd=owner)
                 _check_directory_entry(owner, "sealed", data, info)
                 _publish(stack, owner, "owner.json", {**record, "state": "released"}, active=active)
+                # Wake-up only: the sealed owner, not this marker, authorizes cleanup.
+                with suppress(OSError):
+                    _publish(stack, dirs[path.parents[2]], "ready", {"version": 1})
             else:
                 # Preflight the whole tree before deleting any sibling, then
                 # repeat the same checks while removing, without retaining a manifest.

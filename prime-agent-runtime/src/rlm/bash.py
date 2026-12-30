@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any, NoReturn, cast
 
 from . import _winjob, file_guard
-from .cleanup import note_project
+from .cleanup import note_project, watch_cargo
 from .inbox_lifecycle import NoticeLifecycle
 from .verify import _in_probe, _track_shell
 
@@ -921,6 +921,7 @@ class BashHandle:
             self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
                 env = _child_env()
+                self._cargo_finished = watch_cargo(self._launch_cwd, env, self._launch_command)
                 if not any(env.get(k) for k in ("BASH_ENV", "ENV", "BASH_FUNC_rg%%")):
                     self._rg_configured = bool(env.get("RIPGREP_CONFIG_PATH"))
                 self._proc = subprocess.Popen(
@@ -1568,13 +1569,18 @@ class BashHandle:
         with self._callback_lock:
             delivered = self._status
         finalize_callbacks: list[Callable[[], None]] = []
-        if delivered is None and not self._done.is_set():
+        needs_finalize = delivered is None and not self._done.is_set()
+        with self._kill_lock:
+            reaped = self._reap_group()
+            self._reaped = True
             if not _IS_POSIX:
-                with self._kill_lock:
-                    reaped = self._reap_group()
-                    self._reaped = True
-                    # Reaped: pid fallbacks are gone, so the handle may finally close.
-                    cast("_winjob.JobProcess", self._proc).close()
+                # Reaped: pid fallbacks are gone, so the handle may finally close.
+                cast("_winjob.JobProcess", self._proc).close()
+        # Only the actual shell exit counts, not a foreground result or a bounded await.
+        if _IS_POSIX and reaped and self._cargo_finished is not None and exit_code >= 0 and not self._stop_requested:
+            self._cargo_finished()
+        if needs_finalize:
+            if not _IS_POSIX:
                 # All job members are now terminated; drain final pipe bytes
                 # before abandoning completion framing and freezing the result.
                 self._drain_grace()
@@ -1585,9 +1591,6 @@ class BashHandle:
                     # freezes, without holding _kill_lock across done callbacks.
                     finalize_callbacks = self._finalize_locked(exit_code)
             else:
-                with self._kill_lock:
-                    reaped = self._reap_group()
-                    self._reaped = True
                 # All group members are now reaped, so let _pump() consume any
                 # completion marker or EOF before abandoning completion framing.
                 with self._completion_lock:
@@ -1607,13 +1610,6 @@ class BashHandle:
                     if output is None:
                         self._abandon_completion()
                 finalize_callbacks = self._finalize_locked(exit_code, output)
-        else:
-            with self._kill_lock:
-                reaped = self._reap_group()
-                self._reaped = True
-                if not _IS_POSIX:
-                    # Reaped: pid fallbacks are gone, so the handle may finally close.
-                    cast("_winjob.JobProcess", self._proc).close()
         for callback in finalize_callbacks:
             callback()
         self._clear_stall_on_exit()
