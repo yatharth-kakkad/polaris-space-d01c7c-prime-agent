@@ -709,6 +709,7 @@ impl Worker {
             core.abort_suspended_queue = false;
             core.turn_cancelled = false;
             core.turn_end = None;
+            core.handoff_started_at = None;
             core.last_turn_error = None;
             core.last_user_refine_error = None;
             // A fresh session starts live: the previous close ends with

@@ -157,6 +157,9 @@ pub(crate) struct SessionCore {
     /// The last run ended at a tool boundary with a steer queued: that steer
     /// cut it, so the row that cut it continues the turn at once.
     pub(crate) run_cut_at_tool_boundary: bool,
+    /// Original user admission (epoch ms) for a tool handoff. The next
+    /// delivery takes it only for a steer or a continuation of that work.
+    pub(super) handoff_started_at: Option<u64>,
 }
 
 impl SessionCore {
@@ -261,6 +264,7 @@ impl SessionCore {
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             suppressed_inbox_reminder: None,
             run_cut_at_tool_boundary: false,
+            handoff_started_at: None,
         }
     }
 }

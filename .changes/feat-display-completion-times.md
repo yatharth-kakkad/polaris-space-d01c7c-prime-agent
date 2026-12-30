@@ -1,0 +1,1 @@
+- Desktop clients can show elapsed work time after reconnecting, using the original prompt time and the saved response completion time.

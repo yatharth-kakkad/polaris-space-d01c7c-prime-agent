@@ -69,6 +69,7 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         suppressed_inbox_reminder: None,
         run_cut_at_tool_boundary: false,
+        handoff_started_at: None,
         running_tool_calls: std::collections::HashSet::new(),
         running_admission_ids: std::collections::HashSet::new(),
         tool_use_count: 0,
