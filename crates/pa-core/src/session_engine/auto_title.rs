@@ -141,20 +141,13 @@ pub(crate) fn is_complete_title(name: &str) -> bool {
     if end.ends_with(['&', '/', '\\', '|', '=', '-', '–', '—', ':', ';', ',']) {
         return false;
     }
-    if end.ends_with(['+', '#', '<', '>', '*', '^', '~'])
-        && end
-            .trim_end_matches(['+', '#', '<', '>', '*', '^', '~'])
-            .chars()
-            .last()
-            .is_none_or(char::is_whitespace)
-    {
-        return false;
-    }
-
     let Some(last_word) = end.split_whitespace().last() else {
         return false;
     };
     let last_word = last_word.trim_start_matches(['(', '[', '{', '"', '`', '“']);
+    if !last_word.is_empty() && last_word.chars().all(|c| "&/\\|=-–—:;,+#<>*^~".contains(c)) {
+        return false;
+    }
     let single_acronym = name.split_whitespace().count() == 1
         && last_word.chars().any(char::is_alphabetic)
         && last_word
@@ -527,6 +520,8 @@ mod tests {
             "Cache Routing OF",
             "Cache Routing +",
             "Cache Routing >",
+            "Cache ->",
+            "Cache =>",
             "Cache Routing *",
             "Cache Routing /",
             "Cache Routing…",

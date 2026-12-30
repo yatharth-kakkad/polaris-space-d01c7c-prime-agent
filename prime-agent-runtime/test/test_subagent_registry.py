@@ -25,6 +25,8 @@ class RlmSubagentRegistryTest(unittest.TestCase):
             "Agent..!?": False,
             "Plan +": False,
             "Plan >": False,
+            "Plan ->": False,
+            "Plan =>": False,
             "Review /": False,
             "...": False,
             "C++": True,

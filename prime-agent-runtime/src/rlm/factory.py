@@ -786,7 +786,13 @@ def _spawn_label(
         # names stay distinct, and every admission fits the cap.
         digest = hashlib.sha256(base.encode("utf-8")).hexdigest()[:16]
         room = max(SUBAGENT_NAME_MAX_LENGTH - len(suffix) - len(digest) - 1, 0)
-        base = f"{base[:room]}-{digest}"
+        from . import _is_complete_title
+
+        prefix = base[:room]
+        # Repair only a complete configured name made incomplete by truncation.
+        if _is_complete_title(configured) and not _is_complete_title(f"{prefix}-{digest}{suffix}"):
+            prefix = re.sub(r"[^\w-]", "-", prefix)
+        base = f"{prefix}-{digest}"
     return base + suffix
 
 

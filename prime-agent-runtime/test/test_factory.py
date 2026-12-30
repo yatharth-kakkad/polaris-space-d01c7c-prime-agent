@@ -1804,6 +1804,53 @@ class FactoryExecutorTest(_ExecutorTestCase):
         )
 
     @async_test
+    async def test_truncated_inline_names_are_admitted_and_remain_distinct(self) -> None:
+        names = {
+            "a": "refresh (" + "x" * 51 + "a)",
+            "b": "refresh (" + "x" * 51 + "b)",
+            "c": "refresh “" + "x" * 52 + "”",
+        }
+        for configured in names.values():
+            rlm_module._validate_subagent_name(configured, operation="test")
+        self.store_machine({
+            "run": {"failure_policy": "continue"},
+            "states": [
+                {"id": state_id, "entry": True, "max_entries": 2,
+                 "subagent": {"prompt": "Work.", "name": configured}}
+                for state_id, configured in names.items()
+            ],
+            "transitions": [{"from": state_id, "to": state_id} for state_id in names],
+        })
+
+        async def validating_host(request_type: str, payload: dict | None = None) -> dict:
+            if request_type == "rlm.run":
+                # Factory uses _spawn directly; the real host validates the label.
+                rlm_module._validate_subagent_name(payload["kwargs"]["name"], operation="rlm.spawn")
+            return await self.host(request_type, payload)
+
+        with patch.object(rlm_module, "host_request", new=validating_host):
+            result = await self.start()
+            status = await self.settle(result)
+
+        self.assertEqual(status["state"], "done")
+        calls = self.host.calls_of("rlm.run")
+        self.assertEqual(len(calls), 2 * len(names))
+        self.assertEqual(len({call["kwargs"]["name"] for call in calls}), len(calls))
+        run_prefix = result["run_id"][:6]
+        for state_id, configured in names.items():
+            labels = [
+                call["kwargs"]["name"] for call in calls
+                if call["kwargs"]["factory"]["stateId"] == state_id
+            ]
+            self.assertEqual(len(labels), 2)
+            self.assertTrue(labels[1].endswith("-i1"))
+            digest = hashlib.sha256(f"{run_prefix}-{configured}".encode("utf-8")).hexdigest()[:16]
+            for label in labels:
+                self.assertTrue(label.startswith(f"{run_prefix}-refresh-"))
+                self.assertIn(digest, label)
+                self.assertLessEqual(len(label), SUBAGENT_NAME_MAX_LENGTH)
+
+    @async_test
     async def test_two_runs_of_one_machine_do_not_collide_on_child_names(self) -> None:
         # M1: machine child names are supervisor-global across runs — a
         # prior run's settled children stay registered for the run's life

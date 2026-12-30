@@ -515,10 +515,58 @@ class VerifyChallengeApiUnitTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "1–2 words"):
                 asyncio.run(rlm.verify.challenge("spec", name="Review the UI", wait=False))
+            with self.assertRaisesRegex(ValueError, "balance brackets"):
+                asyncio.run(rlm.verify.challenge("spec", name="Review (unfinished", wait=False))
             host.assert_not_awaited()
             asyncio.run(rlm.verify.challenge("spec", obligation="review the ui", wait=False))
             self.assertEqual(host.await_args.args[1]["obligationId"], "review the ui")
             self.assertEqual(spawn.await_args.kwargs["name"], handle.name)
+
+    def test_generated_challenge_labels_pass_spawn_admission(self) -> None:
+        obligations = (
+            "refresh-token (reconnect)",
+            'retest ["' + "x" * 30 + '"]',
+            "review “" + "x" * 30 + "”",
+            "...",
+            "…",
+            "review the ui",
+            "review (docs)",
+        )
+        begins: list[dict] = []
+        admitted: list[str] = []
+
+        async def request(kind: str, payload: dict) -> dict:
+            if kind == "verify_challenge_begin":
+                begins.append(payload)
+                return {"challengeRuns": len(begins)}
+            self.assertEqual(kind, "rlm.run")
+            label = payload["kwargs"]["name"]
+            admitted.append(label)
+            return {
+                "rlm_child_id": f"sub-{len(admitted)}", "name": label,
+                "session_dir": "/tmp", "model": "test/model",
+            }
+
+        async def exercise() -> None:
+            for run_num, obligation in enumerate(obligations, 1):
+                with self.subTest(obligation=obligation):
+                    result = await rlm.verify.challenge(
+                        "spec", obligation=obligation, wait=False, override_limit=True,
+                    )
+                    self.assertEqual(result["name"], admitted[-1])
+                    self.assertEqual(result["challenge_runs"], run_num)
+                    self.assertEqual(begins[-1]["obligationId"], obligation)
+                    self.assertTrue(result["name"].endswith(f"-{run_num}"))
+
+        with patch.object(rlm, "host_request", new=request):
+            asyncio.run(exercise())
+
+        self.assertIn("refresh-token", admitted[0])
+        self.assertEqual(admitted[3], "verify-check-4")
+        self.assertEqual(admitted[4], "verify-check-5")
+        self.assertEqual(admitted[5], "verify-review-the-ui-6")
+        self.assertEqual(admitted[6], "verify-review-(docs)-7")
+        self.assertEqual(len(set(admitted)), len(obligations))
 
     def test_challenge_without_artifacts_is_clean_room_contract_review(self) -> None:
         fake_handle = SimpleNamespace(name="verify-check-1", rlm_child_id="sub-123", model="test/model")
