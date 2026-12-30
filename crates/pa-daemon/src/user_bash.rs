@@ -16,6 +16,9 @@ use tokio_util::sync::CancellationToken;
 use crate::protocol::{response_failure, response_success, DaemonResponse};
 use crate::worker::Worker;
 
+#[cfg(unix)]
+mod observations;
+
 /// How long a run still reads output after its shell exits (TS `EXIT_STDIO_GRACE_MS`): a
 /// background process holding the inherited pipes must not hold the run open.
 const EXIT_STDIO_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
@@ -235,22 +238,17 @@ impl Worker {
         let work_notify = Arc::clone(&self.work_notify);
         let command = command.to_string();
         let agent_dir = self.config.agent_dir.clone();
+        #[cfg(unix)]
+        let discover = ShellLaunch::discovery_allowed(payload);
         tokio::spawn(async move {
-            let cwd = {
-                let core = core.lock().unwrap();
-                core.cwd.clone()
-            };
-            let settings = {
-                let core = core.lock().unwrap();
-                pa_core::settings::SettingsManager::create(&core.cwd, &agent_dir)
-            };
-            let prefix = settings.settings().shell_command_prefix.clone();
-            let shell_path = settings.settings().shell_path.clone();
             let end = run_bash(RunBash {
                 command: &command,
-                cwd: &cwd,
-                prefix: prefix.as_deref(),
-                shell_path: shell_path.as_deref(),
+                launch: ShellLaunch::capture(
+                    &core,
+                    &agent_dir,
+                    #[cfg(unix)]
+                    discover,
+                ),
                 cancellation: &cancellation,
                 on_chunk: Some((Arc::clone(&core), Arc::clone(&events))),
             })
@@ -356,17 +354,12 @@ impl Worker {
                 None,
             );
         };
-        let (cwd, prefix, shell_path) = {
-            let core = self.core.lock().unwrap();
-            let settings =
-                pa_core::settings::SettingsManager::create(&core.cwd, &self.config.agent_dir);
-            let settings = settings.settings();
-            (
-                core.cwd.clone(),
-                settings.shell_command_prefix.clone(),
-                settings.shell_path.clone(),
-            )
-        };
+        let launch = ShellLaunch::capture(
+            &self.core,
+            &self.config.agent_dir,
+            #[cfg(unix)]
+            ShellLaunch::discovery_allowed(payload),
+        );
         let command = command.to_string();
         // The awaited run counts toward `isBashRunning` without
         // blocking a streamed user bash. The admission re-checks the
@@ -381,9 +374,7 @@ impl Worker {
         };
         let end = run_bash(RunBash {
             command: &command,
-            cwd: &cwd,
-            prefix: prefix.as_deref(),
-            shell_path: shell_path.as_deref(),
+            launch,
             cancellation: &awaited.cancellation,
             // The awaited path emits nothing (TS passes no `onChunk`).
             on_chunk: None,
@@ -484,13 +475,56 @@ struct BashEnd {
     error_message: Option<String>,
 }
 
+/// Snapshot the session and its cwd together, without holding the session
+/// mutex across settings or registry I/O.
+struct ShellLaunch {
+    cwd: String,
+    prefix: Option<String>,
+    shell_path: Option<String>,
+    #[cfg(unix)]
+    project: Option<observations::Project>,
+}
+
+impl ShellLaunch {
+    #[cfg(unix)]
+    fn discovery_allowed(payload: &Value) -> bool {
+        matches!(payload.get("transient"), None | Some(Value::Bool(false)))
+    }
+
+    fn capture(
+        core: &std::sync::Mutex<crate::worker::SessionCore>,
+        agent_dir: &std::path::Path,
+        #[cfg(unix)] discover: bool,
+    ) -> Self {
+        let core = core.lock().unwrap();
+        let cwd = core.cwd.clone();
+        #[cfg(unix)]
+        let project = core
+            .store
+            .as_ref()
+            .filter(|store| discover && store.path.is_absolute())
+            .map(|store| observations::Project {
+                agent: agent_dir.to_owned(),
+                session: store.session_id().to_owned(),
+                cwd: std::path::PathBuf::from(&cwd),
+            });
+        drop(core);
+        let settings = pa_core::settings::SettingsManager::create(&cwd, agent_dir);
+        Self {
+            cwd,
+            prefix: settings.settings().shell_command_prefix.clone(),
+            shell_path: settings.settings().shell_path.clone(),
+            #[cfg(unix)]
+            project,
+        }
+    }
+}
+
 /// One process run (TS `executeBashWithOperations` over the local bash
 /// operations): the streaming window, the spill, and the tail truncation.
 struct RunBash<'a> {
     command: &'a str,
-    cwd: &'a str,
-    prefix: Option<&'a str>,
-    shell_path: Option<&'a str>,
+    launch: ShellLaunch,
     cancellation: &'a CancellationToken,
     /// The streaming emit target for each sanitized chunk; `None` on
     /// the awaited path, which emits nothing.
@@ -560,7 +594,12 @@ impl OutputStream {
 }
 
 async fn run_bash(run: RunBash<'_>) -> BashEnd {
-    let resolved = match run.prefix.filter(|prefix| !prefix.is_empty()) {
+    let resolved = match run
+        .launch
+        .prefix
+        .as_deref()
+        .filter(|prefix| !prefix.is_empty())
+    {
         Some(prefix) => format!("{prefix}\n{}", run.command),
         None => run.command.to_string(),
     };
@@ -572,14 +611,14 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         full_output_path: None,
         error_message: Some(message),
     };
-    if !std::path::Path::new(run.cwd).exists() {
+    let cwd = &run.launch.cwd;
+    if !std::path::Path::new(cwd).exists() {
         // TS local operations reject before spawning.
         return spawn_failure(format!(
-            "Working directory does not exist: {}\nCannot execute bash commands.",
-            run.cwd
+            "Working directory does not exist: {cwd}\nCannot execute bash commands."
         ));
     }
-    let shell = match pa_core::platform::shell::get_shell_config(run.shell_path) {
+    let shell = match pa_core::platform::shell::get_shell_config(run.launch.shell_path.as_deref()) {
         Ok(shell) => shell,
         Err(error) => return spawn_failure(error.to_string()),
     };
@@ -587,7 +626,7 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     command
         .args(&shell.args)
         .arg(&resolved)
-        .current_dir(run.cwd)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -596,9 +635,17 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
     // `taskkill /T`.
     #[cfg(unix)]
     pa_core::platform::process::set_new_process_group(command.as_std_mut());
+    #[cfg(unix)]
+    let observation = observations::begin(run.launch.project).await;
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return spawn_failure(error.to_string()),
+        Err(error) => {
+            #[cfg(unix)]
+            if let Some(job) = observation {
+                job.settle(observations::Outcome::Interrupted).await;
+            }
+            return spawn_failure(error.to_string());
+        }
     };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -687,6 +734,16 @@ async fn run_bash(run: RunBash<'_>) -> BashEnd {
         .and_then(|status| pa_core::platform::process::normalized_exit_code(&status))
         .map(i64::from);
     let cancelled = run.cancellation.is_cancelled();
+    #[cfg(unix)]
+    if let Some(job) = observation {
+        // Even success does not prove the absence of a detached writer.
+        let outcome = if !cancelled && exit_code == Some(0) {
+            observations::Outcome::Retained
+        } else {
+            observations::Outcome::Interrupted
+        };
+        job.settle(outcome).await;
+    }
     // The pumps are dropped, so this is the last reference; a poisoned
     // lock (a reader panicked) keeps whatever it collected.
     let mut stream = match Arc::try_unwrap(stream) {
@@ -953,9 +1010,21 @@ mod tests {
     use std::sync::Arc;
 
     async fn created_worker(cwd: &std::path::Path) -> Arc<Worker> {
-        std::fs::create_dir_all(cwd).unwrap();
         let dir = std::env::temp_dir().join(format!("pa-worker-bash-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        worker_in(cwd, &dir, /*no_session*/ true).await
+    }
+
+    async fn worker_in(
+        cwd: &std::path::Path,
+        dir: &std::path::Path,
+        no_session: bool,
+    ) -> Arc<Worker> {
+        std::fs::create_dir_all(cwd).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let session_dir = dir.join("agent/sessions");
+        if !no_session {
+            pa_core::platform::perms::create_dir_all_private(&session_dir).unwrap();
+        }
         let config = crate::worker::WorkerConfig {
             socket_path: dir.join("worker.sock"),
             supervisor_socket_path: std::path::PathBuf::new(),
@@ -971,7 +1040,10 @@ mod tests {
         let created = worker
             .dispatch(
                 "create",
-                &json!({ "noSession": true, "cwd": cwd.to_string_lossy(), "name": "bash" }),
+                &json!({
+                    "noSession": no_session, "sessionDir": session_dir,
+                    "cwd": cwd.to_string_lossy(), "name": "bash",
+                }),
             )
             .await;
         assert!(created.success, "create failed: {created:?}");
@@ -999,6 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn execute_bash_and_wait_matches_the_ts_result_shape() {
         let cwd = tempfile::tempdir().expect("tempdir");
+        std::fs::write(cwd.path().join("Cargo.toml"), "").unwrap();
         let worker = created_worker(cwd.path()).await;
         let response = worker
             .dispatch(
@@ -1007,6 +1080,7 @@ mod tests {
             )
             .await;
         assert!(response.success, "failed: {response:?}");
+        assert!(!worker.config.agent_dir.join("build-outputs").exists());
         let data = response.data.expect("data");
         assert_eq!(data["output"], json!("hello\n"));
         assert_eq!(data["exitCode"], json!(0));
@@ -1044,6 +1118,88 @@ mod tests {
             response.error.as_deref(),
             Some("execute_bash_and_wait requires a command")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn saved_shells_publish_before_launch_and_keep_only_the_latest_job() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let agent = dir.path().join("agent");
+        let worker = worker_in(&cwd, dir.path(), /*no_session*/ false).await;
+        std::fs::write(cwd.join("Cargo.toml"), "").unwrap();
+        let session = worker
+            .core
+            .lock()
+            .unwrap()
+            .store
+            .as_ref()
+            .unwrap()
+            .session_id()
+            .to_owned();
+        let project = cwd.canonicalize().unwrap();
+        let info = project.metadata().unwrap();
+        let key = crate::paths::hash_key(&format!("{session}\0{}", project.display()), 64);
+        let bucket = agent.join("build-outputs/v2/observed");
+        let path = bucket.join(format!("{key}.json"));
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+
+        // The command itself sees the running row, not a retrospective hint.
+        let response = worker
+            .dispatch(
+                "execute_bash_and_wait",
+                &json!({
+                    "activeSessionId": "bash-session",
+                    "command": "cat ../agent/build-outputs/v2/observed/*.json",
+                }),
+            )
+            .await;
+        let result = response.data.unwrap();
+        let running: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
+        assert!(running["updatedAt"].as_u64().unwrap() > 0);
+        let id = running["jobId"].as_str().unwrap();
+        assert!(
+            id.len() == 32
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        let pid = std::process::id();
+        assert_eq!(
+            running,
+            json!({
+                "version": 2, "jobId": id, "session": session,
+                "project": project, "path": project, "device": info.dev(), "inode": info.ino(),
+                "kind": "project", "state": "running", "updatedAt": running["updatedAt"],
+                "pid": pid, "processStart": crate::lease::get_process_start_id(pid),
+            })
+        );
+        let retained = read();
+        assert_eq!(retained["jobId"], id);
+        assert_eq!(retained["state"], "retained");
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(bucket.metadata().unwrap().mode() & 0o777, 0o700);
+
+        let mut events = worker.events.subscribe();
+        let response = worker
+            .dispatch(
+                "execute_bash",
+                &json!({
+                    "activeSessionId": "bash-session", "command": "exit 4",
+                }),
+            )
+            .await;
+        assert!(response.success);
+        assert_eq!(
+            next_session_event(&mut events, "bash_end").await["exitCode"],
+            4
+        );
+        let interrupted = read();
+        assert_ne!(interrupted["jobId"], id);
+        assert_eq!(interrupted["state"], "interrupted");
+        assert_eq!(bucket.read_dir().unwrap().count(), 1);
     }
 
     /// Multi-byte characters that straddle a pipe read decode intact: a per-read decode replaced
@@ -1430,8 +1586,10 @@ mod tests {
 
     #[tokio::test]
     async fn transient_execute_bash_records_nothing() {
-        let cwd = tempfile::tempdir().expect("tempdir");
-        let worker = created_worker(cwd.path()).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().join("project");
+        let worker = worker_in(&cwd, dir.path(), /*no_session*/ false).await;
+        std::fs::write(cwd.join("Cargo.toml"), "").unwrap();
         let response = worker
             .dispatch(
                 "execute_bash",
@@ -1461,6 +1619,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert_eq!(bash_rows(&worker).len(), 0, "transient runs record nothing");
+        assert!(!worker.config.agent_dir.join("build-outputs").exists());
     }
 
     #[tokio::test]

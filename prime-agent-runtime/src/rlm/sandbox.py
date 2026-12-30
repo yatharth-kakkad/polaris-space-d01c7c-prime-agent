@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -27,11 +28,14 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from . import file_guard
 from .bash import _child_env, _pid_alive, _shell, _signal_group
+from .cleanup import note_project, writer_fds
+from .observations import record
 
 _EXCLUDE = frozenset({
     "target", "node_modules", ".venv", "venv", "__pycache__", ".git", ".pytest_cache",
@@ -56,6 +60,27 @@ class Sandbox:
     sandbox_dir: str
     _state: Path = field(repr=False)
     _baseline: _Manifest = field(repr=False)
+    _job: tuple[file_guard._TempOwner, str] | None = field(default=None, repr=False, compare=False)
+
+    def _observe(self, state: str, *, part: Literal["root", "workspace", "both"] = "both") -> None:
+        if self._job is None:
+            return
+        owner, job_id = self._job
+        if owner != file_guard._temp_owner():
+            return
+        # A replaced state directory must not redirect the workspace hint.
+        try:
+            if (self._state.parent.resolve(strict=True) != self._state.parent
+                    or not stat.S_ISDIR(self._state.lstat().st_mode)):
+                return
+        except (OSError, RuntimeError, ValueError):
+            return
+        project = Path(self.repo_root or self.source_dir)
+        if part in ("root", "both"):
+            record(self._state, project=project, kind="sandbox", state=state, job_id=job_id)
+        if part in ("workspace", "both"):
+            record(self._state / "workspace", project=project, kind="worktree" if self.repo_root else "sandbox",
+                   state=state, job_id=job_id)
 
     def diff(self) -> dict[str, Any]:
         return diff(self)
@@ -283,7 +308,13 @@ def _dispose(state: Path, repo: Path | None) -> None:
 
 
 def _dispose_sandbox(sb: Sandbox) -> None:
-    _dispose(sb._state, Path(sb.repo_root) if sb.repo_root else None)
+    sb._observe("finished")
+    try:
+        _dispose(sb._state, Path(sb.repo_root) if sb.repo_root else None)
+    finally:
+        # Git can refuse removal and rmtree can leave partial state. Only
+        # surviving directories can update their discovery records.
+        sb._observe("retained")
 
 
 def _forget(sb: Sandbox) -> None:
@@ -327,10 +358,14 @@ def cleanup_all() -> None:
 
 def _cleanup_at_exit() -> None:
     for sb in list_sandboxes():
-        if sb.sandbox_id not in _child_sandboxes.values() and _reap_worktree(sb._state):
-            with suppress(OSError):  # another sandbox or kernel still owns the parent
-                sb._state.parent.rmdir()
-                sb._state.parent.parent.rmdir()
+        if sb.sandbox_id not in _child_sandboxes.values():
+            sb._observe("finished")
+            if _reap_worktree(sb._state):
+                with suppress(OSError):  # another sandbox or kernel still owns the parent
+                    sb._state.parent.rmdir()
+                    sb._state.parent.parent.rmdir()
+                continue
+        sb._observe("retained")
 
 
 atexit.register(_cleanup_at_exit)
@@ -527,6 +562,7 @@ def _prepare(
     include_local_changes: bool = True,
 ) -> Sandbox:
     global _swept
+    owner = file_guard._temp_owner()
     source = Path(source_dir or os.getcwd()).expanduser().resolve(strict=True)
     if not source.is_dir():
         raise NotADirectoryError(source)
@@ -541,21 +577,29 @@ def _prepare(
     root = _sandbox_root()
     if root.is_relative_to(repo or source):
         raise ValueError("The temporary sandbox root must be outside the source project")
+    job = (owner, secrets.token_hex(16)) if owner is not None else None
     pid_dir = root / f"owner-{os.getpid()}"
     with _directory_lock:
         root.mkdir(mode=0o700, exist_ok=True)
         if pid_dir.is_symlink():
             raise RuntimeError(f"Unsafe sandbox directory: {pid_dir}")
         pid_dir.mkdir(mode=0o700, exist_ok=True)
-        state = Path(tempfile.mkdtemp(prefix="sb-", dir=pid_dir))
+        # This root has a sandbox job, not a second generic tempfile job.
+        with file_guard.suppress():
+            state = Path(tempfile.mkdtemp(prefix="sb-", dir=pid_dir))
         first = _swept != pid_dir
         _swept = pid_dir
     work = state / "workspace"
     rel = source.relative_to(repo or source)
+    sb = Sandbox(
+        sandbox_id=state.name, label=label, kind="git_worktree" if repo else "copy",
+        source_dir=str(source), repo_root=str(repo) if repo else None,
+        rel_subdir=str(rel), sandbox_dir=str(work / rel), _state=state, _baseline={}, _job=job,
+    )
     try:
+        sb._observe("running", part="root")
         if first:
             sweep_orphans()
-        baseline: _Manifest = {}
         if repo is not None:
             # Named sandboxes may already be handed to a child before attach_child runs.
             _checkout(repo, work, include_local_changes=include_local_changes, disposable=label is None)
@@ -563,16 +607,12 @@ def _prepare(
                 raise RuntimeError("The sandbox working directory crosses a symlink")
             (work / rel).mkdir(parents=True, exist_ok=True)
         else:
-            baseline = _copy_baseline(source, work)
+            sb = replace(sb, _baseline=_copy_baseline(source, work))
+        sb._observe("running", part="workspace")
         # Tag the durable source, not a soon-to-disappear child checkout.
-        from .cleanup import note_project
         note_project(str(repo or source))
-        sb = Sandbox(
-            sandbox_id=state.name, label=label, kind="git_worktree" if repo else "copy",
-            source_dir=str(source), repo_root=str(repo) if repo else None,
-            rel_subdir=str(rel), sandbox_dir=str(work / rel), _state=state, _baseline=baseline,
-        )
     except BaseException:
+        sb._observe("interrupted")
         # Before Git has registered a checkout there is only private setup state.
         _dispose(state, repo if (work / ".git").exists() else None)
         raise
@@ -693,17 +733,23 @@ def _apply_copy(sb: Sandbox, files: list[str]) -> None:
 def apply(sandbox_or_id: Sandbox | str, *, cleanup_after: bool = True) -> dict[str, Any]:
     """Install child edits without staging them. On conflicts, retain the sandbox."""
     sb = _resolve(sandbox_or_id)
-    files, patch = _delta(sb)
-    if sb.repo_root is None:
-        _apply_copy(sb, files)
-    elif patch:
-        # --binary includes additions, so one checked application covers new
-        # files as well as edits and deletions, without a second copy phase.
-        repo = Path(sb.repo_root)
-        _git(repo, "apply", "--check", "--whitespace=nowarn", data=patch)
-        _git(repo, "apply", "--whitespace=nowarn", data=patch)
+    try:
+        files, patch = _delta(sb)
+        if sb.repo_root is None:
+            _apply_copy(sb, files)
+        elif patch:
+            # --binary includes additions, so one checked application covers new
+            # files as well as edits and deletions, without a second copy phase.
+            repo = Path(sb.repo_root)
+            _git(repo, "apply", "--check", "--whitespace=nowarn", data=patch)
+            _git(repo, "apply", "--whitespace=nowarn", data=patch)
+    except BaseException:
+        sb._observe("retained")
+        raise
     if cleanup_after:
         cleanup(sb)
+    else:
+        sb._observe("retained")
     return {"applied": True, "changed_files": files}
 
 
@@ -713,11 +759,12 @@ async def _run_check(cwd: str, check_cmd: str, *, timeout_s: float = 120.0) -> d
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError("timeout_s must be positive and finite")
     start = time.monotonic()
-    proc = await asyncio.create_subprocess_exec(
-        _shell(), "-c", f"set -o pipefail\n{check_cmd}", cwd=cwd, env=_env(),
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, start_new_session=True,
-    )
+    with writer_fds() as fds:
+        proc = await asyncio.create_subprocess_exec(
+            _shell(), "-c", f"set -o pipefail\n{check_cmd}", cwd=cwd, env=_env(), pass_fds=fds,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+        )
     tail = bytearray()
 
     async def drain() -> None:

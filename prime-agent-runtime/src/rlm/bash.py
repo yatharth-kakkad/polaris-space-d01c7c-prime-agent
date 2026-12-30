@@ -24,13 +24,14 @@ import uuid
 import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Generator
+from contextlib import AbstractContextManager
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, NoReturn, cast
 
-from . import _winjob, file_guard
-from .cleanup import note_project, watch_cargo
+from . import _winjob, cleanup, file_guard, observations
 from .inbox_lifecycle import NoticeLifecycle
 from .verify import _in_probe, _track_shell
 
@@ -355,6 +356,7 @@ import os, selectors, signal, subprocess, sys, threading, time
 from collections import deque
 
 shell, script, head_cap_s, tail_cap_s, out_path, rc_path = sys.argv[1:7]
+writers = tuple(map(int, sys.argv[7:]))
 head_cap = int(head_cap_s)
 tail_cap = int(tail_cap_s)
 cap = head_cap + tail_cap
@@ -390,6 +392,7 @@ try:
         stdout=w_fd,
         stderr=w_fd,
         close_fds=True,
+        pass_fds=writers,
         preexec_fn=_restore_signals,
     )
 except BaseException:
@@ -834,6 +837,13 @@ class BashHandle:
     _rg_configured: bool | None = None
     _pending_probe: str | None = None
     _explicit_probe: tuple[str, str] | None = None
+    _discovery: observations.Job | None = None
+    _managed: AbstractContextManager[Path] | None = None
+    _writer_lease: AbstractContextManager[tuple[int, ...]] | None = None
+    _writer_interrupted = False
+    _writer_ack = False
+    _completion_cwd: str | None = None
+    _gate_opened = False
 
     def __init__(self, command: str, *, stall_timeout_s: float | None = None) -> None:
         self.command = command
@@ -880,6 +890,8 @@ class BashHandle:
         self._job: int | None = None
         self._completion_marker: bytes | None = None
         self._launch_command = _with_prefix(command)
+        env = _child_env()
+        needs_output = _needs_build_output(self._launch_command, env, persistent=False)
         status_write = -1
         if _IS_POSIX:
             # Full-duplex status channel: the child end rides in as stdin (fd 0)
@@ -903,11 +915,6 @@ class BashHandle:
             self._completion_marker = (
                 _COMPLETION_PREFIX + completion_token.encode("ascii") + _COMPLETION_SUFFIX
             )
-            script = _status_script(
-                self._launch_command,
-                completion_token[:token_midpoint],
-                completion_token[token_midpoint:],
-            )
         else:
             # Windows lacks a foreground-status channel, so its exit drain stays best-effort.
             script = self._launch_command
@@ -920,10 +927,35 @@ class BashHandle:
         try:
             self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
             if _IS_POSIX:
-                env = _child_env()
-                self._cargo_finished = watch_cargo(self._launch_cwd, env, self._launch_command)
+                data = None
+                if needs_output:
+                    managed = cleanup._scratch("Shell build output", scope="job")
+                    data = managed.__enter__()
+                    self._managed = managed
+                self._cargo_cwd = observations.cargo_cwd(self._launch_cwd, self._launch_command, env)
+                self._cargo_finished = (
+                    cleanup.watch_cargo(self._cargo_cwd, env, self._launch_command, self._activity_id)
+                    if self._cargo_cwd else None
+                )
+                self._discovery = observations.start(
+                    self._launch_cwd, self._launch_command, env, data.parent.name if data else self._activity_id,
+                )
+                if data is not None:
+                    env["PRIME_BUILD_OUT"] = str(data)
+                script = _status_script(
+                    self._launch_command,
+                    completion_token[:token_midpoint],
+                    completion_token[token_midpoint:],
+                    report_cwd=self._discovery is not None and self._discovery.report_cwd,
+                    managed=data is not None,
+                )
                 if not any(env.get(k) for k in ("BASH_ENV", "ENV", "BASH_FUNC_rg%%")):
                     self._rg_configured = bool(env.get("RIPGREP_CONFIG_PATH"))
+                # Keep the kernel's copies through reap, even when exec'd tools
+                # close all inherited descriptors before their first write.
+                lease = cleanup.writer_fds(data)
+                writers = lease.__enter__()
+                self._writer_lease = lease
                 self._proc = subprocess.Popen(
                     [_shell(), "-c", script],
                     cwd=self._launch_cwd,
@@ -932,12 +964,14 @@ class BashHandle:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                     stdin=status_write,
+                    pass_fds=writers,
                 )
             else:
                 self._proc = _winjob.spawn_in_job(
-                    self._job, [_shell(), "-c", script], cwd=self._launch_cwd, env=_child_env()
+                    self._job, [_shell(), "-c", script], cwd=self._launch_cwd, env=env
                 )
         except BaseException:
+            self._finish_build(completed=False)
             for fd in (self._status_read, self._wake_read, self._wake_write):
                 if fd >= 0:
                     os.close(fd)
@@ -953,7 +987,11 @@ class BashHandle:
         with _live_lock:
             _live_handles.add(self)
             _activity_handles[self._activity_id] = self
-        enrolled = _record_journal(self._pid, active=True)
+        try:
+            enrolled = _record_journal(self._pid, active=True)
+        except BaseException:
+            self._abort_spawn()
+            raise
         if not enrolled:
             # Fail closed: a configured journal that cannot enroll the pid must
             # not let the command run (the host reaper would never see it).
@@ -967,7 +1005,7 @@ class BashHandle:
             # command until this byte arrives. A failed write means the child
             # already died; the status/EOF paths report that normally.
             try:
-                os.write(self._status_read, b"\n")
+                self._gate_opened = os.write(self._status_read, b"\n") == 1
             except OSError:
                 pass
         else:
@@ -977,9 +1015,13 @@ class BashHandle:
             if not cast("_winjob.JobProcess", self._proc).resume():
                 self._abort_spawn()
                 raise RuntimeError("bash(): Windows job containment could not be established")
-        threading.Thread(target=self._pump, daemon=True).start()
-        threading.Thread(target=self._report, daemon=True).start()
-        threading.Thread(target=self._watch, daemon=True).start()
+        try:
+            threading.Thread(target=self._pump, daemon=True).start()
+            threading.Thread(target=self._report, daemon=True).start()
+            threading.Thread(target=self._watch, daemon=True).start()
+        except BaseException:
+            self._finish_build(completed=False)
+            raise
         self._schedule_background_completion_notice()
         self._schedule_stall_watcher()
 
@@ -1407,6 +1449,9 @@ class BashHandle:
             if self._reaped:
                 return
             delivered = _deliver_signal_group(self._pid, sig)
+            if delivered and sig != 0 and sig not in _NON_TERMINATING_SIGNALS:
+                # Even a stop after the foreground result can interrupt a writer.
+                self._writer_interrupted = True
             if (
                 delivered
                 and sig != 0
@@ -1427,6 +1472,8 @@ class BashHandle:
             if self._reaped:
                 return
             delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+            if delivered:
+                self._writer_interrupted = True
             if (
                 delivered
                 and not already_exited
@@ -1550,11 +1597,39 @@ class BashHandle:
                 self._drain_grace()
             self._finalize(status, output)
 
+    def _finish_build(self, *, completed: bool, success: bool = False) -> None:
+        # Only the watcher can commit a successful exit. On any uncertain
+        # launch or stop tell scratch to block, without changing the shell rc.
+        lease, self._writer_lease = self._writer_lease, None
+        if lease is not None:
+            try:
+                lease.__exit__(None, None, None)
+            except OSError:
+                completed = False
+        managed, self._managed = self._managed, None
+        if managed is not None:
+            try:
+                if completed and success and self._writer_ack:
+                    managed.__exit__(None, None, None)
+                else:
+                    managed.__exit__(RuntimeError, RuntimeError("unfinished shell build"), None)
+            except Exception:
+                # scratch records the hold (e.g. an inherited writer lease).
+                completed = False
+        if self._discovery is not None:
+            # A normally reaped nonzero exit ends discovery, not cleanup consent.
+            self._discovery.publish("finished" if completed else "interrupted", cwd=self._completion_cwd)
+            self._discovery = None
+
     def _watch(self) -> None:
         # Observe shell death independently of the status socket: an early
         # `exit`/`exec`/`set -e`/fatal signal skips `printf`, and background
         # children can hold the socket open past the shell's lifetime.
-        exit_code = self._proc.wait()
+        try:
+            exit_code = self._proc.wait()
+        except BaseException:
+            self._finish_build(completed=False)
+            raise
         if self._wake_write >= 0:
             # Unblock _read_status: background children can hold the status socket
             # open past the shell's lifetime via bash's saved-fd duplicate.
@@ -1577,8 +1652,27 @@ class BashHandle:
                 # Reaped: pid fallbacks are gone, so the handle may finally close.
                 cast("_winjob.JobProcess", self._proc).close()
         # Only the actual shell exit counts, not a foreground result or a bounded await.
-        if _IS_POSIX and reaped and self._cargo_finished is not None and exit_code >= 0 and not self._stop_requested:
-            self._cargo_finished()
+        if _IS_POSIX:
+            if self._managed is not None:
+                # A background status can arrive well before the writer ack.
+                # After wait() any ack is already buffered; never wait for EOF
+                # from a descendant that inherited a copy of the socket.
+                try:
+                    if delivered is not None and not self._writer_ack:
+                        os.set_blocking(self._status_read, False)
+                        self._writer_ack = os.read(self._status_read, 1) == b"!"
+                except OSError:
+                    self._writer_ack = False
+                finally:
+                    os.close(self._status_read)
+            with self._callback_lock:
+                completed = reaped and self._gate_opened and not self._writer_interrupted and exit_code >= 0
+            self._finish_build(completed=completed, success=exit_code == 0 and delivered in (None, 0))
+            if (
+                completed and self._cargo_finished is not None
+                and self._cargo_cwd in (self._launch_cwd, self._completion_cwd)
+            ):
+                self._cargo_finished()
         if needs_finalize:
             if not _IS_POSIX:
                 # All job members are now terminated; drain final pipe bytes
@@ -1640,12 +1734,9 @@ class BashHandle:
                 job, self._job = self._job, None
                 _winjob.close(job)
             return delivered or _taskkill_tree(self._pid)
-        try:
-            os.killpg(self._pid, 0)
-        except ProcessLookupError:
+        if not self._group_alive():
             return True  # group already gone
-        except PermissionError:
-            pass
+        self._writer_interrupted = True
         return _signal_group(self._pid, signal.SIGKILL)
 
     def _read_status(self) -> int | None:
@@ -1657,6 +1748,8 @@ class BashHandle:
             with selectors.DefaultSelector() as sel:
                 sel.register(self._status_read, selectors.EVENT_READ)
                 sel.register(self._wake_read, selectors.EVENT_READ)
+                reading_cwd = self._discovery is not None and self._discovery.report_cwd
+                cwd = b""
                 line = b""
                 while b"\n" not in line:
                     ready = {key.fd for key, _ in sel.select()}
@@ -1667,12 +1760,29 @@ class BashHandle:
                     chunk = os.read(self._status_read, 64)
                     if not chunk:
                         break  # EOF without a full status line
+                    if reading_cwd:
+                        # Paths can contain newlines but never NUL. Drain an
+                        # overlong path without losing a background status.
+                        prefix, separator, chunk = chunk.partition(b"\0")
+                        if len(cwd) <= 4097:
+                            cwd += prefix
+                        reading_cwd = not separator
                     line += chunk
-            return int(line)
+            if not reading_cwd and len(cwd) <= 4097 and cwd.startswith(b"/") and cwd.endswith(b"\n"):
+                self._completion_cwd = os.fsdecode(cwd[:-1])
+            # A fast managed job can send the writer ack in the same read as
+            # its foreground status, or with no status when it has no jobs.
+            ack = self._managed is not None and line.endswith(b"!")
+            if ack:
+                line = line[:-1]
+            status = int(line) if line else None
+            self._writer_ack = ack
+            return status
         except (OSError, ValueError):
             return None
         finally:
-            os.close(self._status_read)
+            if self._managed is None:
+                os.close(self._status_read)
             os.close(self._wake_read)
 
     def _drain_grace(self) -> None:
@@ -2080,6 +2190,7 @@ class BashHandle:
         # Enrollment or containment failed before the gate opened (POSIX) or
         # while the child is still suspended, before resume (Windows): kill
         # the child and unwind the handle before threads start.
+        self._finish_build(completed=False)
         if _IS_POSIX:
             for fd in (self._status_read, self._wake_read, self._wake_write):
                 if fd >= 0:
@@ -2352,9 +2463,11 @@ class PersistentBashHandle(BashHandle):
         running: bool = True,
         *,
         stall_timeout_s: float | None = None,
+        discovery: observations.Job | None = None,
     ) -> None:
         self.command = command
         self._activity_id = shell_id
+        self._discovery = discovery
         completion_context = _current_cell_completion_context()
         self._creating_cell_finished = completion_context[0] if completion_context else None
         self._creating_cell_task_ref = (
@@ -2434,6 +2547,8 @@ class PersistentBashHandle(BashHandle):
                 with self._callback_lock:
                     if not self._reaped:
                         delivered = _deliver_signal_group(self._pid, signal.SIGKILL)
+                        if delivered:
+                            self._writer_interrupted = True
                         if (
                             delivered
                             and not already_exited
@@ -2467,6 +2582,8 @@ class PersistentBashHandle(BashHandle):
         # A dead leader's group can still contain the shell's children. A live
         # recycled pid instead names a stranger's group and must not be signalled.
         with self._kill_lock:
+            if self._discovery is not None and self._group_alive():
+                self._writer_interrupted = True
             reaped = _reap_persistent_group(
                 self._pid, self._start_id, leader_exit_witnessed=self._proc is not None or running
             )
@@ -2477,6 +2594,9 @@ class PersistentBashHandle(BashHandle):
             self._completion_error = error
         if self._completion_error is None and reaped:
             _remove_shell_files(self._home, self._activity_id)
+        self._finish_build(completed=(
+            reaped and rc_recorded and exit_code >= 0 and not self._writer_interrupted and self._completion_error is None
+        ))
         # Failed I/O must settle waiters too, without losing the recoverable files.
         self._finalize(
             exit_code,
@@ -2668,7 +2788,7 @@ def bash(
             }
         }
     )
-    note_project(handle._launch_cwd)
+    cleanup.note_project(handle._launch_cwd)
     return handle
 
 
@@ -2698,6 +2818,19 @@ def _with_prefix(command: str) -> str:
     return f"{prefix}\n{command}" if prefix else command
 
 
+def _needs_build_output(command: str, env: dict[str, str], *, persistent: bool) -> bool:
+    if env.get("PRIME_BUILD_OUT") or not observations.uses_build_output(command):
+        return False  # a caller-supplied directory is discovery only
+    if "PRIME_BUILD_OUT" in env:
+        raise RuntimeError("bash(): PRIME_BUILD_OUT is empty; supply a directory or unset it")
+    if persistent or not _IS_POSIX or not env.get("RLM_SESSION_ID"):
+        raise RuntimeError(
+            "bash(): automatic PRIME_BUILD_OUT requires a saved, non-persistent POSIX shell; "
+            "otherwise supply a nonempty directory"
+        )
+    return True
+
+
 def _fence_printf() -> str:
     # `\command -p printf` defeats alias expansion but not a user-defined shell
     # function named `command`, which would swallow both fence frames and leave
@@ -2710,12 +2843,60 @@ def _fence_printf() -> str:
     return "\\command -p printf"
 
 
-def _status_script(command: str, completion_a: str, completion_b: str) -> str:
-    # Closed control fds preserve background behavior; supported shells atomically write the frame.
-    # Only report foreground status early and block in `wait` when the shell actually has
-    # background jobs; otherwise exit directly so `_watch()` reaps and sets `_reaped = True`
-    # before finalizing, ensuring `handle.running` is already False when `await handle` returns.
+def _status_script(
+    command: str, completion_a: str, completion_b: str, *, report_cwd: bool = False, managed: bool = False,
+) -> str:
+    # Only publish an early status for actual background jobs. Otherwise the
+    # watcher finalizes after reap, so handle.running is false on return.
     emit = _fence_printf()
+    report = ""
+    if report_cwd:
+        # On the normal Bash path use builtins, not two more processes per
+        # nested build. Avoid invoking user-defined pwd/printf/command or
+        # trusting PWD. Other shells keep the system-utility fallback.
+        if os.path.basename(_shell()) in {"bash", "zsh"} and "builtin" not in command:
+            report = (
+                f"{{ \\unset -f builtin && \\builtin pwd -P; \\builtin printf '\\000' || {emit} '\\000'; }} "
+                f">&{_STATUS_FD} 2>/dev/null || :\n"
+            )
+        else:
+            pwd = shutil.which("pwd", path=os.confstr("CS_PATH") or os.defpath)
+            if pwd and "'" not in pwd:
+                report = f"'{pwd}' -P >&{_STATUS_FD} 2>/dev/null || :\n"
+            report += f"{emit} '\\000' >&{_STATUS_FD} || :\n"
+
+    setup = ""
+    reset = "\\unset -f jobs 2>/dev/null || :\n\\unalias jobs 2>/dev/null || :\n"
+    jobs = "$(\\jobs -p 2>/dev/null)"
+    close = f"exec {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
+    wait = "wait\n"
+    ack = ""
+    if managed:
+        # A bare wait discards failures. Snapshot the jobs before any further
+        # external commands and acknowledge only after every PID succeeded.
+        # If the last PID ($!) isn't listed, its status can't be confirmed.
+        setup = (
+            "__prime_writers_ok=1\n"
+            "__prime_last=$!\n"
+            "\\unset -f jobs wait 2>/dev/null || __prime_writers_ok=0\n"
+            f"__prime_jobs={jobs} || __prime_writers_ok=0\n"
+        )
+        reset = ""
+        jobs = "$__prime_jobs"
+        close = f"exec {_OUTPUT_FD}>&-\n"
+        wait = (
+            "__prime_ifs=$IFS\nIFS='\n'\n"
+            "for __prime_pid in $__prime_jobs; do\n"
+            '    case "$__prime_pid" in "$__prime_last") __prime_last= ;; esac\n'
+            '    \\wait "$__prime_pid" 2>/dev/null || __prime_writers_ok=0\n'
+            "done\nIFS=$__prime_ifs\n"
+        )
+        ack = (
+            'case "$__prime_writers_ok:$__prime_last" in\n'
+            f"1:) {emit} '!' >&{_STATUS_FD} || : ;;\n"
+            "esac\n"
+            f"exec {_STATUS_FD}>&-\n"
+        )
     return (
         f"exec {_STATUS_FD}>&0 {_OUTPUT_FD}>&1 0</dev/null\n"
         f"read -r _prime_agent_gate <&{_STATUS_FD} || exit 127\n"
@@ -2724,20 +2905,20 @@ def _status_script(command: str, completion_a: str, completion_b: str) -> str:
         f"}} {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
         "__prime_status=$?\n"
         "\\set +e +u +x\n"
+        f"{setup}"
         f"{emit} '\\036prime-agent-complete:%s%s\\037' "
         f"'{completion_a}' '{completion_b}' >&{_OUTPUT_FD} || exit \"$__prime_status\"\n"
-        "\\unset -f jobs 2>/dev/null || :\n"
-        "\\unalias jobs 2>/dev/null || :\n"
-        'case "$(\\jobs -p 2>/dev/null)" in\n'
+        f"{reset}{report}"
+        f'case "{jobs}" in\n'
         "*[0-9]*)\n"
         f"{emit} '%s\\n' \"$__prime_status\" >&{_STATUS_FD}\n"
-        f"exec {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
-        "wait\n"
+        f"{close}{wait}"
         ";;\n"
         "*)\n"
-        f"exec {_OUTPUT_FD}>&- {_STATUS_FD}>&-\n"
+        f"{close}"
         ";;\n"
         "esac\n"
+        f"{ack}"
         'exit "$__prime_status"\n'
     )
 
@@ -2887,11 +3068,13 @@ def _spawn_persistent(
             "bash(persistent=True) needs a saved session (RLM_SESSION_ID is unset): "
             "the shell is assigned to the session that started it"
         )
+    env = _child_env()
+    launch_command = _with_prefix(command)
+    _needs_build_output(launch_command, env, persistent=True)
     home = _persistent_home()
     shell_id = secrets.token_hex(16)
     os.makedirs(home, mode=0o700, exist_ok=True)
     shell = _shell()
-    launch_command = _with_prefix(command)
     script = f'{{\n{launch_command}\n}}\n__prime_status=$?\nwait\nexit "$__prime_status"\n'
     out_path = _persistent_file(home, shell_id, "out")
     rc_path = _persistent_file(home, shell_id, "rc")
@@ -2901,26 +3084,29 @@ def _spawn_persistent(
     os.close(out_fd)
     file_guard.record_cwd(launch_cwd)
     try:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-S",
-                "-c",
-                _PERSISTENT_RUNNER,
-                shell,
-                script,
-                str(_HEAD_CAP),
-                str(_TAIL_CAP),
-                out_path,
-                rc_path,
-            ],
-            cwd=launch_cwd,
-            env=_child_env(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        with cleanup.writer_fds() as writers:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    _PERSISTENT_RUNNER,
+                    shell,
+                    script,
+                    str(_HEAD_CAP),
+                    str(_TAIL_CAP),
+                    out_path,
+                    rc_path,
+                    *map(str, writers),
+                ],
+                cwd=launch_cwd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                pass_fds=writers,
+            )
     except BaseException:
         try:
             with file_guard.suppress():
@@ -2930,6 +3116,7 @@ def _spawn_persistent(
         raise
     gate = cast("Any", proc.stdin)
     released = False
+    discovery = None
     try:
         # The wrapper runs nothing until the shell is registered: a failure
         # (or a kernel death) before the gate byte closes the pipe instead.
@@ -2947,11 +3134,17 @@ def _spawn_persistent(
             with open(fd, "w") as f:
                 json.dump(record, f)
             os.replace(temp, path)
+        discovery = observations.start(
+            launch_cwd, launch_command, env, shell_id, pid=proc.pid, process_start=start_id,
+        )
         gate.write(b"\n")
+        gate.flush()
         released = True
     finally:
         gate.close()
         if not released:
+            if discovery is not None:
+                discovery.publish("interrupted")
             try:
                 proc.wait(timeout=1.0)
             except subprocess.SubprocessError:
@@ -2966,6 +3159,7 @@ def _spawn_persistent(
         home,
         proc,
         stall_timeout_s=stall_timeout_s,
+        discovery=discovery,
     )
     handle._launch_command = launch_command
     handle._launch_cwd = launch_cwd
